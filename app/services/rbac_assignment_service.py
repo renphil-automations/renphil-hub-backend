@@ -418,6 +418,7 @@ def add_default_assignment(db: Session, hub_user_id: int) -> RoleAssignmentV2 | 
         scope_id=scope_id,
         granted_by_user_id=None,
         granted_by_email=None,
+        source="default",
         created_at=_utc_now(),
     )
     db.add(assignment)
