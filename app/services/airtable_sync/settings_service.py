@@ -2,6 +2,7 @@
 (AI Docs/plan_airtable_sync_v2_2026-10-21.md §3.4 A2, §9; v1 plan §3.2, §7):
 
   - the schedule (the single `airtable_sync_settings` row)
+  - the sync mode and the two review settings (same row, own endpoint)
   - the Program Roles "Designation" → Hub role mapping
   - each admin's own "Receive run notifications" choice
 
@@ -18,9 +19,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy.orm import Session
 
 from app.db_v2.models.airtable_sync import (
+    DEFAULT_SYNC_MODE,
     DESIGNATION_ACTIONS,
     FREQUENCIES,
     INTERVAL_MINUTES,
+    SYNC_MODES,
     AirtableDesignationMappingV2,
     AirtableSyncSettingsV2,
 )
@@ -84,6 +87,15 @@ def serialize_settings(row: AirtableSyncSettingsV2, now: datetime | None = None)
         "last_scheduled_slot": row.last_scheduled_slot,
         "updated_by_email": row.updated_by_email,
         "updated_at": row.updated_at,
+        # The mode and the review settings (2-way plan §5.1, §5.15), with
+        # their own who/when: PUT /settings never touches them.
+        "sync_mode": row.sync_mode or DEFAULT_SYNC_MODE,
+        "review_scopes": bool(row.review_scopes),
+        "review_assignments": bool(row.review_assignments),
+        "sync_mode_updated_by_email": row.sync_mode_updated_by_email,
+        "sync_mode_updated_at": row.sync_mode_updated_at,
+        # When 2-way was last switched on; null in 1-way (§5.17).
+        "two_way_since": row.two_way_since,
     }
 
 
@@ -139,6 +151,92 @@ def update_settings(
     row.timezone = timezone_name
     row.updated_by_email = actor_email
     row.updated_at = _utc_now()
+    db.flush()
+    return serialize_settings(row)
+
+
+# ---------------------------------------------------------
+# The sync mode (AI Docs/plan_airtable_two_way_sync_2026-11-14.md §5.1, §5.15)
+# ---------------------------------------------------------
+
+# The bulk-job choice during which the mode may not change (2-way plan §5.1).
+# No job can carry it before phase 2W-10; the check is written against the
+# job's `choice` column so it holds from then on.
+ACCEPT_HUB_CHOICE = "accept_hub"
+
+
+@dataclass(frozen=True)
+class RunMode:
+    """What a run reads once, at its start (`RunContext`). The review
+    settings are off in 1-way whatever is stored (§5.15 "2-way only")."""
+
+    sync_mode: str = DEFAULT_SYNC_MODE
+    review_scopes: bool = False
+    review_assignments: bool = False
+
+
+def run_mode(row: AirtableSyncSettingsV2) -> RunMode:
+    mode = row.sync_mode or DEFAULT_SYNC_MODE
+    if mode != "two_way":
+        return RunMode(sync_mode=mode)
+    return RunMode(mode, bool(row.review_scopes), bool(row.review_assignments))
+
+
+def _refuse_mode_change_during_accept_hub(db: Session) -> None:
+    """409 `bulk_in_progress` while a live (not stale) "Accept all from Hub"
+    job exists. Takes the sync lock first, as a job start does, so a start
+    and a mode change cannot cross."""
+    # Local: both import this module.
+    from app.services.airtable_sync import bulk_jobs
+    from app.services.airtable_sync.runner import as_utc, take_sync_lock
+
+    take_sync_lock(db)
+    job = bulk_jobs.running_job(db)
+    if job is None or job.choice != ACCEPT_HUB_CHOICE or bulk_jobs.is_stale(job):
+        return
+    started_at = as_utc(job.started_at)
+    raise AirtableSyncError(
+        "bulk_in_progress",
+        f"The sync mode cannot change while \"Accept all from Hub\" is in progress (started by "
+        f"{job.started_by_email or 'an admin'} at {started_at.isoformat(timespec='seconds')}). "
+        "Try again when it ends.",
+        job_id=job.id,
+        started_by_email=job.started_by_email,
+        started_at=started_at.isoformat(),
+    )
+
+
+def update_mode(
+    db: Session,
+    *,
+    mode: str,
+    review_scopes: bool,
+    review_assignments: bool,
+    actor_email: str,
+) -> dict:
+    """Replace the mode and both review settings (a strict full replace,
+    like the schedule) and stamp who and when. Changing the MODE is refused
+    while "Accept all from Hub" runs; changing only the review settings is
+    not. Returns the settings payload."""
+    if mode not in SYNC_MODES:
+        raise AirtableSyncError("invalid_mode", f"The sync mode must be one of {', '.join(SYNC_MODES)}.", mode=mode)
+    row = get_settings_row(db)
+    current = row.sync_mode or DEFAULT_SYNC_MODE
+    if mode != current:
+        _refuse_mode_change_during_accept_hub(db)
+    now = _utc_now()
+    # `two_way_since` moves only when the MODE does: set on 1-way → 2-way,
+    # cleared on the way back, untouched by a review-only change (§5.17: it
+    # is the line between the backlog and new additions).
+    if mode == "two_way" and current != "two_way":
+        row.two_way_since = now
+    elif mode != "two_way":
+        row.two_way_since = None
+    row.sync_mode = mode
+    row.review_scopes = bool(review_scopes)
+    row.review_assignments = bool(review_assignments)
+    row.sync_mode_updated_by_email = actor_email
+    row.sync_mode_updated_at = now
     db.flush()
     return serialize_settings(row)
 

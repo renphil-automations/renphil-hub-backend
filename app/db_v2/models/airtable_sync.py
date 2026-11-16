@@ -6,7 +6,7 @@ The sync reads four Airtable tables (Cluster, Public incl. Finance Dashboard,
 Users, Program Roles) and writes `scopes`, `parent_child_scopes`, `users` and
 `role_assignments`. Everything it needs to REMEMBER between runs lives here:
 
-  airtable_sync_settings          one row: the schedule
+  airtable_sync_settings          one row: the schedule, the sync mode
   airtable_designation_mappings   Program Roles "Designation" -> Hub role
   airtable_sync_records           one row per Airtable record ever seen: the
                                   three-way merge's BASE and latest snapshot
@@ -76,6 +76,12 @@ ITEM_STATUSES = ("open", "resolved", "superseded")
 # stopped: an admin pressed Stop, or a run started midway (`stop_reason`);
 # interrupted: no heartbeat for 5 minutes (its thread died).
 BULK_JOB_STATUSES = ("running", "succeeded", "failed", "stopped", "interrupted")
+# The sync's mode, one for the whole Hub (AI Docs/plan_airtable_two_way_sync_2026-11-14.md
+# §5.1): 'one_way' is exactly the sync as it always was; 'two_way' lets admins
+# send Hub values to Airtable (later phases). A run with a NULL mode is from
+# before the column and reads as 1-way.
+SYNC_MODES = ("one_way", "two_way")
+DEFAULT_SYNC_MODE = "one_way"
 
 DEFAULT_TIMEZONE = "America/New_York"
 DEFAULT_RUN_TIME = time(6, 0)
@@ -107,9 +113,27 @@ class AirtableSyncSettingsV2(BaseV2):
     last_scheduled_slot = Column(DateTime(timezone=True), nullable=True)
     updated_by_email = Column(String(320), nullable=True)
     updated_at = Column(DateTime(timezone=True), nullable=True)
+    # The mode (SYNC_MODES), set through PUT /mode, never by PUT /settings.
+    sync_mode = Column(String(8), nullable=False, default=DEFAULT_SYNC_MODE, server_default=DEFAULT_SYNC_MODE)
+    # "Review Airtable changes before applying" for scope names and cluster
+    # links, and for assignments (2-way plan §5.15). Stored in either mode;
+    # a run reads them only in 2-way (RunContext forces them off in 1-way).
+    review_scopes = Column(Boolean, nullable=False, default=False, server_default=false())
+    review_assignments = Column(Boolean, nullable=False, default=False, server_default=false())
+    # Who last changed the mode or a review setting, and when (the schedule
+    # keeps its own `updated_*`).
+    sync_mode_updated_by_email = Column(String(320), nullable=True)
+    sync_mode_updated_at = Column(DateTime(timezone=True), nullable=True)
+    # When the mode last went from 1-way to 2-way; NULL in 1-way (2-way plan
+    # §5.1, §5.17). Hub additions made after it are sent to Airtable by the
+    # run, older ones (the backlog) are listed for an admin. Set and cleared
+    # only by settings_service.update_mode. A NULL in 2-way must be read as
+    # "nothing is automatic". Unused until phase 2W-9A.
+    two_way_since = Column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
         CheckConstraint("id = 1", name="ck_airtable_sync_settings_single_row"),
+        CheckConstraint(_in("sync_mode", SYNC_MODES), name="ck_airtable_sync_settings_sync_mode"),
         CheckConstraint(_in("frequency", FREQUENCIES), name="ck_airtable_sync_settings_frequency"),
         CheckConstraint(
             "run_weekday IS NULL OR (run_weekday >= 0 AND run_weekday <= 6)",
@@ -192,9 +216,16 @@ class AirtableSyncRunV2(BaseV2):
     # runs and previews, and on scheduled runs from before the column (no
     # backfill), which are therefore never retried.
     scheduled_slot = Column(DateTime(timezone=True), nullable=True)
+    # The mode at the run's start (2-way plan §5.1). NULL on runs from
+    # before the column (no backfill): they read as 1-way.
+    sync_mode = Column(String(8), nullable=True)
 
     __table_args__ = (
         CheckConstraint(_in("trigger", RUN_TRIGGERS), name="ck_airtable_sync_runs_trigger"),
+        CheckConstraint(
+            f"sync_mode IS NULL OR {_in('sync_mode', SYNC_MODES)}",
+            name="ck_airtable_sync_runs_sync_mode",
+        ),
         CheckConstraint(_in("status", RUN_STATUSES), name="ck_airtable_sync_runs_status"),
         CheckConstraint(
             "trigger = 'scheduled' OR scheduled_slot IS NULL",
@@ -256,6 +287,9 @@ class AirtableSyncRecordV2(BaseV2):
         Integer, ForeignKey("airtable_sync_runs.id", ondelete="SET NULL"), nullable=True
     )
     updated_at = Column(DateTime(timezone=True), nullable=False, default=_utc_now, onupdate=_utc_now)
+    # What Accept Hub last sent to Airtable for this record and is not yet
+    # seen back (2-way plan §5.3, Rule 2). Unused until phase 2W-3.
+    hub_sent = Column(JSONB, nullable=True)
 
     __table_args__ = (
         UniqueConstraint("entity", "airtable_record_id", name="uq_airtable_sync_records_entity_record"),
@@ -378,6 +412,11 @@ class AirtableSyncBulkJobV2(BaseV2):
     started_at = Column(DateTime(timezone=True), nullable=False, default=_utc_now)
     finished_at = Column(DateTime(timezone=True), nullable=True)
     heartbeat_at = Column(DateTime(timezone=True), nullable=True)
+    # "Accept all from Hub" (2-way plan §5.10): items skipped and why, and
+    # whether the Airtable writes were only simulated. Unused until 2W-10.
+    skipped = Column(Integer, nullable=False, default=0, server_default="0")
+    skipped_items = Column(JSONB, nullable=True)
+    simulated = Column(Boolean, nullable=False, default=False, server_default=false())
 
     __table_args__ = (
         CheckConstraint(_in("status", BULK_JOB_STATUSES), name="ck_airtable_sync_bulk_jobs_status"),

@@ -21,6 +21,9 @@ RUN_TIME_PATTERN = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
 # Generous ceiling: Airtable has 6 Designation choices today.
 MAX_MAPPINGS = 200
 
+# Keep in step with models.airtable_sync.SYNC_MODES.
+SyncMode = Literal["one_way", "two_way"]
+
 
 # ---------------------------------------------------------
 # Schedule
@@ -42,6 +45,16 @@ class SyncSettingsResponse(BaseModel):
     last_scheduled_slot: datetime | None = None
     updated_by_email: str | None = None
     updated_at: datetime | None = None
+    # The sync mode and the two "review Airtable changes first" settings
+    # (2-way plan §5.1, §5.15), set through PUT /mode; the review settings
+    # only take effect in two_way. Who/when cover all three.
+    sync_mode: SyncMode = "one_way"
+    review_scopes: bool = False
+    review_assignments: bool = False
+    sync_mode_updated_by_email: str | None = None
+    sync_mode_updated_at: datetime | None = None
+    # When 2-way was last switched on; null in 1-way (2-way plan §5.17).
+    two_way_since: datetime | None = None
 
 
 class SyncSettingsAPIResponse(BaseModel):
@@ -60,6 +73,16 @@ class UpdateSyncSettingsRequest(StrictRequestModel):
     # a value not offered is the service's 409 `invalid_interval`.
     interval_minutes: StrictInt | None = Field(default=None, ge=INTERVAL_MINUTES[0], le=INTERVAL_MINUTES[-1])
     timezone: StrictStr = Field(min_length=1, max_length=64)
+
+
+class UpdateSyncModeRequest(StrictRequestModel):
+    """A full replace of the mode and both review settings: all three are
+    required. A mode change is refused (409 `bulk_in_progress`) while
+    "Accept all from Hub" runs; a change of only the review settings is not."""
+
+    mode: SyncMode
+    review_scopes: StrictBool
+    review_assignments: StrictBool
 
 
 # ---------------------------------------------------------
@@ -180,6 +203,9 @@ class SyncRunResponse(BaseModel):
     attempt: int | None = None
     attempts: int | None = None
     max_attempts: int | None = None
+    # The mode at the run's start; null on runs from before the column
+    # (they ran 1-way).
+    sync_mode: SyncMode | None = None
 
 
 class SyncRunAPIResponse(BaseModel):

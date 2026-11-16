@@ -5,6 +5,8 @@ Hub Admins only, for every endpoint.
 
   GET  /v2/airtable-sync/settings   the schedule
   PUT  /v2/airtable-sync/settings
+  PUT  /v2/airtable-sync/mode       the sync mode + the two review settings
+                                     (GET /settings returns them)
   GET  /v2/airtable-sync/notification-preference   the caller's own "Receive
   PUT  /v2/airtable-sync/notification-preference   run notifications" choice
   GET  /v2/airtable-sync/mappings   Designation → role, plus the live
@@ -59,6 +61,7 @@ from app.schemas.airtable_sync import (
     SyncSettingsAPIResponse,
     SyncStatusAPIResponse,
     UpdateNotificationPreferenceRequest,
+    UpdateSyncModeRequest,
     UpdateSyncSettingsRequest,
 )
 from app.services.airtable_sync import airtable_reader, bulk_jobs, resolutions, runs_service, settings_service
@@ -127,6 +130,37 @@ def update_sync_settings(
             actor_email=current.email,
         )
     except AirtableSyncError as e:
+        raise _conflict(e)
+    db.commit()
+    return {"data": data}
+
+
+@router.put(
+    "/mode",
+    response_model=SyncSettingsAPIResponse,
+    summary="Set the sync mode and the two review settings",
+    responses={
+        **FORBIDDEN_RESPONSE,
+        409: {"description": "The mode can't change while \"Accept all from Hub\" is in progress"},
+    },
+)
+def update_sync_mode(
+    request: UpdateSyncModeRequest,
+    db: Session = Depends(get_db_v2),
+    current: CurrentHubUser = Depends(get_current_hub_user),
+):
+    """A full replace of `{mode, review_scopes, review_assignments}`
+    (2-way plan §5.1, §5.15). Returns the same payload as GET /settings."""
+    try:
+        data = settings_service.update_mode(
+            db,
+            mode=request.mode,
+            review_scopes=request.review_scopes,
+            review_assignments=request.review_assignments,
+            actor_email=current.email,
+        )
+    except AirtableSyncError as e:
+        db.rollback()
         raise _conflict(e)
     db.commit()
     return {"data": data}

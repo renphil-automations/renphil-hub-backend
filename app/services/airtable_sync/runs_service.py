@@ -64,6 +64,8 @@ def serialize_run(
         "attempt": ids.index(run.id) + 1 if run.id in ids else None,
         "attempts": len(ids) if slot is not None else None,
         "max_attempts": MAX_ATTEMPTS if slot is not None else None,
+        # The mode at the run's start; null on runs from before (= 1-way).
+        "sync_mode": run.sync_mode,
     }
 
 

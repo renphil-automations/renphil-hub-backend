@@ -46,10 +46,12 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.db_v2.models.airtable_sync import (
+    DEFAULT_SYNC_MODE,
     ENTITIES,
     RUN_STEPS,
     AirtableSyncLogV2,
     AirtableSyncRunV2,
+    AirtableSyncSettingsV2,
 )
 from app.services.airtable_sync import airtable_reader
 from app.services.airtable_sync.airtable_reader import (
@@ -61,7 +63,7 @@ from app.services.airtable_sync.airtable_reader import (
 )
 from app.services.airtable_sync.lock_sweep import ACCESS_REMOVED, release_unauthorized_locks
 from app.services.airtable_sync.notifications import SyncNotifier
-from app.services.airtable_sync.settings_service import AirtableSyncError
+from app.services.airtable_sync.settings_service import SETTINGS_ROW_ID, AirtableSyncError, RunMode, run_mode
 from app.services.airtable_sync.steps import STEP_FUNCTIONS
 
 logger = logging.getLogger(__name__)
@@ -232,6 +234,9 @@ class StartedRun:
     run_id: int
     steps: tuple[str, ...]
     dry_run: bool
+    # The mode, read once in `start` (the same value is stamped on the run
+    # row); see settings_service.RunMode.
+    mode: RunMode = RunMode()
 
 
 @dataclass
@@ -248,6 +253,12 @@ class RunContext:
     # scopes, so the Clusters step leaves its would-be cluster scopes here
     # for the Programs step's edges (scopes_step.VIRTUAL_SCOPES).
     state: dict[str, Any] = field(default_factory=dict)
+    # The mode at the run's start, and the two review settings (2-way plan
+    # §5.1, §5.15): both false in 1-way whatever is stored. No step reads
+    # them yet (phases 2W-4 and 2W-9 will).
+    sync_mode: str = DEFAULT_SYNC_MODE
+    review_scopes: bool = False
+    review_assignments: bool = False
 
     def log(
         self,
@@ -424,6 +435,12 @@ class SyncRunner:
         if current is not None:
             raise _in_progress(current)
 
+        # Read once: the run row is stamped with this mode, and the run's
+        # RunContext carries it (a later change never reaches this run).
+        # A missing settings row (a fresh database) reads as the defaults; it
+        # is not created here, so a start writes nothing but its run row.
+        row = db.get(AirtableSyncSettingsV2, SETTINGS_ROW_ID)
+        mode = run_mode(row) if row is not None else RunMode()
         run = AirtableSyncRunV2(
             steps=list(ordered),
             trigger=trigger,
@@ -433,6 +450,7 @@ class SyncRunner:
             started_at=now,
             heartbeat_at=now,
             scheduled_slot=slot_utc(scheduled_slot) if scheduled_slot is not None else None,
+            sync_mode=mode.sync_mode,
         )
         db.add(run)
         try:
@@ -440,7 +458,7 @@ class SyncRunner:
         except IntegrityError:
             db.rollback()
             raise _in_progress(running_run(db)) from None
-        return StartedRun(run_id=run.id, steps=ordered, dry_run=preview)
+        return StartedRun(run_id=run.id, steps=ordered, dry_run=preview, mode=mode)
 
     # ── launch / execute ────────────────────────────────────────────────
 
@@ -480,6 +498,9 @@ class SyncRunner:
                 steps=started.steps,
                 snapshot=snapshot,
                 config=config,
+                sync_mode=started.mode.sync_mode,
+                review_scopes=started.mode.review_scopes,
+                review_assignments=started.mode.review_assignments,
             )
             for step in started.steps:
                 summary["current_step"] = step
