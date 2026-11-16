@@ -1,0 +1,1006 @@
+"""Writing to Airtable for the 2-way sync (plan_airtable_two_way_sync §5.8, §5.9).
+
+The ONLY module in the backend that writes to Airtable. `airtable_reader.py`
+stays read-only. Nothing calls this module yet: later phases call it from an
+admin's Accept Hub click and from a run's automatic additions.
+
+The rules it keeps:
+  - A row is ALWAYS located with a filtered list call (`filterByFormula`) on
+    the target's table, never fetched by id: Airtable answers a get-by-id
+    with the record even when the table in the URL is the wrong one (§3.1).
+    An update or delete needs exactly one match, a create needs none.
+  - A row is keyed by the value of its "Record ID" COLUMN (or, for Program
+    Roles, by the employee and program record-id text fields), never by
+    Airtable's own row id, which differs between a source and its copy.
+  - Every record id is checked against `^rec[A-Za-z0-9]{14}$` before it goes
+    into a formula; every other value is escaped.
+  - Hub values are converted by the target field's LIVE type (the table
+    schema, read once per writer and cached). `typecast` is never sent, so a
+    write can never add a select option.
+  - One switch per table (§5.2). With it off, an operation still locates,
+    reads, converts and validates, and returns a SIMULATED result instead of
+    writing.
+  - Errors are short `AirtableSyncError`s that never carry the token.
+
+Usage (later phases):
+    config = build_write_config(get_settings())
+    writer = AirtableWriter(config)            # production sink, lazily
+    row = writer.locate(config.clusters, Locator.record_id("rec..."))
+    result = writer.update(config.clusters, Locator.record_id("rec..."), {"name": "New"})
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from types import MappingProxyType
+from typing import Any, Protocol
+
+import requests
+from requests.adapters import HTTPAdapter
+
+from pyairtable import Api
+from pyairtable import retry_strategy as _pyairtable_retry_strategy
+
+from app.services.airtable_sync import airtable_reader, normalize
+from app.services.airtable_sync.settings_service import AirtableSyncError
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------
+# Error codes
+# ---------------------------------------------------------
+
+AIRTABLE_WRITE_FAILED = "airtable_write_failed"  # Airtable answered an HTTP error (details: status)
+AIRTABLE_UNREACHABLE = "airtable_unreachable"
+AIRTABLE_TOKEN_REFUSED = "airtable_token_refused"  # HTTP 401 or 403
+AIRTABLE_RECORD_NOT_FOUND = "airtable_record_not_found"
+AIRTABLE_RECORD_AMBIGUOUS = "airtable_record_ambiguous"
+AIRTABLE_RECORD_EXISTS = "airtable_record_exists"
+FIELD_NOT_WRITABLE = "field_not_writable"
+INVALID_OPTION = "invalid_option"
+WRITEBACK_NOT_CONFIGURED = "writeback_not_configured"
+# Two codes the plan's list doesn't name (reported to the owner):
+AIRTABLE_FIELD_MISSING = "airtable_field_missing"  # a configured field is not in the table
+INVALID_VALUE = "invalid_value"  # a malformed record id, date, checkbox or link value
+
+# A GENERAL failure stops every write of a click or run (§5.17); any other
+# code is a failure of that one item.
+GENERAL_FAILURE_CODES: frozenset[str] = frozenset(
+    {AIRTABLE_TOKEN_REFUSED, AIRTABLE_UNREACHABLE, WRITEBACK_NOT_CONFIGURED}
+)
+
+
+def is_general_failure(error: BaseException) -> bool:
+    """True for a failure that is not about one item: the token is refused,
+    Airtable is unreachable, or the target is not configured."""
+    return isinstance(error, AirtableSyncError) and error.code in GENERAL_FAILURE_CODES
+
+
+# ---------------------------------------------------------
+# Timeouts and retries (§5.8)
+# ---------------------------------------------------------
+
+# Shorter than the reader's: these calls sit inside a request that holds the
+# sync lock. (connect, read) seconds.
+WRITE_REQUEST_TIMEOUT = (5, 20)
+_RETRY_TOTAL = 3
+_RETRY_BACKOFF = 0.5
+# Calls safe to repeat (find, schema, update, delete): 429 and 5xx, every
+# method (a long find becomes a POST to listRecords).
+SAFE_RETRY = _pyairtable_retry_strategy(
+    status_forcelist=(429, 500, 502, 503, 504),
+    allowed_methods=None,
+    total=_RETRY_TOTAL,
+    backoff_factor=_RETRY_BACKOFF,
+    raise_on_status=False,
+)
+# A create may have made the row even when it answered 5xx or timed out
+# reading: retrying could make a duplicate. Only 429 (not processed) and
+# connect errors (never sent) are retried; read errors are not (read=0).
+CREATE_RETRY = _pyairtable_retry_strategy(
+    status_forcelist=(429,),
+    allowed_methods=None,
+    total=_RETRY_TOTAL,
+    backoff_factor=_RETRY_BACKOFF,
+    raise_on_status=False,
+    read=0,
+)
+
+_RECORD_ID = re.compile(r"^rec[A-Za-z0-9]{14}$")
+_FIND_MAX_RECORDS = 10  # enough to tell zero, one and several apart
+
+
+# ---------------------------------------------------------
+# The sink: everything the writer needs from Airtable
+# ---------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TableRef:
+    base_id: str
+    table_id: str
+
+
+@dataclass(frozen=True)
+class FieldInfo:
+    """One field of a table's live schema."""
+
+    name: str
+    type: str  # Airtable's type name: singleLineText, singleSelect, formula, ...
+    choices: tuple[str, ...] = ()  # single / multiple select
+    linked_table_id: str | None = None  # multipleRecordLinks
+
+
+class AirtableSink(Protocol):
+    """What the writer needs from Airtable. Production: PyairtableSink. Tests
+    pass a fake (Airtable is never called from the test suite). There is
+    deliberately no get-by-id."""
+
+    def find(self, table: TableRef, formula: str) -> list[dict]:
+        """A filtered list call: `{"id", "fields"}` for every matching row."""
+
+    def update(self, table: TableRef, row_id: str, fields: dict) -> dict:
+        """PATCH the named cells of one row; returns `{"id", "fields"}`."""
+
+    def create(self, table: TableRef, fields: dict) -> dict:
+        """Create one row; returns `{"id", "fields"}`."""
+
+    def delete(self, table: TableRef, row_id: str) -> None:
+        """Delete one row."""
+
+    def field_schema(self, table: TableRef) -> dict[str, FieldInfo]:
+        """Every field of the table, by name. Raises KeyError when the
+        table is not in the base."""
+
+
+class _TimeoutSession(requests.Session):
+    """A retrying session that applies a default timeout to every request.
+    pyairtable 3.4.0 stores `Api(timeout=...)` but never passes it on to
+    `requests`, so the timeout is set here."""
+
+    def __init__(self, retry, timeout) -> None:
+        super().__init__()
+        adapter = HTTPAdapter(max_retries=retry)
+        self.mount("https://", adapter)
+        self.mount("http://", adapter)
+        self.retry = retry
+        self.default_timeout = timeout
+
+    def request(self, method, url, **kwargs):  # type: ignore[override]
+        kwargs.setdefault("timeout", self.default_timeout)
+        return super().request(method, url, **kwargs)
+
+
+def _make_api(api_key: str, retry) -> Api:
+    api = Api(api_key, timeout=WRITE_REQUEST_TIMEOUT, retry_strategy=None)
+    api.session = _TimeoutSession(retry, WRITE_REQUEST_TIMEOUT)
+    api.api_key = api_key  # sets the Authorization header on the new session
+    return api
+
+
+class PyairtableSink:
+    """The production sink. Writes send `{"fields": ...}` only: never
+    `typecast`. Creates use a session that does not retry 5xx."""
+
+    def __init__(self, api_key: str) -> None:
+        self._safe = _make_api(api_key, SAFE_RETRY)
+        self._create = _make_api(api_key, CREATE_RETRY)
+
+    def find(self, table: TableRef, formula: str) -> list[dict]:
+        return self._safe.table(table.base_id, table.table_id).all(formula=formula, max_records=_FIND_MAX_RECORDS)
+
+    def update(self, table: TableRef, row_id: str, fields: dict) -> dict:
+        t = self._safe.table(table.base_id, table.table_id)
+        return self._safe.request("PATCH", str(t.urls.record(row_id)), json={"fields": fields})
+
+    def create(self, table: TableRef, fields: dict) -> dict:
+        t = self._create.table(table.base_id, table.table_id)
+        return self._create.request("POST", str(t.urls.records), json={"fields": fields})
+
+    def delete(self, table: TableRef, row_id: str) -> None:
+        t = self._safe.table(table.base_id, table.table_id)
+        self._safe.request("DELETE", str(t.urls.record(row_id)))
+
+    def field_schema(self, table: TableRef) -> dict[str, FieldInfo]:
+        schema = self._safe.base(table.base_id).schema(force=True).table(table.table_id)
+        out: dict[str, FieldInfo] = {}
+        for f in schema.fields:
+            options = getattr(f, "options", None)
+            choices = tuple(c.name for c in (getattr(options, "choices", None) or []) if c.name)
+            out[f.name] = FieldInfo(
+                name=f.name,
+                type=f.type,
+                choices=choices,
+                linked_table_id=getattr(options, "linked_table_id", None),
+            )
+        return out
+
+
+# ---------------------------------------------------------
+# Write targets, resolved once from settings
+# ---------------------------------------------------------
+
+SWITCH_SCOPES = "AIRTABLE_SYNC_WRITE_SCOPES"
+SWITCH_USERS = "AIRTABLE_SYNC_WRITE_USERS"
+SWITCH_PROGRAM_ROLES = "AIRTABLE_SYNC_WRITE_PROGRAM_ROLES"
+# status-payload key -> switch setting
+SWITCHES: Mapping[str, str] = MappingProxyType(
+    {"scopes": SWITCH_SCOPES, "users": SWITCH_USERS, "program_roles": SWITCH_PROGRAM_ROLES}
+)
+
+
+@dataclass(frozen=True)
+class WriteTarget:
+    """One table the writer may write to. `fields` maps the logical names the
+    sync uses (airtable_reader's FieldSpec names) to Airtable field names;
+    `field_settings` names, per logical field, the setting it comes from (for
+    messages, configured or not). `missing` lists the settings without which
+    the table itself is unknown."""
+
+    name: str  # clusters / programs / programs_local / clusters_local / users / program_roles
+    label: str  # for messages
+    switch: str
+    live: bool
+    base_id: str | None
+    table_id: str | None
+    fields: Mapping[str, str]
+    field_settings: Mapping[str, str]
+    missing: tuple[str, ...] = ()
+    table_setting: str = ""
+
+    @property
+    def configured(self) -> bool:
+        return not self.missing
+
+    @property
+    def ref(self) -> TableRef:
+        self.require()
+        return TableRef(self.base_id or "", self.table_id or "")
+
+    def require(self, *logical: str) -> None:
+        """Raise writeback_not_configured naming every missing setting: the
+        table's own, then each named field's."""
+        missing = list(self.missing)
+        for name in logical:
+            if name not in self.field_settings:
+                raise ValueError(f"{self.name} has no field {name!r}")
+            if name not in self.fields:
+                missing.append(self.field_settings[name])
+        if missing:
+            raise AirtableSyncError(
+                WRITEBACK_NOT_CONFIGURED,
+                f"Writing to the Airtable {self.label} table is not configured. Missing setting(s): "
+                f"{', '.join(dict.fromkeys(missing))}.",
+                target=self.name,
+                missing=list(dict.fromkeys(missing)),
+            )
+
+    def field_name(self, logical: str) -> str:
+        self.require(logical)
+        return self.fields[logical]
+
+
+@dataclass(frozen=True)
+class WriteConfig:
+    """Everything the writer reads from settings, taken once (like the
+    reader's SyncConfig). `api_key` is None when no token is set."""
+
+    api_key: str | None = field(repr=False)
+    clusters: WriteTarget
+    programs: WriteTarget
+    programs_local: WriteTarget
+    clusters_local: WriteTarget
+    users: WriteTarget
+    program_roles: WriteTarget
+
+    def targets(self) -> tuple[WriteTarget, ...]:
+        return (self.clusters, self.programs, self.programs_local, self.clusters_local, self.users, self.program_roles)
+
+    def require_token(self) -> str:
+        if not self.api_key:
+            raise AirtableSyncError(
+                WRITEBACK_NOT_CONFIGURED,
+                "Writing to Airtable is not configured. Missing setting: AIRTABLE_SYNC_WRITE_API_KEY "
+                "(or AIRTABLE_API_KEY).",
+                missing=["AIRTABLE_SYNC_WRITE_API_KEY"],
+            )
+        return self.api_key
+
+
+def _setting(settings: Any, name: str) -> str | None:
+    value = getattr(settings, name, None)
+    if value is None or not str(value).strip():
+        return None
+    return str(value).strip()
+
+
+def _switch(settings: Any, name: str) -> bool:
+    value = getattr(settings, name, False)
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def write_modes(settings: Any) -> dict[str, str]:
+    """Per switch, `live` or `simulated` (for the status payload)."""
+    return {key: ("live" if _switch(settings, setting) else "simulated") for key, setting in SWITCHES.items()}
+
+
+def _first(settings: Any, *names: str) -> tuple[str | None, str]:
+    """The first set setting among `names`, and the setting it came from
+    (the first name when none is set, for messages)."""
+    for name in names:
+        value = _setting(settings, name)
+        if value is not None:
+            return value, name
+    return None, names[0]
+
+
+def _target(
+    settings: Any,
+    *,
+    name: str,
+    label: str,
+    switch: str,
+    base: tuple[str, ...],
+    table: tuple[str, ...],
+    fields: dict[str, tuple[str, ...]],
+    extra_missing: Iterable[str] = (),
+) -> WriteTarget:
+    base_id, base_setting = _first(settings, *base)
+    table_id, table_setting = _first(settings, *table)
+    missing = [s for v, s in ((base_id, base_setting), (table_id, table_setting)) if v is None]
+    missing.extend(extra_missing)
+    resolved: dict[str, str] = {}
+    sources: dict[str, str] = {}
+    for logical, names in fields.items():
+        value, setting = _first(settings, *names)
+        sources[logical] = setting
+        if value is not None:
+            resolved[logical] = value
+    return WriteTarget(
+        name=name,
+        label=label,
+        switch=switch,
+        live=_switch(settings, switch),
+        base_id=base_id,
+        table_id=table_id,
+        fields=MappingProxyType(resolved),
+        field_settings=MappingProxyType(sources),
+        missing=tuple(missing),
+        table_setting=table_setting,
+    )
+
+
+def _spec_fields(spec: airtable_reader.TableSpec) -> dict[str, tuple[str, ...]]:
+    """The reader's settings for every field of a table, with its fallback."""
+    return {
+        f.name: tuple(s for s in (f.setting, f.fallback) if s)
+        for f in (*spec.required, *spec.optional)
+    }
+
+
+_USERS_OVERRIDES = "AIRTABLE_SYNC_WRITE_USERS_FIELD_NAMES"
+
+
+def _users_target(settings: Any) -> WriteTarget:
+    fields = _spec_fields(airtable_reader.USERS)
+    target = _target(
+        settings,
+        name="users",
+        label="Users",
+        switch=SWITCH_USERS,
+        base=("AIRTABLE_SYNC_WRITE_USERS_BASE", "RENPHIL_HUB_BASE_ID"),
+        table=("AIRTABLE_SYNC_WRITE_USERS_TABLE", "USERS_TABLE"),
+        fields=fields,
+    )
+    raw = _setting(settings, _USERS_OVERRIDES)
+    if raw is None:
+        return target
+    resolved = dict(target.fields)
+    sources = dict(target.field_settings)
+    bad: list[str] = []
+    for part in raw.split(";"):
+        if not part.strip():
+            continue
+        logical, sep, airtable_name = part.partition("=")
+        logical, airtable_name = logical.strip(), airtable_name.strip()
+        if not sep or logical not in fields or not airtable_name:
+            bad.append(f"{_USERS_OVERRIDES} ({part.strip()!r})")
+            continue
+        resolved[logical], sources[logical] = airtable_name, _USERS_OVERRIDES
+    return WriteTarget(
+        name=target.name,
+        label=target.label,
+        switch=target.switch,
+        live=target.live,
+        base_id=target.base_id,
+        table_id=target.table_id,
+        fields=MappingProxyType(resolved),
+        field_settings=MappingProxyType(sources),
+        missing=target.missing + tuple(bad),
+        table_setting=target.table_setting,
+    )
+
+
+def build_write_config(settings: Any) -> WriteConfig:
+    """Resolve every write target from `settings`. Never raises: a target
+    that is not configured raises writeback_not_configured when it is used,
+    so one missing table never blocks the others."""
+    clusters = _target(
+        settings,
+        name="clusters",
+        label="Cluster (Fund & Program Tracker)",
+        switch=SWITCH_SCOPES,
+        base=("AIRTABLE_SYNC_WRITE_CLUSTERS_BASE", "AIRTABLE_FUND_PROGRAM_BASE_ID"),
+        table=("AIRTABLE_SYNC_WRITE_CLUSTERS_TABLE",),
+        fields={
+            "record_id": ("AIRTABLE_SYNC_WRITE_CLUSTERS_RECORD_ID_FIELD", "AIRTABLE_SYNC_CLUSTERS_RECORD_ID_FIELD"),
+            "name": ("AIRTABLE_SYNC_WRITE_CLUSTERS_NAME_FIELD", "AIRTABLE_SYNC_CLUSTERS_NAME_FIELD"),
+        },
+    )
+    programs = _target(
+        settings,
+        name="programs",
+        label="Master List of Funds & Sub-Programs",
+        switch=SWITCH_SCOPES,
+        base=("AIRTABLE_SYNC_WRITE_PROGRAMS_BASE", "AIRTABLE_FUND_PROGRAM_BASE_ID"),
+        table=("AIRTABLE_SYNC_WRITE_PROGRAMS_TABLE",),
+        fields={
+            "record_id": ("AIRTABLE_SYNC_WRITE_PROGRAMS_RECORD_ID_FIELD", "AIRTABLE_SYNC_PROGRAMS_RECORD_ID_FIELD"),
+            "name": ("AIRTABLE_SYNC_WRITE_PROGRAMS_NAME_FIELD", "AIRTABLE_SYNC_PROGRAMS_NAME_FIELD"),
+            "cluster_link": ("AIRTABLE_SYNC_WRITE_PROGRAMS_CLUSTER_LINK_FIELD",),
+        },
+    )
+    # The local link ("Program Cluster") lives in the RenPhil Hub base, in
+    # the copies the sync reads, so it uses the read settings as they are.
+    programs_local = _target(
+        settings,
+        name="programs_local",
+        label="Public incl. Finance Dashboard (RenPhil Hub)",
+        switch=SWITCH_SCOPES,
+        base=("RENPHIL_HUB_BASE_ID",),
+        table=("AIRTABLE_SYNC_PROGRAMS_TABLE",),
+        fields={
+            "record_id": ("AIRTABLE_SYNC_PROGRAMS_RECORD_ID_FIELD",),
+            "cluster_link": ("AIRTABLE_SYNC_PROGRAMS_CLUSTER_LINK_FIELD",),
+        },
+    )
+    clusters_local = _target(
+        settings,
+        name="clusters_local",
+        label="Cluster (RenPhil Hub)",
+        switch=SWITCH_SCOPES,
+        base=("RENPHIL_HUB_BASE_ID",),
+        table=("AIRTABLE_SYNC_CLUSTERS_TABLE",),
+        fields={"record_id": ("AIRTABLE_SYNC_CLUSTERS_RECORD_ID_FIELD",)},
+    )
+    program_roles = _target(
+        settings,
+        name="program_roles",
+        label="Program Roles",
+        switch=SWITCH_PROGRAM_ROLES,
+        base=("AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_BASE", "RENPHIL_HUB_BASE_ID"),
+        table=("AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_TABLE", "AIRTABLE_SYNC_PROGRAM_ROLES_TABLE"),
+        fields={
+            "employee_record_id": (
+                "AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_EMPLOYEE_RECORD_ID_FIELD",
+                "AIRTABLE_SYNC_PROGRAM_ROLES_EMPLOYEE_RECORD_ID_FIELD",
+            ),
+            "program_record_id": (
+                "AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_PROGRAM_RECORD_ID_FIELD",
+                "AIRTABLE_SYNC_PROGRAM_ROLES_PROGRAM_RECORD_ID_FIELD",
+            ),
+            "designation": (
+                "AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_DESIGNATION_FIELD",
+                "AIRTABLE_SYNC_PROGRAM_ROLES_DESIGNATION_FIELD",
+            ),
+        },
+    )
+    api_key, _ = _first(settings, "AIRTABLE_SYNC_WRITE_API_KEY", "AIRTABLE_API_KEY")
+    return WriteConfig(
+        api_key=api_key,
+        clusters=clusters,
+        programs=programs,
+        programs_local=programs_local,
+        clusters_local=clusters_local,
+        users=_users_target(settings),
+        program_roles=program_roles,
+    )
+
+
+# ---------------------------------------------------------
+# Locating a row: formulas
+# ---------------------------------------------------------
+
+
+def check_record_id(value: Any) -> str:
+    """The record id, trimmed, or invalid_value. Checked before it goes into
+    any formula."""
+    text = str(value).strip() if value is not None else ""
+    if not _RECORD_ID.match(text):
+        raise AirtableSyncError(INVALID_VALUE, f"{text[:40]!r} is not an Airtable record id.")
+    return text
+
+
+def formula_string(value: str) -> str:
+    """`value` as a single-quoted Airtable formula string literal."""
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace("'", "\\'")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    return f"'{escaped}'"
+
+
+def formula_field(name: str) -> str:
+    """`{name}`. A field name holding a brace can't be referenced safely."""
+    if "{" in name or "}" in name:
+        raise AirtableSyncError(
+            WRITEBACK_NOT_CONFIGURED, f"The Airtable field name {name!r} holds a brace, which a formula can't name."
+        )
+    return "{" + name + "}"
+
+
+@dataclass(frozen=True)
+class Locator:
+    """How a row is found. Build with the class methods; `formula(target)`
+    is the filterByFormula text for that target's field names."""
+
+    kind: str  # record_id / pair / email / name
+    values: tuple[str, ...]
+
+    @classmethod
+    def record_id(cls, record_id: str) -> Locator:
+        """The row whose "Record ID" column equals the id."""
+        return cls("record_id", (check_record_id(record_id),))
+
+    @classmethod
+    def pair(cls, employee_record_id: str, program_record_id: str) -> Locator:
+        """The Program Roles row of one (employee, program) pair."""
+        return cls("pair", (check_record_id(employee_record_id), check_record_id(program_record_id)))
+
+    @classmethod
+    def email(cls, address: str) -> Locator:
+        """Users rows whose Work Email or Alias Email is the address
+        (trimmed, case-insensitive)."""
+        text = (address or "").strip().lower()
+        if not text:
+            raise AirtableSyncError(INVALID_VALUE, "An email address is needed to look a person up.")
+        return cls("email", (text,))
+
+    @classmethod
+    def name(cls, name: str) -> Locator:
+        """Rows whose Name is `name` (trimmed, case-insensitive): the
+        duplicate check before a scope is created."""
+        text = (name or "").strip()
+        if not text:
+            raise AirtableSyncError(INVALID_VALUE, "A name is needed to look a row up.")
+        return cls("name", (text,))
+
+    def formula(self, target: WriteTarget) -> str:
+        if self.kind == "record_id":
+            return f"{formula_field(target.field_name('record_id'))} = {formula_string(self.values[0])}"
+        if self.kind == "pair":
+            employee = formula_field(target.field_name("employee_record_id"))
+            program = formula_field(target.field_name("program_record_id"))
+            return (
+                f"AND({employee} = {formula_string(self.values[0])}, "
+                f"{program} = {formula_string(self.values[1])})"
+            )
+        if self.kind == "email":
+            value = formula_string(self.values[0])
+            work = formula_field(target.field_name("work_email"))
+            alias = formula_field(target.field_name("alias_email"))
+            return f"OR(LOWER(TRIM({work} & '')) = {value}, LOWER(TRIM({alias} & '')) = {value})"
+        if self.kind == "name":
+            name_field = formula_field(target.field_name("name"))
+            return f"LOWER(TRIM({name_field} & '')) = {formula_string(self.values[0].lower())}"
+        raise ValueError(f"unknown locator kind {self.kind!r}")
+
+    def describe(self) -> str:
+        if self.kind == "pair":
+            return f"employee {self.values[0]} on program {self.values[1]}"
+        return f"{self.kind.replace('_', ' ')} {self.values[0]}"
+
+
+# ---------------------------------------------------------
+# Results
+# ---------------------------------------------------------
+
+WRITTEN = "written"
+SIMULATED = "simulated"
+UNCHANGED = "unchanged"  # a link entry already present / already absent
+
+
+@dataclass(frozen=True)
+class LocatedRow:
+    """A row found by a filtered list call. `fields` is its live content,
+    by Airtable field name (Airtable leaves empty cells out)."""
+
+    row_id: str
+    fields: Mapping[str, Any]
+
+    def value(self, target: WriteTarget, logical: str) -> Any:
+        return self.fields.get(target.field_name(logical))
+
+
+@dataclass(frozen=True)
+class WriteResult:
+    """What one operation did. `before` is the row's live fields (None for a
+    create); `sent` is what was (or would have been) sent, by Airtable field
+    name; `row_id` is None for a simulated create."""
+
+    operation: str  # update / create / delete / link_add / link_remove
+    target: str
+    row_id: str | None
+    before: Mapping[str, Any] | None
+    sent: Mapping[str, Any]
+    status: str  # written / simulated / unchanged
+
+    @property
+    def written(self) -> bool:
+        return self.status == WRITTEN
+
+    @property
+    def simulated(self) -> bool:
+        return self.status == SIMULATED
+
+
+# ---------------------------------------------------------
+# Converting a Hub value to a cell (§5.9)
+# ---------------------------------------------------------
+
+TEXT_TYPES = frozenset({"singleLineText", "multilineText", "email", "url", "phoneNumber", "richText"})
+COMPUTED_TYPES = frozenset(
+    {
+        "formula", "rollup", "multipleLookupValues", "lookup", "count", "autoNumber",
+        "createdTime", "lastModifiedTime", "createdBy", "lastModifiedBy", "button",
+        "externalSyncSource", "aiText", "manualSort",
+    }
+)
+
+
+def _choice(info: FieldInfo, value: str) -> str:
+    """Airtable's spelling of the choice equal to `value` (exactly, else
+    case-insensitively), or invalid_option."""
+    if value in info.choices:
+        return value
+    folded = [c for c in info.choices if c.casefold() == value.casefold()]
+    if len(folded) == 1:
+        return folded[0]
+    raise AirtableSyncError(
+        INVALID_OPTION,
+        f"{value!r} is not an option of the Airtable field {info.name!r}.",
+        field=info.name,
+        value=value,
+    )
+
+
+def convert_value(info: FieldInfo, value: Any) -> Any:
+    """The cell to send for a Hub value, by the field's live type. None
+    (or blank text) clears a text, date, select or link cell."""
+    kind = info.type
+    if kind in COMPUTED_TYPES:
+        raise AirtableSyncError(
+            FIELD_NOT_WRITABLE, f"The Airtable field {info.name!r} is computed ({kind}) and can't be written.",
+            field=info.name,
+        )
+    if kind in TEXT_TYPES:
+        return normalize.text(value)
+    if kind == "checkbox":
+        if value is None:
+            return False
+        if isinstance(value, bool):
+            return value
+        raise AirtableSyncError(INVALID_VALUE, f"The checkbox {info.name!r} needs true or false.", field=info.name)
+    if kind == "date":
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        text = normalize.iso_date(value)
+        try:
+            date.fromisoformat(text or "")
+        except ValueError:
+            raise AirtableSyncError(INVALID_VALUE, f"{value!r} is not a date for {info.name!r}.", field=info.name) from None
+        return text
+    if kind == "dateTime":
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        text = normalize.iso_datetime(value)
+        try:
+            datetime.fromisoformat((text or "").replace("Z", "+00:00"))
+        except ValueError:
+            raise AirtableSyncError(
+                INVALID_VALUE, f"{value!r} is not a date and time for {info.name!r}.", field=info.name
+            ) from None
+        return text
+    if kind == "singleSelect":
+        text = normalize.text(value)
+        return None if text is None else _choice(info, text)
+    if kind == "multipleSelects":
+        if value is None:
+            parts: list[str] = []
+        elif isinstance(value, str):
+            parts = [p.strip() for p in value.split(",") if p.strip()]
+        else:
+            parts = normalize.multi(value)
+        return [_choice(info, p) for p in dict.fromkeys(parts)]
+    if kind == "multipleRecordLinks":
+        if value is None:
+            return []
+        if isinstance(value, str):
+            value = [value]
+        return [check_record_id(v) for v in dict.fromkeys(value)]
+    raise AirtableSyncError(
+        FIELD_NOT_WRITABLE, f"The Airtable field {info.name!r} is a {kind} field, which the Hub does not write.",
+        field=info.name,
+    )
+
+
+# ---------------------------------------------------------
+# The writer
+# ---------------------------------------------------------
+
+
+def _scrub(message: str, secret: str | None) -> str:
+    return message.replace(secret, "***") if secret else message
+
+
+class AirtableWriter:
+    """Every write operation, on one config and one sink. The schema of each
+    table is read once per writer and cached: make one writer per request
+    or per job. With no sink given, the production sink is made on first use
+    (writeback_not_configured when no token is set)."""
+
+    def __init__(self, config: WriteConfig, sink: AirtableSink | None = None) -> None:
+        self.config = config
+        self._sink = sink
+        self._schemas: dict[TableRef, dict[str, FieldInfo]] = {}
+
+    # -- plumbing ------------------------------------------------------
+
+    @property
+    def sink(self) -> AirtableSink:
+        if self._sink is None:
+            self._sink = PyairtableSink(self.config.require_token())
+        return self._sink
+
+    def _call(self, target: WriteTarget, what: str, fn: Callable[[], Any]) -> Any:
+        """Run one sink call; turn a failure into a short AirtableSyncError.
+        Neither the log line nor the message carries the token."""
+        secret = self.config.api_key
+        try:
+            return fn()
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            logger.warning(
+                "Airtable write-back: %s on %s (%s) failed: %s",
+                what, target.label, target.table_id, _scrub(str(exc), secret),
+            )
+            if status in (401, 403):
+                raise AirtableSyncError(
+                    AIRTABLE_TOKEN_REFUSED,
+                    f"Airtable refused the token (HTTP {status}) while {what} the {target.label} table.",
+                    status=status, target=target.name,
+                ) from None
+            raise AirtableSyncError(
+                AIRTABLE_WRITE_FAILED,
+                f"Airtable answered HTTP {status or '?'} while {what} the {target.label} table.",
+                status=status, target=target.name,
+            ) from None
+        except requests.RequestException as exc:
+            logger.warning(
+                "Airtable write-back: %s on %s (%s) failed: %s",
+                what, target.label, target.table_id, _scrub(repr(exc), secret),
+            )
+            raise AirtableSyncError(
+                AIRTABLE_UNREACHABLE,
+                f"Could not reach Airtable ({type(exc).__name__}) while {what} the {target.label} table.",
+                target=target.name,
+            ) from None
+
+    def schema(self, target: WriteTarget) -> dict[str, FieldInfo]:
+        """The table's live fields, read once per writer."""
+        ref = target.ref
+        if ref not in self._schemas:
+            try:
+                self._schemas[ref] = self._call(target, "reading the schema of", lambda: self.sink.field_schema(ref))
+            except KeyError:
+                raise AirtableSyncError(
+                    WRITEBACK_NOT_CONFIGURED,
+                    f"The {target.label} table ({target.table_id}, {target.table_setting}) is not in the Airtable "
+                    f"base {target.base_id}.",
+                    target=target.name,
+                    missing=[target.table_setting],
+                ) from None
+        return self._schemas[ref]
+
+    def field_info(self, target: WriteTarget, airtable_name: str, setting: str | None = None) -> FieldInfo:
+        info = self.schema(target).get(airtable_name)
+        if info is None:
+            where = f" ({setting})" if setting else ""
+            raise AirtableSyncError(
+                AIRTABLE_FIELD_MISSING,
+                f"The field {airtable_name!r}{where} is not in the Airtable {target.label} table.",
+                field=airtable_name, target=target.name,
+            )
+        return info
+
+    def convert(
+        self, target: WriteTarget, values: Mapping[str, Any], extra_fields: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Hub values (by logical name), plus fixed cells by Airtable name,
+        converted into the cells to send (by Airtable name)."""
+        cells: dict[str, Any] = {}
+        for logical, value in values.items():
+            airtable_name = target.field_name(logical)
+            info = self.field_info(target, airtable_name, target.field_settings.get(logical))
+            cells[airtable_name] = convert_value(info, value)
+        for airtable_name, value in (extra_fields or {}).items():
+            cells[airtable_name] = convert_value(self.field_info(target, airtable_name), value)
+        return cells
+
+    # -- reading -------------------------------------------------------
+
+    def find(self, target: WriteTarget, locator: Locator) -> list[LocatedRow]:
+        """Every row matching the locator: a filtered list call on the
+        target's own table (never a get-by-id)."""
+        formula = locator.formula(target)
+        ref = target.ref
+        rows = self._call(target, "searching", lambda: self.sink.find(ref, formula))
+        return [LocatedRow(r["id"], MappingProxyType(dict(r.get("fields") or {}))) for r in rows or []]
+
+    def locate(self, target: WriteTarget, locator: Locator) -> LocatedRow:
+        """The ONE row matching the locator, with its live fields."""
+        rows = self.find(target, locator)
+        if not rows:
+            raise AirtableSyncError(
+                AIRTABLE_RECORD_NOT_FOUND,
+                f"No row in the Airtable {target.label} table for {locator.describe()}.",
+                target=target.name,
+            )
+        if len(rows) > 1:
+            raise AirtableSyncError(
+                AIRTABLE_RECORD_AMBIGUOUS,
+                f"{len(rows)} rows in the Airtable {target.label} table match {locator.describe()}. "
+                "Exactly one is needed.",
+                target=target.name, row_ids=[r.row_id for r in rows],
+            )
+        return rows[0]
+
+    def require_absent(self, target: WriteTarget, locator: Locator) -> None:
+        rows = self.find(target, locator)
+        if rows:
+            raise AirtableSyncError(
+                AIRTABLE_RECORD_EXISTS,
+                f"The Airtable {target.label} table already has a row for {locator.describe()}.",
+                target=target.name, row_ids=[r.row_id for r in rows],
+            )
+
+    # -- writing -------------------------------------------------------
+
+    def update(self, target: WriteTarget, locator: Locator, values: Mapping[str, Any]) -> WriteResult:
+        """Change one or more cells (by logical name) on the ONE located row."""
+        if not values:
+            raise ValueError("update needs at least one value")
+        row = self.locate(target, locator)
+        cells = self.convert(target, values)
+        if target.live:
+            self._call(target, "updating", lambda: self.sink.update(target.ref, row.row_id, cells))
+        return WriteResult("update", target.name, row.row_id, row.fields, MappingProxyType(cells),
+                           WRITTEN if target.live else SIMULATED)
+
+    def create(
+        self,
+        target: WriteTarget,
+        values: Mapping[str, Any],
+        *,
+        absent: Locator | Iterable[Locator],
+        extra_fields: Mapping[str, Any] | None = None,
+    ) -> WriteResult:
+        """Create a row after checking that no row matches `absent` (one or
+        several locators: e.g. a name, an email, a pair)."""
+        locators = [absent] if isinstance(absent, Locator) else list(absent)
+        if not locators:
+            raise ValueError("create needs at least one locator to check")
+        for locator in locators:
+            self.require_absent(target, locator)
+        cells = self.convert(target, values, extra_fields)
+        row_id = None
+        if target.live:
+            created = self._call(target, "creating a row in", lambda: self.sink.create(target.ref, cells))
+            row_id = (created or {}).get("id")
+        return WriteResult("create", target.name, row_id, None, MappingProxyType(cells),
+                           WRITTEN if target.live else SIMULATED)
+
+    def delete(self, target: WriteTarget, locator: Locator) -> WriteResult:
+        """Delete the ONE located row."""
+        row = self.locate(target, locator)
+        if target.live:
+            self._call(target, "deleting a row in", lambda: self.sink.delete(target.ref, row.row_id))
+        return WriteResult("delete", target.name, row.row_id, row.fields, MappingProxyType({}),
+                           WRITTEN if target.live else SIMULATED)
+
+    def change_link(
+        self,
+        target: WriteTarget,
+        locator: Locator,
+        link_field: str,
+        linked_target: WriteTarget,
+        linked_locator: Locator,
+        *,
+        add: bool,
+    ) -> WriteResult:
+        """Add or remove ONE entry of a link cell, keeping the others. Both
+        rows are located (the linked row's id is what the cell holds); the
+        cell is read live and written back whole."""
+        row = self.locate(target, locator)
+        linked = self.locate(linked_target, linked_locator)
+        airtable_name = target.field_name(link_field)
+        info = self.field_info(target, airtable_name, target.field_settings.get(link_field))
+        if info.type != "multipleRecordLinks":
+            raise AirtableSyncError(
+                FIELD_NOT_WRITABLE, f"The Airtable field {airtable_name!r} is not a link field ({info.type}).",
+                field=airtable_name,
+            )
+        linked_table = linked_target.table_id or ""
+        if info.linked_table_id and linked_table.startswith("tbl") and info.linked_table_id != linked_table:
+            raise AirtableSyncError(
+                WRITEBACK_NOT_CONFIGURED,
+                f"The Airtable field {airtable_name!r} links to table {info.linked_table_id}, not to the "
+                f"{linked_target.label} table ({linked_table}).",
+                field=airtable_name,
+            )
+        current = [str(v) for v in (row.fields.get(airtable_name) or [])]
+        operation = "link_add" if add else "link_remove"
+        present = linked.row_id in current
+        if present == add:
+            return WriteResult(operation, target.name, row.row_id, row.fields, MappingProxyType({}), UNCHANGED)
+        new = current + [linked.row_id] if add else [v for v in current if v != linked.row_id]
+        cells = {airtable_name: convert_value(info, new)}
+        if target.live:
+            self._call(target, "updating", lambda: self.sink.update(target.ref, row.row_id, cells))
+        return WriteResult(operation, target.name, row.row_id, row.fields, MappingProxyType(cells),
+                           WRITTEN if target.live else SIMULATED)
+
+
+__all__ = [
+    "AIRTABLE_FIELD_MISSING",
+    "AIRTABLE_RECORD_AMBIGUOUS",
+    "AIRTABLE_RECORD_EXISTS",
+    "AIRTABLE_RECORD_NOT_FOUND",
+    "AIRTABLE_TOKEN_REFUSED",
+    "AIRTABLE_UNREACHABLE",
+    "AIRTABLE_WRITE_FAILED",
+    "AirtableSink",
+    "AirtableWriter",
+    "CREATE_RETRY",
+    "FIELD_NOT_WRITABLE",
+    "FieldInfo",
+    "GENERAL_FAILURE_CODES",
+    "INVALID_OPTION",
+    "INVALID_VALUE",
+    "LocatedRow",
+    "Locator",
+    "PyairtableSink",
+    "SAFE_RETRY",
+    "SWITCHES",
+    "TableRef",
+    "WRITEBACK_NOT_CONFIGURED",
+    "WRITE_REQUEST_TIMEOUT",
+    "WriteConfig",
+    "WriteResult",
+    "WriteTarget",
+    "build_write_config",
+    "check_record_id",
+    "convert_value",
+    "formula_string",
+    "is_general_failure",
+    "write_modes",
+]

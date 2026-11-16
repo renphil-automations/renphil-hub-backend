@@ -399,6 +399,48 @@ class Settings(BaseSettings):
     AIRTABLE_SYNC_USERS_OFFICE_LOCATION_FIELD: str | None = None
     AIRTABLE_SYNC_USERS_TECH_STACK_FIELD: str | None = None
 
+    # ── 2-way sync: writing to Airtable (plan_airtable_two_way_sync §5.2, §5.8) ──
+    # Read by services/airtable_sync/airtable_writer.py only. Dev, Sandbox and
+    # prod read the SAME Airtable bases, so each switch is off unless set to
+    # true: with a switch off, the writer locates, reads and validates but
+    # never writes, and reports the operation as simulated.
+    AIRTABLE_SYNC_WRITE_SCOPES: bool = False  # clusters, programs, both cluster-link cells
+    AIRTABLE_SYNC_WRITE_USERS: bool = False  # Users HR fields and new Users rows
+    AIRTABLE_SYNC_WRITE_PROGRAM_ROLES: bool = False  # Program Roles cells, new and deleted rows
+    # The token for writes. Blank → AIRTABLE_API_KEY. A secret: never log it.
+    AIRTABLE_SYNC_WRITE_API_KEY: str | None = None
+    # Scope names are written to the SOURCE tables in Fund & Program Tracker,
+    # not to the synced copies the sync reads. Base blank →
+    # AIRTABLE_FUND_PROGRAM_BASE_ID. Tables have no default: unset → the
+    # target is "not configured". Field names blank → the sync's read setting
+    # (AIRTABLE_SYNC_CLUSTERS_* / AIRTABLE_SYNC_PROGRAMS_*).
+    AIRTABLE_SYNC_WRITE_CLUSTERS_BASE: str | None = None
+    AIRTABLE_SYNC_WRITE_CLUSTERS_TABLE: str | None = None  # source "Cluster"
+    AIRTABLE_SYNC_WRITE_CLUSTERS_RECORD_ID_FIELD: str | None = None
+    AIRTABLE_SYNC_WRITE_CLUSTERS_NAME_FIELD: str | None = None
+    AIRTABLE_SYNC_WRITE_PROGRAMS_BASE: str | None = None
+    AIRTABLE_SYNC_WRITE_PROGRAMS_TABLE: str | None = None  # source "Master List of Funds & Sub-Programs"
+    AIRTABLE_SYNC_WRITE_PROGRAMS_RECORD_ID_FIELD: str | None = None
+    AIRTABLE_SYNC_WRITE_PROGRAMS_NAME_FIELD: str | None = None
+    # The source Master List's link to the source Cluster table ("Cluster").
+    # No fallback: the copy's link setting names a different field.
+    AIRTABLE_SYNC_WRITE_PROGRAMS_CLUSTER_LINK_FIELD: str | None = None
+    # Users and Program Roles: where Airtable accepts writes is not settled
+    # (plan §4, B-1). Blank → the base and table the sync reads
+    # (RENPHIL_HUB_BASE_ID, USERS_TABLE / AIRTABLE_SYNC_PROGRAM_ROLES_TABLE);
+    # field names blank → the sync's read settings.
+    AIRTABLE_SYNC_WRITE_USERS_BASE: str | None = None
+    AIRTABLE_SYNC_WRITE_USERS_TABLE: str | None = None
+    # Users field names that differ in the write target, as
+    # "logical=Airtable name;logical=Airtable name" (logical names as in
+    # airtable_reader.USERS, e.g. "status=Employee Status;record_id=Record ID").
+    AIRTABLE_SYNC_WRITE_USERS_FIELD_NAMES: str | None = None
+    AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_BASE: str | None = None
+    AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_TABLE: str | None = None
+    AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_EMPLOYEE_RECORD_ID_FIELD: str | None = None
+    AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_PROGRAM_RECORD_ID_FIELD: str | None = None
+    AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_DESIGNATION_FIELD: str | None = None
+
     # ══════════════════════════════════════════════════════════════════
     # Cloudflare R2: headshots copied by the Airtable sync (plan v2 §7)
     # ══════════════════════════════════════════════════════════════════

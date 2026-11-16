@@ -38,6 +38,23 @@ _SYNC_RETRY_STRATEGY = _pyairtable_retry_strategy(status_forcelist=(429, 500, 50
 _REQUEST_TIMEOUT = (10, 60)
 
 
+def _with_timeout(api: Api, timeout: tuple[float, float] = _REQUEST_TIMEOUT) -> Api:
+    """Make `api` really use a timeout. pyairtable 3.4.0 stores
+    `Api(timeout=...)` but never passes it on: its `request` calls
+    `session.request` without one, so a stalled Airtable would hang the
+    caller's thread for good. The session gets a default here instead; a
+    timeout passed explicitly still wins. It applies per attempt, so the
+    retry strategy can multiply it."""
+    send = api.session.request
+
+    def request(method: Any = None, url: Any = None, **kwargs: Any) -> Any:
+        kwargs.setdefault("timeout", timeout)
+        return send(method=method, url=url, **kwargs)
+
+    api.session.request = request  # type: ignore[method-assign]
+    return api
+
+
 class AirtableSyncConfigError(Exception):
     """A setting the sync needs is missing. The message names it."""
 
@@ -69,7 +86,7 @@ def designation_choices() -> list[str]:
     table_id = _require("AIRTABLE_SYNC_PROGRAM_ROLES_TABLE")
     field_name = _require("AIRTABLE_SYNC_PROGRAM_ROLES_DESIGNATION_FIELD")
 
-    api = Api(_require("AIRTABLE_API_KEY"))
+    api = _with_timeout(Api(_require("AIRTABLE_API_KEY")))
     table_schema = api.base(base_id).schema().table(table_id)
     for field in table_schema.fields:
         if field.name == field_name:
@@ -286,7 +303,7 @@ class PyairtableSource:
     table. Nothing here writes to Airtable."""
 
     def __init__(self, config: SyncConfig) -> None:
-        self._api = Api(config.api_key, timeout=_REQUEST_TIMEOUT, retry_strategy=_SYNC_RETRY_STRATEGY)
+        self._api = _with_timeout(Api(config.api_key, timeout=_REQUEST_TIMEOUT, retry_strategy=_SYNC_RETRY_STRATEGY))
         self._base_id = config.base_id
         self._schema = None
 
