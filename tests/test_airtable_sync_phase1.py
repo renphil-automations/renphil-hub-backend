@@ -257,11 +257,15 @@ class TestScopeType(SyncFixture):
         one = self.client.get(f"/v2/rbac/scopes/{self.scope_a}", headers=self.admin)
         self.assertEqual(one.json()["data"]["type"], "cluster")
 
-    def test_type_cannot_be_sent_on_create(self) -> None:
+    def test_type_can_be_sent_on_create(self) -> None:
+        # Since R-2 (plan_scope_types_revert_2026-11-20 R1, R2): set on
+        # create, never on update (below). tests/test_scope_types_api.py
+        # covers the rest.
         res = self.client.post(
             "/v2/rbac/scopes", json={"key": "new_scope", "name": "New", "type": "cluster"}, headers=self.admin
         )
-        self.assertEqual(res.status_code, 422, res.text)
+        self.assertEqual(res.status_code, 201, res.text)
+        self.assertEqual((res.json()["data"]["type"], res.json()["data"]["origin"]), ("cluster", "Hub"))
 
     def test_type_cannot_be_sent_on_update(self) -> None:
         res = self.client.patch(f"/v2/rbac/scopes/{self.scope_a}", json={"type": "cluster"}, headers=self.admin)

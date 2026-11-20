@@ -38,6 +38,14 @@ from sqlalchemy import (
 
 from app.db_v2.database import BaseV2
 
+# scopes.type values (NULL is a plain "Scope").
+SCOPE_TYPES = ("cluster", "program")
+
+# scopes.origin values (plan_scope_types_revert_2026-11-20 R8).
+ORIGIN_HUB = "Hub"
+ORIGIN_AIRTABLE = "Airtable"
+ORIGINS = (ORIGIN_HUB, ORIGIN_AIRTABLE)
+
 
 class ScopeV2(BaseV2):
     """One scope. A "super scope" is just a scope with children."""
@@ -115,16 +123,25 @@ class ScopeV2(BaseV2):
     # unclearability too — `update_scope` writes only name/description.
     is_system = Column(Boolean, nullable=False, default=False)
 
-    # What the Airtable sync made this scope from
-    # (AI Docs/plan_airtable_sync_v2_2026-10-21.md §4.1): 'cluster' or
-    # 'program'. NULL is an ordinary Hub scope. Having children does NOT make
-    # a scope a cluster — an admin can nest any scopes by hand — so the
+    # 'cluster' or 'program' (AI Docs/plan_airtable_sync_v2_2026-10-21.md
+    # §4.1). NULL is a plain "Scope": Hub-only, never sent to Airtable, and
+    # never matched by name by the sync (plan_scope_types_revert_2026-11-20
+    # R6). Having children does NOT make a scope a cluster, so the
     # frontend's graph colours read this, not the edge table.
     #
-    # Written ONLY by the sync, when it creates or links a scope, and never
-    # flipped between the two values. Absent from both scope request bodies
-    # (StrictRequestModel, so sending it is a 422), same as is_universal.
+    # Set once: by an admin on create (CreateScopeRequest.type), or by the
+    # sync when it creates a scope or links one by Record ID. Never changed
+    # afterwards (R2): UpdateScopeRequest has no `type` (422). The edge rules
+    # read it (rbac_graph_service.validate_scope_edge, R10).
     type = Column(String(16), nullable=True)
+
+    # Where the scope was made: 'Hub' (an admin, POST /v2/rbac/scopes) or
+    # 'Airtable' (created or linked by the sync). Server-set, in no request
+    # body, never read from Airtable and never merged (R8). A Hub-made scope
+    # that the sync links later keeps 'Hub' (plan §6). Nullable only so test
+    # fixtures that insert scopes directly keep working: every real write
+    # path sets it, and scripts/migrate_scope_origin.py backfills old rows.
+    origin = Column(String(64), nullable=True)
 
     # The Airtable "Record ID"/"Record Id" COLUMN of the cluster or program
     # this scope mirrors (never the API id). Never set on the universal or
@@ -139,6 +156,10 @@ class ScopeV2(BaseV2):
         CheckConstraint(
             "type IS NULL OR type IN ('cluster', 'program')",
             name="ck_scopes_type",
+        ),
+        CheckConstraint(
+            "origin IS NULL OR origin IN ('Hub', 'Airtable')",
+            name="ck_scopes_origin",
         ),
         # Partial, both dialect predicates — see uq_scopes_single_universal.
         Index(

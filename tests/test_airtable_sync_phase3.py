@@ -212,7 +212,9 @@ class SyncFixture(unittest.TestCase):
         self.all_scopes = scope("all_scopes", "All Scopes", universal=True, system=True)
         self.hub_scope = scope("hub", "Hub", public=True)
         self.studio = scope("studio", "Studio")  # hand-made Hub-only scope (S6)
-        self.math = scope("ai_for_math", "AI for Math")  # links by name (K3)
+        # A Hub-made Program: links by name (K3). Typed since R-2: a plain
+        # (NULL-type) scope is never matched by name (plan_scope_types_revert R6).
+        self.math = scope("ai_for_math", "AI for Math", type="program")
         self.user = UserV2(work_email="ada@renphil.org", name="Ada", has_signed_in=True, created_at=now, updated_at=now)
         db.add(self.user)
         db.commit()
@@ -472,8 +474,8 @@ class TestRename(SyncFixture):
 
     def test_two_unlinked_candidates_is_ambiguous(self) -> None:
         now = _now()
-        for name in ("Ocean", "ocean"):
-            self.db.add(ScopeV2(key=name.lower() + name[0], name=name, is_universal=False, is_public=False, is_system=False, created_at=now))
+        for name in ("Ocean", "ocean"):  # typed: NULL-type scopes are never candidates (R6)
+            self.db.add(ScopeV2(key=name.lower() + name[0], name=name, type="cluster", is_universal=False, is_public=False, is_system=False, created_at=now))
         self.db.commit()
         self.tables[T_CLUSTERS]["records"].append(cluster("recAPIc8", "OCEAN ", "recCOCEAN"))
         self.run_sync(steps=["clusters"])
@@ -757,7 +759,10 @@ class TestEdges(SyncFixture):
         self.run_sync(steps=["programs"])
         sci, space = self.ids(P_SPACE_SCI, SPACE)
         self.db.query(ScopeEdgeV2).filter_by(child_scope_id=sci).delete()
-        create_scope_edge(self.db, sci, space)  # by hand: the program contains its cluster
+        # By hand, the program contains its cluster. Refused for new edges
+        # since R-2 (R10), so inserted directly: an edge from before the rule
+        # (R11), which the sync's cluster -> program edge would now cycle with.
+        self.db.add(ScopeEdgeV2(parent_scope_id=sci, child_scope_id=space, source="manual", created_at=_now()))
         self.db.commit()
         self.db.query(AirtableSyncRecordV2).filter_by(airtable_record_id=P_SPACE_SCI).one().base = {"name": "Space Science"}
         self.db.commit()

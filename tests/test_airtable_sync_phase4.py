@@ -1094,8 +1094,9 @@ class TestScopeResolutions(SyncFixture):
 
     def ambiguous(self) -> tuple[AirtableSyncItemV2, int, int]:
         now = _now()
-        a = ScopeV2(key="climate_a", name="Climate", is_universal=False, is_public=False, is_system=False, created_at=now)
-        b = ScopeV2(key="climate_b", name="climate", is_universal=False, is_public=False, is_system=False, created_at=now)
+        # Typed: NULL-type scopes are never name candidates since R-2 (R6).
+        a = ScopeV2(key="climate_a", name="Climate", type="cluster", is_universal=False, is_public=False, is_system=False, created_at=now)
+        b = ScopeV2(key="climate_b", name="climate", type="cluster", is_universal=False, is_public=False, is_system=False, created_at=now)
         self.db.add_all([a, b])
         self.db.commit()
         self.run_sync(("clusters",))

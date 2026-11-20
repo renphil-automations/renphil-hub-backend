@@ -542,6 +542,10 @@ class TestFullRun(SyncFixture):
 
     def test_missing_program_closes_once_airtable_is_fixed(self) -> None:
         self.run_sync()
+        # A Hub-made Program, so the new row links to it by name: a plain
+        # (NULL-type) scope is never matched by name since R-2 (R6).
+        self.db.get(ScopeV2, self.studio).type = "program"
+        self.db.commit()
         self.tables[T_PROGRAMS]["records"].append({"id": "recAPIp9", "fields": {"Name": "Studio", "Record ID": P_MISSING}})
         run = self.run_sync()
         self.assertEqual(self.items("missing_program"), [])

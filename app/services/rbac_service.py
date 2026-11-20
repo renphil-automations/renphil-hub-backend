@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 from app.db_v2.models.resource_grant import ResourceGrantV2
 from app.db_v2.models.role import RoleEdgeV2, RoleV2
 from app.db_v2.models.role_assignment import RoleAssignmentV2
-from app.db_v2.models.scope import ScopeEdgeV2, ScopeV2
+from app.db_v2.models.scope import ORIGIN_HUB, ORIGINS, SCOPE_TYPES, ScopeEdgeV2, ScopeV2
 from app.db_v2.models.user import UserV2
 # `set_role_rank` was imported here to route rank edits through the validator.
 # That rule is disabled (see rbac_graph_service's "DISABLED: rank changes"
@@ -107,8 +107,11 @@ def serialize_scope(
         "is_universal": bool(scope.is_universal),
         "is_system": bool(scope.is_system),
         "is_public": bool(scope.is_public),
-        # 'cluster' / 'program' / None — set only by the Airtable sync.
+        # 'cluster' / 'program' / None (a plain Scope). Set once, on create
+        # (admin) or by the Airtable sync; never changed.
         "type": scope.type,
+        # 'Hub' / 'Airtable' (None only on rows not yet backfilled).
+        "origin": scope.origin,
         "parent_ids": sorted(parents.get(scope.id, [])),
         "child_ids": sorted(children.get(scope.id, [])),
     }
@@ -397,6 +400,15 @@ def list_scopes(db: Session) -> list[dict]:
     return [serialize_scope(s, parents, children) for s in rows]
 
 
+def list_linked_scope_ids(db: Session) -> list[int]:
+    """Ids of every scope with an Airtable record, any type, for the
+    ADMIN-ONLY GET /v2/rbac/scopes/linked-ids (the edit modal shows a linked
+    scope as linked). Not in `serialize_scope`: every signed-in user reads
+    that, and `linked` stays admin-only (plan_scope_types_revert §6)."""
+    rows = db.query(ScopeV2.id).filter(ScopeV2.airtable_record_id.isnot(None)).order_by(ScopeV2.id).all()
+    return [row[0] for row in rows]
+
+
 def get_scope(db: Session, scope_id: int) -> dict | None:
     scope = db.query(ScopeV2).filter(ScopeV2.id == scope_id).first()
     if scope is None:
@@ -414,6 +426,8 @@ def create_scope(
     is_universal: bool,
     is_public: bool = False,
     parent_ids: Sequence[int] = (),
+    scope_type: str | None = None,
+    origin: str = ORIGIN_HUB,
 ) -> dict:
     """`parent_ids` behaves exactly as it does in ``create_role`` — see there
     for why the edges are written in this transaction rather than by a second
@@ -424,7 +438,29 @@ def create_scope(
 
     `is_public` marks this row as "Any Scope", the lattice's BOTTOM
     (algorithm plan §4.4) — the mirror of `is_universal`'s top, and never the
-    same row as it."""
+    same row as it.
+
+    `scope_type` (None = Scope, 'cluster', 'program') is set here and never
+    again (plan_scope_types_revert_2026-11-20 R2). It is written before the
+    `parent_ids` edges, so the edge type rules (R10) see it. Refused
+    together with `is_universal` / `is_public` (409 `scope_type_locked`).
+
+    `origin` is server-set: 'Hub' for the admin endpoint, 'Airtable' when
+    the sync creates the scope (R8). It is never on a request body."""
+    if scope_type is not None and scope_type not in SCOPE_TYPES:
+        raise ValueError(f"unknown scope type {scope_type!r}")
+    if origin not in ORIGINS:
+        raise ValueError(f"unknown scope origin {origin!r}")
+    if scope_type is not None and (is_universal or is_public):
+        which = "the universal scope" if is_universal else "the public scope"
+        raise RbacGraphError(
+            "scope_type_locked",
+            f"{which.capitalize()} can't have a type: it is neither a Cluster nor a Program.",
+            reason="universal" if is_universal else "public",
+            key=key,
+            type=scope_type,
+        )
+
     if db.query(ScopeV2.id).filter(ScopeV2.key == key).first():
         raise RbacGraphError("duplicate_key", f"A scope with key {key!r} already exists", key=key)
     if db.query(ScopeV2.id).filter(ScopeV2.name == name).first():
@@ -483,6 +519,8 @@ def create_scope(
         is_universal=is_universal,
         is_system=False,
         is_public=is_public,
+        type=scope_type,
+        origin=origin,
         created_at=_utc_now(),
     )
     db.add(scope)

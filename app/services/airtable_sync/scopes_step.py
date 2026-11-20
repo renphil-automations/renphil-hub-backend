@@ -5,13 +5,22 @@ Both steps run the same per-record scope logic (`_ScopeStep.sync_scope`):
 
   match    K3: by Record ID (`scopes.airtable_record_id`), else by a unique
            name (trimmed, case-insensitive) among scopes with NO Record ID
-           that are not the universal, public or a system scope. A linked
-           scope is never matched by name, so one is never stolen.
+           that are not the universal, public or a system scope, and that
+           HAVE a type (Cluster / Program). A linked scope is never matched
+           by name, so one is never stolen. A plain Scope (type NULL) is
+           Hub-only and never matched by name either
+           (plan_scope_types_revert_2026-11-20 R6): a record named like one
+           is held as `scope_name_taken` (R7). A Record ID set by hand on a
+           NULL scope still links it (plan §6).
   create   no match → `rbac_service.create_scope` (not universal, no
-           parents), then `type` and `airtable_record_id` on the new row in
-           the same transaction. `key` = slug of the name, `_2`… on a clash;
-           made once and never changed (S2).
-  link     first match by name → store the Record ID, set `type`.
+           parents, this step's type, Origin "Airtable"), then
+           `airtable_record_id` on the new row in the same transaction.
+           `key` = slug of the name, `_2`… on a clash; made once and never
+           changed (S2).
+  link     first match by name → store the Record ID, set `type`, and
+           Origin "Airtable" only when the scope has none (a Hub-made
+           Cluster / Program keeps "Hub", plan §6). Origin is never read
+           from Airtable and never merged (R8).
   rename   three-way on `name` (S3): Airtable changed, Hub didn't → rename;
            Hub changed only → keep, log `hub_differs`; both → item.
   deleted  a linked scope of this step's type whose Record ID is gone from
@@ -58,7 +67,7 @@ from app.db_v2.models.airtable_sync import AirtableSyncRecordV2
 from app.db_v2.models.resource_grant import ResourceGrantV2
 from app.db_v2.models.role import RoleV2
 from app.db_v2.models.role_assignment import RoleAssignmentV2
-from app.db_v2.models.scope import ScopeEdgeV2, ScopeV2
+from app.db_v2.models.scope import ORIGIN_AIRTABLE, ScopeEdgeV2, ScopeV2
 from app.db_v2.models.user import UserV2
 from app.services import rbac_service
 from app.services.airtable_sync.items import ItemBook
@@ -187,8 +196,12 @@ class ScopeIndex:
         return list(self._by_name.get(name_key(name), ()))
 
     def unlinked_named(self, name: str) -> list[HubScope]:
-        """K3 step 2's candidates: same name, no Record ID, not reserved."""
-        return [hs for hs in self.named(name) if hs.record_id is None and not hs.reserved]
+        """K3 step 2's candidates: same name, no Record ID, not reserved, and
+        typed. A NULL-type scope is never a candidate (R6); `taken_by` still
+        sees it, so the record is held as `scope_name_taken` (R7)."""
+        return [
+            hs for hs in self.named(name) if hs.record_id is None and not hs.reserved and hs.type is not None
+        ]
 
     def unique_key(self, name: str) -> str:
         base = slugify(name)
@@ -455,9 +468,16 @@ class _ScopeStep:
         if self.ctx.dry_run:
             hs = HubScope(id=None, key=key, name=name, type=self.type, record_id=rid, virtual=True)
         else:
-            created = rbac_service.create_scope(self.db, key=key, name=name, description=None, is_universal=False)
+            created = rbac_service.create_scope(
+                self.db,
+                key=key,
+                name=name,
+                description=None,
+                is_universal=False,
+                scope_type=self.type,
+                origin=ORIGIN_AIRTABLE,
+            )
             row = self.db.get(ScopeV2, created["id"])
-            row.type = self.type
             row.airtable_record_id = rid
             self.db.flush()
             hs = HubScope(id=row.id, key=key, name=name, type=self.type, record_id=rid)
@@ -473,6 +493,8 @@ class _ScopeStep:
             row = self.db.get(ScopeV2, hs.id)
             row.airtable_record_id = rid
             row.type = self.type
+            if row.origin is None:  # a Hub-made scope keeps "Hub" (plan §6)
+                row.origin = ORIGIN_AIRTABLE
             row.updated_at = _utc_now()
             self.db.flush()
         self.index.update(hs, record_id=rid, type=self.type, virtual=self.ctx.dry_run)

@@ -23,10 +23,12 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.db_v2.database import get_db_v2
+from app.db_v2.models.scope import ORIGIN_HUB
 from app.dependencies import get_current_user, require_hub_admin
 from app.schemas.rbac import (
     CreateRoleRequest,
     CreateScopeRequest,
+    LinkedScopeIdsAPIResponse,
     RoleAPIResponse,
     RoleListAPIResponse,
     ScopeAPIResponse,
@@ -231,6 +233,22 @@ def list_scopes(db: Session = Depends(get_db_v2)):
     return {"data": rbac_service.list_scopes(db)}
 
 
+# Declared before /scopes/{scope_id}, which would otherwise take "linked-ids"
+# as an id (and 422 on it).
+@router.get(
+    "/scopes/linked-ids",
+    response_model=LinkedScopeIdsAPIResponse,
+    summary="Ids of the scopes linked to Airtable (Hub Admin only)",
+    responses=FORBIDDEN_RESPONSE,
+    dependencies=ADMIN_ONLY,
+)
+def list_linked_scope_ids(db: Session = Depends(get_db_v2)):
+    """Every scope with an Airtable record, any type. Admin-only: GET
+    /scopes is open to every signed-in user and carries no `linked` flag
+    (plan_scope_types_revert_2026-11-20 §6)."""
+    return {"data": rbac_service.list_linked_scope_ids(db)}
+
+
 @router.get(
     "/scopes/{scope_id}",
     response_model=ScopeAPIResponse,
@@ -263,7 +281,13 @@ def create_scope(request: CreateScopeRequest, db: Session = Depends(get_db_v2)):
     409 `universal_scope_edge` — the universal scope takes no explicit edges
     (§5.5), so that combination has no valid outcome to fall back to. With
     `is_public` it is a 409 `public_scope_edge`, barred at the other end for
-    the mirror reason."""
+    the mirror reason.
+
+    `type` (Scope = null, `cluster`, `program`) is set here and never again;
+    with `is_universal` / `is_public` it is a 409 `scope_type_locked`. A
+    parent of a type the edge rules refuse is a 409
+    `scope_edge_type_not_allowed`. The new scope's `origin` is "Hub"
+    (plan_scope_types_revert_2026-11-20 R2, R8, R10)."""
     try:
         scope = rbac_service.create_scope(
             db,
@@ -273,6 +297,8 @@ def create_scope(request: CreateScopeRequest, db: Session = Depends(get_db_v2)):
             is_universal=request.is_universal,
             is_public=request.is_public,
             parent_ids=request.parent_ids,
+            scope_type=request.type,
+            origin=ORIGIN_HUB,
         )
     except RbacGraphError as e:
         raise _conflict(e)

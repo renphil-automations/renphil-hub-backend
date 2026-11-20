@@ -934,6 +934,48 @@ def delete_role_edge(db: Session, parent_role_id: int, child_role_id: int) -> No
 # ---------------------------------------------------------
 
 
+# Typed pairs a scope edge may NOT join, parent type -> child type
+# (plan_scope_types_revert_2026-11-20 R10). Everything else is allowed: a
+# plain Scope (type NULL) on either end, Cluster -> Program, and a Program
+# under several Clusters. A Cluster may have no Program at all.
+REFUSED_SCOPE_EDGE_TYPES = frozenset(
+    {
+        ("cluster", "cluster"),
+        ("program", "program"),
+        ("program", "cluster"),
+    }
+)
+
+_TYPE_RULE = {
+    ("cluster", "cluster"): "a Cluster cannot contain another Cluster",
+    ("program", "program"): "a Program cannot contain another Program",
+    ("program", "cluster"): "a Program cannot contain a Cluster",
+}
+
+
+def scope_edge_type_allowed(parent_type: str | None, child_type: str | None) -> bool:
+    """R10 on two `scopes.type` values. Shared with the audit script."""
+    return (parent_type, child_type) not in REFUSED_SCOPE_EDGE_TYPES
+
+
+def check_scope_edge_types(parent: ScopeV2, child: ScopeV2) -> None:
+    """409 `scope_edge_type_not_allowed` for a refused pair of types."""
+    if scope_edge_type_allowed(parent.type, child.type):
+        return
+    raise RbacGraphError(
+        "scope_edge_type_not_allowed",
+        (
+            f"{parent.name!r} cannot contain {child.name!r}: "
+            f"{_TYPE_RULE[(parent.type, child.type)]}. "
+            "A Cluster can contain Programs, and a plain Scope can contain or sit inside anything."
+        ),
+        parent_scope_id=parent.id,
+        child_scope_id=child.id,
+        parent_type=parent.type,
+        child_type=child.type,
+    )
+
+
 def validate_scope_edge(db: Session, parent_scope_id: int, child_scope_id: int) -> None:
     """Rules for adding ``parent -> child`` to the scope DAG.
 
@@ -981,6 +1023,11 @@ def validate_scope_edge(db: Session, parent_scope_id: int, child_scope_id: int) 
                 ),
                 scope_id=scope.id,
             )
+
+    # R10 (plan_scope_types_revert_2026-11-20): new edges only, existing ones
+    # are audited (scripts/audit_scope_types.py). Ahead of the cycle walk so a
+    # refused pair names the type rule rather than a cycle.
+    check_scope_edge_types(parent, child)
 
     if parent_scope_id in scope_descendants(db, child_scope_id):
         raise RbacGraphError(

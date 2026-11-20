@@ -48,7 +48,7 @@ from sqlalchemy.orm import Session
 from app.db_v2.models.airtable_sync import AirtableSyncItemV2, AirtableSyncLogV2, AirtableSyncRecordV2
 from app.db_v2.models.role import RoleV2
 from app.db_v2.models.role_assignment import RoleAssignmentV2
-from app.db_v2.models.scope import ScopeEdgeV2, ScopeV2
+from app.db_v2.models.scope import ORIGIN_AIRTABLE, ScopeEdgeV2, ScopeV2
 from app.db_v2.models.user import UserV2
 from app.config import get_settings
 from app.services import rbac_assignment_service, rbac_service, user_admin_service
@@ -323,14 +323,19 @@ def _scope_ambiguous_match(res: _Res) -> dict:
         or scope.is_universal
         or scope.is_public
         or scope.is_system
-        or scope.type not in (None, entity)
+        # Only a scope of this item's type: a plain Scope (NULL type) is
+        # Hub-only, never linked by name, and its type is never changed
+        # after create (plan_scope_types_revert_2026-11-20 R2, R6). The sync
+        # no longer offers one; this refuses it on an item raised before.
+        or scope.type != entity
         or taken is not None
     ):
         raise AirtableSyncError("scope_unavailable", "That scope can no longer be linked.", scope_id=sid)
     record = res.record()
     airtable = _airtable_name(res, record)
     scope.airtable_record_id = res.rid
-    scope.type = entity
+    if scope.origin is None:  # a Hub-made scope keeps "Hub" (plan §6)
+        scope.origin = ORIGIN_AIRTABLE
     scope.updated_at = _utc_now()
     record.hub_id = scope.id
     record.base = {"name": airtable}

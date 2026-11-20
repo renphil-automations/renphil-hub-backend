@@ -306,6 +306,8 @@ def main() -> None:
                     # answer belongs.
                     is_universal=False,
                     is_public=True,
+                    # Made in the Hub (plan_scope_types_revert_2026-11-20 R8).
+                    origin="Hub",
                     created_at=now,
                 )
             )

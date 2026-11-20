@@ -160,11 +160,18 @@ class ScopeResponse(BaseModel):
     # reaches everyone on any scope, present or future.
     is_public: StrictBool = False
 
-    # What the Airtable sync made this scope from: 'cluster', 'program', or
-    # None for an ordinary Hub scope (plan_airtable_sync_v2_2026-10-21.md
-    # §4.1). Read-only: deliberately absent from both request bodies below.
-    # The graph view colours nodes by it.
+    # 'cluster', 'program', or None for a plain Scope. Set once: on create
+    # (CreateScopeRequest.type) or by the Airtable sync
+    # (plan_airtable_sync_v2_2026-10-21.md §4.1); absent from
+    # UpdateScopeRequest. The graph view colours nodes by it.
     type: Literal["cluster", "program"] | None = None
+
+    # Where the scope was made: 'Hub' or 'Airtable'
+    # (plan_scope_types_revert_2026-11-20 R8). Server-set, in no request
+    # body. Not sensitive, so it is on the open reads (the table view shows
+    # it). None only on a row the origin migration has not filled yet.
+    # Whether a scope is LINKED stays admin-only (GET /scopes/linked-ids).
+    origin: Literal["Hub", "Airtable"] | None = None
 
     # Always empty for a universal scope: it contains everything implicitly
     # and is barred from the edge table entirely (§5.5), so rendering it with
@@ -180,6 +187,13 @@ class ScopeListAPIResponse(BaseModel):
 
 class ScopeAPIResponse(BaseModel):
     data: ScopeResponse
+
+
+class LinkedScopeIdsAPIResponse(BaseModel):
+    """The ids of every scope linked to Airtable (Hub Admin only). GET
+    /scopes stays without a `linked` flag (plan_scope_types_revert §6)."""
+
+    data: list[int] = Field(default_factory=list)
 
 
 class CreateScopeRequest(StrictRequestModel):
@@ -201,9 +215,21 @@ class CreateScopeRequest(StrictRequestModel):
     # is rejected rather than half-applied.
     parent_ids: list[int] = Field(default_factory=list, max_length=MAX_CREATE_PARENTS)
 
+    # Scope (null, the default) / Cluster / Program, set here or never
+    # (plan_scope_types_revert_2026-11-20 R1, R2): UpdateScopeRequest has no
+    # `type`, so sending one there is a 422. Refused (409 `scope_type_locked`)
+    # together with `is_universal` or `is_public`. Checked before the
+    # `parent_ids` edges, so the edge type rules see it (R10). `origin` is
+    # not here: the server sets 'Hub'.
+    type: Literal["cluster", "program"] | None = None
+
 
 class UpdateScopeRequest(StrictRequestModel):
-    """`key`, `is_universal` and `is_public` are all immutable.
+    """`key`, `is_universal`, `is_public` and `type` are all immutable.
+
+    `type` (plan_scope_types_revert_2026-11-20 R2): set on create or by the
+    Airtable sync, never changed. Absent here, so sending it is a 422.
+    `origin` is server-set and absent too.
 
     `key` for the same reason as a role's (see UpdateRoleRequest).
 
