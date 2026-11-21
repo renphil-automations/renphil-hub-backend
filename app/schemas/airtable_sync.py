@@ -285,7 +285,8 @@ class SyncItemsAPIResponse(BaseModel):
 class ResolveItemRequest(StrictRequestModel):
     """`choice` is one of the item's `choices`. `data` carries the pick for
     "Link to X": `{"user_id": n}` (ambiguous_match) or `{"scope_id": n}`
-    (scope_ambiguous_match)."""
+    (scope_ambiguous_match), and for 2-way Accept Hub of a blank Hub value
+    `{"confirm_clear": true}` (2-way plan §5.5)."""
 
     choice: StrictStr = Field(min_length=1, max_length=48)
     data: dict[str, Any] | None = None
@@ -397,6 +398,10 @@ class SyncStatusData(BaseModel):
     # The background bulk answer going now (any admin's), and the last ended one.
     current_bulk_job: BulkJobResponse | None = None
     last_bulk_job: BulkJobResponse | None = None
+    # 2-way (plan §5.2): per table ("scopes", "users", "program_roles"),
+    # "live" when Accept Hub writes to Airtable, "simulated" when the
+    # server's switch is off and it only logs what it would write.
+    writeback: dict[str, Literal["live", "simulated"]] = Field(default_factory=dict)
 
 
 class SyncStatusAPIResponse(BaseModel):

@@ -28,6 +28,12 @@ scripts/migrate_airtable_sync_retries_interval.py); refuses otherwise.
   airtable_sync_bulk_jobs.skipped        INTEGER NOT NULL DEFAULT 0
   airtable_sync_bulk_jobs.skipped_items  JSONB NULL
   airtable_sync_bulk_jobs.simulated      BOOLEAN NOT NULL DEFAULT false
+  ck_airtable_sync_records_entity        (2W-3) widened to the `hub:` records'
+                                         entities scope_hub / user_hub /
+                                         assignment_hub (§5.3): dropped and
+                                         re-added from the model when its
+                                         text lacks them. Every existing row
+                                         passes (the old set is a subset).
 
 The CHECK texts are taken from the SQLAlchemy model, so a database migrated
 here and one created fresh from the model carry the same definitions.
@@ -42,7 +48,7 @@ Steps, all in ONE transaction:
      type).
   2. Add the missing columns (each NOT NULL column with its DEFAULT, so the
      existing rows are filled in the same statement).
-  3. Add the missing CHECKs.
+  3. Add the missing CHECKs; replace a CHECK the feature widened.
   4. Backfill: none.
   5. Verify. Also on a database that needed nothing (already migrated, or
      created fresh from the current model by migrate_airtable_sync.py).
@@ -61,6 +67,9 @@ Rollback:
   ALTER TABLE airtable_sync_runs DROP CONSTRAINT ck_airtable_sync_runs_sync_mode, DROP COLUMN sync_mode;
   ALTER TABLE airtable_sync_records DROP COLUMN hub_sent;
   ALTER TABLE airtable_sync_bulk_jobs DROP COLUMN skipped, DROP COLUMN skipped_items, DROP COLUMN simulated;
+  ALTER TABLE airtable_sync_records DROP CONSTRAINT ck_airtable_sync_records_entity,
+    ADD CONSTRAINT ck_airtable_sync_records_entity
+    CHECK (entity IN ('cluster', 'program', 'user', 'program_role'));  -- after deleting any hub: rows
   + revert the code.
 
 Dry run (DEFAULT) runs every step for real inside the transaction, prints the
@@ -128,6 +137,18 @@ CHECK_MARKERS = {
     "ck_airtable_sync_settings_sync_mode": ("sync_mode", "'one_way'", "'two_way'"),
     "ck_airtable_sync_runs_sync_mode": ("sync_mode IS NULL", "'one_way'", "'two_way'"),
 }
+# CHECKs that exist since the first sync migration and that this feature
+# WIDENS (2W-3: the `hub:` records, §5.3). Replaced from the model when their
+# text lacks a marker; a widened CHECK never refuses an existing row.
+REPLACED_CHECKS = [
+    (RECORDS, "ck_airtable_sync_records_entity"),
+]
+REPLACED_MARKERS = {
+    "ck_airtable_sync_records_entity": (
+        "'cluster'", "'program'", "'user'", "'program_role'", "'scope_hub'", "'user_hub'", "'assignment_hub'",
+    ),
+}
+_ALL_MARKERS = {**CHECK_MARKERS, **REPLACED_MARKERS}
 
 SETTINGS_COLUMNS = (
     "id, schedule_enabled, frequency, run_time, run_weekday, interval_minutes, timezone, "
@@ -255,12 +276,17 @@ def migrate(conn: Connection) -> bool:
         if col is not None and not _column_ok(col, expected):
             _refuse(f"{t}.{c} exists as {tuple(col)}, expected {expected[:3]} default {expected[3]}")
 
-    checks_before = {name: _checkdef(conn, t, name) for t, name in NEW_CHECKS}
+    checks_before = {name: _checkdef(conn, t, name) for t, name in NEW_CHECKS + REPLACED_CHECKS}
     for name, definition in checks_before.items():
         print(f"    CHECK {name}: {definition or 'absent'}")
 
     missing_cols = [(t, c, ddl) for t, c, ddl, _ in COLUMNS if existing_cols[(t, c)] is None]
     missing_checks = [(t, name) for t, name in NEW_CHECKS if checks_before[name] is None]
+    narrow_checks = [
+        (t, name)
+        for t, name in REPLACED_CHECKS
+        if not all(m in (checks_before[name] or "") for m in REPLACED_MARKERS[name])
+    ]
 
     # A CHECK added below validates every existing row; say which rows would
     # break it rather than fail on Postgres's error. Only possible where the
@@ -282,9 +308,15 @@ def migrate(conn: Connection) -> bool:
     print(f"    settings row: {settings_before}")
 
     work_tables = tuple(
-        t for t in TABLES if any(mt == t for mt, _, _ in missing_cols) or any(ct == t for ct, _ in missing_checks)
+        t
+        for t in TABLES
+        if any(mt == t for mt, _, _ in missing_cols) or any(ct == t for ct, _ in missing_checks + narrow_checks)
     )
     changed = bool(work_tables)
+    # The "nothing changed yet" checks below hold only where the 2W-1 columns
+    # are being added now; a database that only needs the widened CHECK (one
+    # migrated before 2W-3, e.g. Dev) may already be in use in 2-way.
+    fresh = bool(missing_cols or missing_checks)
     if not changed:
         print("\nNothing to do: every column and CHECK is present (already migrated, or created fresh).")
     else:
@@ -300,12 +332,16 @@ def migrate(conn: Connection) -> bool:
 
         # ── 3. CHECKs ────────────────────────────────────────────────────
         print("\n[3] CHECKs")
-        if not missing_checks:
+        if not missing_checks and not narrow_checks:
             print("    already done")
         for t, name in missing_checks:
             sql = _model_check(t, name)
             conn.execute(text(f"ALTER TABLE {t} ADD CONSTRAINT {name} CHECK ({sql})"))
             print(f"    added CHECK {name} on {t}: {sql}")
+        for t, name in narrow_checks:
+            sql = _model_check(t, name)
+            conn.execute(text(f"ALTER TABLE {t} DROP CONSTRAINT IF EXISTS {name}, ADD CONSTRAINT {name} CHECK ({sql})"))
+            print(f"    replaced CHECK {name} on {t}: {sql}")
 
         # ── 4. backfill ──────────────────────────────────────────────────
         print("\n[4] backfill")
@@ -316,9 +352,9 @@ def migrate(conn: Connection) -> bool:
     checks: dict[str, bool] = {}
     for t, c, ddl, expected in COLUMNS:
         checks[f"{t}.{c} is {ddl}"] = _column_ok(_column(conn, t, c), expected)
-    for t, name in NEW_CHECKS:
+    for t, name in NEW_CHECKS + REPLACED_CHECKS:
         definition = _checkdef(conn, t, name) or ""
-        checks[f"CHECK {name} ({definition or 'absent'})"] = all(m in definition for m in CHECK_MARKERS[name])
+        checks[f"CHECK {name} ({definition or 'absent'})"] = all(m in definition for m in _ALL_MARKERS[name])
     for t, n in counts_before.items():
         checks[f"{t} row count unchanged ({n})"] = _scalar(conn, f"SELECT count(*) FROM {t}") == n
     checks["settings row unchanged"] = _settings_row(conn) == settings_before
@@ -330,10 +366,10 @@ def migrate(conn: Connection) -> bool:
             "OR two_way_since IS NOT NULL",
         )
         == 0
-        if changed
+        if fresh
         else True  # an already-migrated database may legitimately be in 2-way
     )
-    if changed:
+    if fresh:
         checks["every run has a NULL sync_mode"] = (
             _scalar(conn, f"SELECT count(*) FROM {RUNS} WHERE sync_mode IS NOT NULL") == 0
         )

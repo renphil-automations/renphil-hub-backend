@@ -60,6 +60,12 @@ def _utc_now() -> datetime:
 # Value sets. Kept here, beside the CHECKs that enforce them, so the services
 # and the migration script import one definition.
 ENTITIES = ("cluster", "program", "user", "program_role")
+# Sync records for things the Hub made that have no Airtable record yet
+# (2-way plan §5.3 "Where hub_sent lives"): keyed `hub:<hub id>`. Records
+# only: items and log rows keep ENTITIES. Every step reads only its own
+# entity, so no "deleted from Airtable" check ever sees these.
+HUB_RECORD_ENTITIES = ("scope_hub", "user_hub", "assignment_hub")
+RECORD_ENTITIES = ENTITIES + HUB_RECORD_ENTITIES
 DESIGNATION_ACTIONS = ("role", "dont_sync")
 FREQUENCIES = ("daily", "weekly", "interval")
 # "Every N hours" (frequency 'interval'), in minutes from local midnight: what
@@ -288,12 +294,14 @@ class AirtableSyncRecordV2(BaseV2):
     )
     updated_at = Column(DateTime(timezone=True), nullable=False, default=_utc_now, onupdate=_utc_now)
     # What Accept Hub last sent to Airtable for this record and is not yet
-    # seen back (2-way plan §5.3, Rule 2). Unused until phase 2W-3.
+    # seen back (2-way plan §5.3, Rule 2), by field:
+    # {field: {value, sent, airtable_before, simulated, at, by, item_id, ...}}.
+    # services/airtable_sync/two_way.py writes it; a run confirms and clears it.
     hub_sent = Column(JSONB, nullable=True)
 
     __table_args__ = (
         UniqueConstraint("entity", "airtable_record_id", name="uq_airtable_sync_records_entity_record"),
-        CheckConstraint(_in("entity", ENTITIES), name="ck_airtable_sync_records_entity"),
+        CheckConstraint(_in("entity", RECORD_ENTITIES), name="ck_airtable_sync_records_entity"),
         Index("ix_airtable_sync_records_entity_hub", "entity", "hub_id"),
     )
 

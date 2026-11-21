@@ -11,7 +11,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.db_v2.models.airtable_sync import AirtableSyncItemV2, AirtableSyncLogV2, AirtableSyncRunV2
-from app.services.airtable_sync import airtable_reader, bulk_jobs, settings_service
+from app.services.airtable_sync import airtable_reader, airtable_writer, bulk_jobs, settings_service
 from app.services.airtable_sync.runner import as_utc, is_stale, running_run, slot_utc
 from app.services.airtable_sync.scheduler import MAX_ATTEMPTS
 
@@ -202,4 +202,8 @@ def status_payload(db: Session, settings: Any) -> dict:
         "last_run": serialize_run(last, now, attempts) if last else None,
         "open_items": counts,
         "open_items_total": sum(counts.values()),
+        # Per table, whether Accept Hub really writes ("live") or only logs
+        # what it would write ("simulated"): the server switches (2-way plan
+        # §5.2, D4), read from settings like the config check.
+        "writeback": airtable_writer.write_modes(settings),
     }

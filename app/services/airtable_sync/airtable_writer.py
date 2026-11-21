@@ -1,8 +1,8 @@
 """Writing to Airtable for the 2-way sync (plan_airtable_two_way_sync §5.8, §5.9).
 
 The ONLY module in the backend that writes to Airtable. `airtable_reader.py`
-stays read-only. Nothing calls this module yet: later phases call it from an
-admin's Accept Hub click and from a run's automatic additions.
+stays read-only. Called from an admin's Accept Hub click (two_way.py, from
+2W-3: HR fields); later phases add a run's automatic additions.
 
 The rules it keeps:
   - A row is ALWAYS located with a filtered list call (`filterByFormula`) on
@@ -889,7 +889,14 @@ class AirtableWriter:
         """Change one or more cells (by logical name) on the ONE located row."""
         if not values:
             raise ValueError("update needs at least one value")
-        row = self.locate(target, locator)
+        return self.update_located(target, self.locate(target, locator), values)
+
+    def update_located(self, target: WriteTarget, row: LocatedRow, values: Mapping[str, Any]) -> WriteResult:
+        """`update` on a row the caller has already located (and read: an
+        Accept Hub click checks the live cells first, §5.4 step 4), so a
+        click costs one find and one write."""
+        if not values:
+            raise ValueError("update needs at least one value")
         cells = self.convert(target, values)
         if target.live:
             self._call(target, "updating", lambda: self.sink.update(target.ref, row.row_id, cells))

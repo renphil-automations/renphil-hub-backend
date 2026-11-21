@@ -73,7 +73,16 @@ from app.db_v2.models.role_assignment import RoleAssignmentV2
 from app.db_v2.models.scope import ScopeV2
 from app.db_v2.models.user import UserV2
 from app.services.airtable_sync import r2 as r2_store
-from app.services.airtable_sync.hr_fields import BY_NAME, Change, Plan, column_value, plan_fields
+from app.services.airtable_sync.hr_fields import (
+    BY_NAME,
+    MISSING,
+    Change,
+    Plan,
+    airtable_value,
+    column_value,
+    hub_value,
+    plan_fields,
+)
 from app.services.airtable_sync.items import ItemBook
 from app.services.airtable_sync.settings_service import normalize_designation
 from app.services.rbac_assignment_service import public_pair_ids
@@ -485,6 +494,41 @@ class UserWriter:
             self.counts["headshots_deleted"] += 1
             self.log("headshot_object_deleted", **log, old_value=key)
 
+    def reconcile_hub_sent(self, rid: str, hu: HubUser, row: UserV2 | None, fields: dict, log: dict) -> set[str]:
+        """2-way Rule 2 (plan_airtable_two_way_sync §5.3), in a run only: for
+        each field an Accept Hub sent, Airtable now shows the sent value →
+        `airtable_write_confirmed`, the entry is cleared; the Hub still holds
+        it → pending (counted, kept); the Hub changed since → the entry no
+        longer means anything and is dropped. Returns the pending fields.
+        Nothing here ever calls Airtable, and with no `hub_sent` (every
+        1-way Hub) nothing happens at all."""
+        record = self.records.get(rid)
+        if self.run_id is None or record is None or not record.hub_sent or row is None:
+            return set()
+        if record.hub_id not in (None, hu.id):
+            return set()
+        keep: dict = {}
+        pending: set[str] = set()
+        for key, entry in record.hub_sent.items():
+            f = BY_NAME.get(key)
+            a = airtable_value(f, fields) if f is not None and isinstance(entry, dict) else MISSING
+            if a is MISSING:  # not an HR entry, or the field was not read this run
+                keep[key] = entry
+                continue
+            sent = entry.get("value")
+            if a == sent:
+                self.counts["airtable_writes_confirmed"] += 1
+                self.log("airtable_write_confirmed", **log, field=key, old_value=entry.get("airtable_before"), new_value=sent)
+            elif hub_value(f, row, self.r2) == sent:
+                self.counts["airtable_writes_pending"] += 1
+                pending.add(key)
+                keep[key] = entry
+            else:
+                self.log("airtable_write_superseded", **log, field=key, old_value=sent, new_value=a)
+        if not self.dry_run:
+            record.hub_sent = keep or None
+        return pending
+
     def merge(self, rid: str, hu: HubUser, fields: dict, plan: Plan | None, answers: Answers) -> tuple[dict, bool]:
         """Apply the plan to a linked / matched person, with the answers that
         cleared its items. Returns (the new base, whether anything was
@@ -494,7 +538,11 @@ class UserWriter:
         base = dict(plan.base)
         row = self.db.get(UserV2, hu.id) if hu.id is not None else None
         log = {"airtable_record_id": rid, "hub_id": hu.id, "subject": fields.get("name")}
+        pending = self.reconcile_hub_sent(rid, hu, row, fields, log)
         for c in plan.hub_differs:
+            if c.field in pending:  # Accept Hub sent it; Airtable doesn't show it yet (Rule 2)
+                self.log("airtable_write_pending", **log, field=c.field, old_value=c.airtable, new_value=c.hub)
+                continue
             self.counts["hub_differs"] += 1
             self.log("hub_differs", **log, field=c.field, old_value=c.base, new_value=c.hub)
         for c in plan.invalid:
@@ -505,11 +553,22 @@ class UserWriter:
             choice = answers.get((FIELD_CONFLICT, c.field), ("",))[0]
             if choice == "accept_airtable":
                 writes.append(c)
-            elif choice == "keep_current":  # M3: the base moves, the Hub stays
+            elif choice in ("keep_current", "accept_hub"):
+                # M3: the base moves, the Hub stays. Accept Hub's Hub side is
+                # exactly this (2-way Rule 1: the base takes Airtable's OLD
+                # value); a remembered one never calls Airtable (§5.4).
                 base[c.field] = c.airtable
                 self.counts["hub_differs"] += 1
                 self.log("hub_differs", **log, field=c.field, old_value=c.airtable, new_value=c.hub)
         email_choice = answers.get((EMAIL_CHANGE, ""), ("",))[0]
+        if plan.email_change is not None and email_choice == "accept_hub":
+            # E1 answered with Accept Hub: the Hub keeps its (sign-in)
+            # address, the base takes Airtable's old one (Rule 1), and the
+            # person is no longer held (§5.5).
+            c = plan.email_change
+            base[c.field] = c.airtable
+            self.counts["hub_differs"] += 1
+            self.log("hub_differs", **log, field=c.field, old_value=c.airtable, new_value=c.hub)
         if plan.email_change is not None and email_choice in APPLY_EMAIL:
             writes.append(plan.email_change)
         identity = {"name": hu.name, "work_email": hu.work_email, "alias_email": hu.alias_email}

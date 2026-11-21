@@ -182,8 +182,9 @@ def start_job(
     live run, `bulk_in_progress` while another job is live; a stale job is
     first marked `interrupted`. The items are fixed here, exactly as
     `bulk_resolve` picks them."""
-    from app.services.airtable_sync.resolutions import bulk_targets  # resolutions imports this module
+    from app.services.airtable_sync.resolutions import bulk_targets, refuse_accept_hub_in_bulk  # resolutions imports this module
 
+    refuse_accept_hub_in_bulk(choice, where="job")  # until 2W-10 (2-way plan §5.10)
     now = _utc_now()
     refuse_if_running(db)  # the sync lock, held to the commit: a second start waits here
     current_job = running_job(db)

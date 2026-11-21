@@ -1,0 +1,332 @@
+"""The 2-way sync's Hub side (AI Docs/plan_airtable_two_way_sync_2026-11-14.md),
+phase 2W-3: Accept Hub on HR fields.
+
+  - the MODE as a resolution reads it (`is_two_way`), and which open items
+    offer `accept_hub` in 2-way (`offers_accept_hub`, added to an item's
+    choices at read time, so items gain and lose it with the mode, §3.2)
+  - ONE Accept Hub click on an HR item (§5.4, §5.5): `accept_hub_hr`
+  - Rule 2's memory (§5.3): `hub_sent` on the sync record, and the `hub:`
+    records for things with no Airtable record yet
+  - Rule 1 is kept by the CALLER: after the write, the item's Hub-side answer
+    is exactly "Keep current" (the base moves to Airtable's OLD value), and a
+    remembered `accept_hub` is read as `keep_current` by every later run
+    (users_step.UserWriter.merge). A run never writes to Airtable here.
+
+The click, in order (one transaction; the router commits):
+  1. the lock and the busy checks (resolutions.resolve_item, as for every
+     answer); the item is open and offers `accept_hub`, which it only does in
+     2-way, else 409 `invalid_choice`
+  2. FRESH Hub state: the person's value now must equal what the item showed
+     (`payload.hub`), else 409 `item_stale`; a blank value needs
+     `data.confirm_clear` (409 `hub_value_blank`); a blank Work Email is
+     never sent (409 `work_email_blank`)
+  3. the Airtable row, found by a filtered list call and read live; its cell
+     must equal what the item showed (`payload.airtable`), else 409
+     `item_stale`. Already the Hub's value → no write (`airtable_already_equal`)
+  4. Work Email only: no OTHER Airtable Users row may hold the address (a live
+     filtered read), else 409 `email_in_use_in_airtable`
+  5. convert by the field's live type (writer, §5.9) and write, or simulate
+     when the Users switch is off (D4)
+  6. `hub_sent` on the person's record, the log row, then the caller runs the
+     Hub-side answer. Airtable first, commit second: a failure anywhere
+     rolls the whole answer back.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from app.db_v2.models.airtable_sync import (
+    DEFAULT_SYNC_MODE,
+    HUB_RECORD_ENTITIES,
+    AirtableSyncItemV2,
+    AirtableSyncRecordV2,
+    AirtableSyncSettingsV2,
+)
+from app.db_v2.models.user import UserV2
+from app.services.airtable_sync import airtable_reader, hr_fields, normalize
+from app.services.airtable_sync.airtable_writer import (
+    AirtableSink,
+    AirtableWriter,
+    Locator,
+    WriteConfig,
+    build_write_config,
+)
+from app.services.airtable_sync.settings_service import SETTINGS_ROW_ID, AirtableSyncError
+
+TWO_WAY = "two_way"
+ACCEPT_HUB = "accept_hub"
+
+FIELD_CONFLICT = "field_conflict"
+EMAIL_CHANGE = "work_email_change_signed_in"
+
+# HR fields Accept Hub never sends (§5.5): the headshot is compared by
+# attachment id (an upload makes a new one), `is_fellow` is derived and has no
+# Airtable field, and "Name" is a formula in the original Users table
+# (excluded by rule, not by the writer's type check: in the copy it looks
+# like plain text).
+EXCLUDED_HR_FIELDS = frozenset({"headshot", "is_fellow", "name"})
+
+# The reader's normalizer for each Users field, so a live cell is put in the
+# same canonical form as the run's snapshot (and the item's payload).
+_USERS_KINDS: dict[str, str] = {f.name: f.kind for f in (*airtable_reader.USERS.required, *airtable_reader.USERS.optional)}
+
+# Production makes a PyairtableSink from the write token. Tests set this to
+# return a fake (Airtable is never called from the test suite).
+SINK_FACTORY: Callable[[WriteConfig], AirtableSink] | None = None
+
+LogFn = Callable[..., Any]
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+# ---------------------------------------------------------
+# The mode, and what is offered
+# ---------------------------------------------------------
+
+
+def sync_mode(db: Session) -> str:
+    """The stored mode, read without creating the settings row (a GET must
+    not write)."""
+    row = db.get(AirtableSyncSettingsV2, SETTINGS_ROW_ID)
+    return (row.sync_mode if row is not None else None) or DEFAULT_SYNC_MODE
+
+
+def is_two_way(db: Session) -> bool:
+    return sync_mode(db) == TWO_WAY
+
+
+def hr_field_of(item: AirtableSyncItemV2) -> str | None:
+    """The HR field an item is about: its `field` for a conflict, Work
+    Email for E1; None for any other kind."""
+    if item.kind == FIELD_CONFLICT:
+        return item.field or None
+    if item.kind == EMAIL_CHANGE:
+        return "work_email"
+    return None
+
+
+def offers_accept_hub(item: AirtableSyncItemV2) -> bool:
+    """Whether an open item offers Accept Hub in 2-way mode (2W-3: HR fields
+    only). A conflict on an excluded field never does; neither does a Work
+    Email item whose Hub side is blank (it could never be sent, §5.5)."""
+    field = hr_field_of(item)
+    if field is None or field in EXCLUDED_HR_FIELDS or field not in hr_fields.BY_NAME:
+        return False
+    if field == "work_email" and (item.payload or {}).get("hub") is None:
+        return False
+    return True
+
+
+# ---------------------------------------------------------
+# Rule 2: what the Hub sent (§5.3)
+# ---------------------------------------------------------
+
+
+def hub_record_id(hub_id: int) -> str:
+    """The key of a `hub:` sync record (§5.3): `hub:<hub id>`."""
+    return f"hub:{int(hub_id)}"
+
+
+def hub_record(db: Session, entity: str, hub_id: int, *, create: bool = False) -> AirtableSyncRecordV2 | None:
+    """The `hub:` record of something the Hub made that has no Airtable
+    record yet (a new scope, person or assignment). Its own entity
+    (`scope_hub` / `user_hub` / `assignment_hub`), so no step's "deleted from
+    Airtable" check ever reads it. Deleted once the thing is linked
+    (`drop_hub_record`)."""
+    if entity not in HUB_RECORD_ENTITIES:
+        raise ValueError(f"{entity!r} is not a hub record entity")
+    rid = hub_record_id(hub_id)
+    record = db.query(AirtableSyncRecordV2).filter_by(entity=entity, airtable_record_id=rid).one_or_none()
+    if record is None and create:
+        record = AirtableSyncRecordV2(entity=entity, airtable_record_id=rid, hub_id=int(hub_id))
+        db.add(record)
+        db.flush()
+    return record
+
+
+def drop_hub_record(db: Session, entity: str, hub_id: int) -> bool:
+    """Delete the `hub:` record once the thing is linked (its normal record
+    takes over). True when there was one."""
+    record = hub_record(db, entity, hub_id)
+    if record is None:
+        return False
+    db.delete(record)
+    db.flush()
+    return True
+
+
+def remember_sent(record: AirtableSyncRecordV2, key: str, entry: dict) -> None:
+    """Store one `hub_sent` entry (a new dict, so the JSON column is seen as
+    changed)."""
+    record.hub_sent = {**(record.hub_sent or {}), key: entry}
+
+
+def forget_sent(record: AirtableSyncRecordV2, *keys: str) -> None:
+    remaining = {k: v for k, v in (record.hub_sent or {}).items() if k not in keys}
+    record.hub_sent = remaining or None
+
+
+# ---------------------------------------------------------
+# The writer
+# ---------------------------------------------------------
+
+
+def make_writer(settings: Any) -> AirtableWriter:
+    """One writer per click: the switches and targets are read once, here,
+    from settings (`get_settings()` is not cached)."""
+    config = build_write_config(settings)
+    return AirtableWriter(config, SINK_FACTORY(config) if SINK_FACTORY is not None else None)
+
+
+def _is_blank(value: Any) -> bool:
+    return value is None or value == []
+
+
+def _live_value(f: hr_fields.HrField, raw: Any) -> Any:
+    """A live Airtable cell in the snapshot's canonical form."""
+    normalized = normalize.normalize(_USERS_KINDS.get(f.read_from, "text"), raw)
+    return hr_fields.airtable_value(f, {f.read_from: normalized})
+
+
+def _value_to_send(f: hr_fields.HrField, row: UserV2, canonical: Any) -> Any:
+    """What the writer converts (§5.9): a multi-select keeps the Hub's own
+    order (its stored text); every other kind is the canonical value."""
+    if f.kind == "multi":
+        return getattr(row, f.name)
+    return canonical
+
+
+def _stale(what: str, **details: Any) -> AirtableSyncError:
+    return AirtableSyncError(
+        "item_stale",
+        f"The {what} changed since this item was raised. The next run refreshes or closes it.",
+        **details,
+    )
+
+
+def accept_hub_hr(
+    db: Session,
+    item: AirtableSyncItemV2,
+    data: dict,
+    *,
+    settings: Any,
+    log: LogFn,
+    actor_email: str | None,
+) -> dict:
+    """Steps 2 to 6 of the click for `field_conflict` and E1 (module
+    docstring). Raises AirtableSyncError (409, the router rolls back) for
+    every refusal and every writer error. Returns what the click did, for
+    `resolution_data` and the outcome; the caller then applies the Hub-side
+    answer (as Keep current)."""
+    field = hr_field_of(item)
+    if field is None or not offers_accept_hub(item):
+        raise AirtableSyncError("invalid_choice", "Accept Hub is not offered for this item.")
+    f = hr_fields.BY_NAME[field]
+    payload = item.payload or {}
+    rid = item.airtable_record_id
+
+    # ── 2. fresh Hub state ───────────────────────────────────────────────
+    user = db.get(UserV2, item.hub_id) if item.hub_id is not None else None
+    if user is None or user.is_deleted or user.airtable_record_id not in (None, rid):
+        raise _stale("Hub user")
+    other = db.query(UserV2.id).filter(UserV2.airtable_record_id == rid, UserV2.id != user.id).first()
+    if other is not None:
+        raise _stale("Hub user")
+    hub = hr_fields.hub_value(f, user, None)  # the headshot is excluded: no R2 needed
+    if hub != payload.get("hub"):
+        raise _stale("Hub value", field=field, shown=payload.get("hub"), now=hub)
+    if _is_blank(hub):
+        if field == "work_email":
+            raise AirtableSyncError(
+                "work_email_blank", "The Hub's Work Email is empty. Airtable's Work Email is never cleared.", field=field
+            )
+        if not data.get("confirm_clear"):
+            raise AirtableSyncError(
+                "hub_value_blank",
+                f"The Hub's {field} is empty: sending it clears the Airtable cell. Confirm to clear it.",
+                field=field,
+            )
+    record = db.query(AirtableSyncRecordV2).filter_by(entity="user", airtable_record_id=rid).one_or_none()
+    if record is None:
+        raise _stale("sync record")
+
+    # ── 3. the Airtable row, read live ───────────────────────────────────
+    writer = make_writer(settings)
+    target = writer.config.users
+    target.require("record_id", field)
+    row = writer.locate(target, Locator.record_id(rid))
+    before = _live_value(f, row.fields.get(target.field_name(field)))
+    common = {"airtable_record_id": rid, "hub_id": user.id, "subject": item.subject, "field": field}
+    if before == hub:
+        log("airtable_already_equal", **common, old_value=before, new_value=hub)
+        return {"field": field, "sent": hub, "airtable_before": before, "write": "already_equal", "row_id": row.row_id}
+    if before != payload.get("airtable"):
+        raise _stale("Airtable value", field=field, shown=payload.get("airtable"), now=before)
+
+    # ── 4. Work Email: no other Airtable row holds the address ───────────
+    if field == "work_email":
+        others = [r.row_id for r in writer.find(target, Locator.email(hub)) if r.row_id != row.row_id]
+        if others:
+            raise AirtableSyncError(
+                "email_in_use_in_airtable",
+                f"{hub} is already the email of another row in the Airtable Users table. Two records with one "
+                "address would hold both people.",
+                field=field,
+                email=hub,
+            )
+
+    # ── 5. convert (validate) and write, or simulate ─────────────────────
+    result = writer.update_located(target, row, {field: _value_to_send(f, user, hub)})
+
+    # ── 6. remember it (Rule 2) and log (§5.12) ──────────────────────────
+    status = result.status
+    remember_sent(
+        record,
+        field,
+        {
+            "value": hub,
+            "sent": dict(result.sent),
+            "airtable_before": before,
+            "simulated": result.simulated,
+            "at": _utc_now().isoformat(),
+            "by": actor_email,
+            "item_id": item.id,
+            "table": target.name,
+            "row_id": row.row_id,
+        },
+    )
+    log(
+        "airtable_written" if result.written else "airtable_write_simulated",
+        **common,
+        old_value=before,
+        new_value={"table": target.label, "row_id": row.row_id, "sent": dict(result.sent)},
+    )
+    out = {"field": field, "sent": hub, "airtable_before": before, "write": status, "row_id": row.row_id}
+    if _is_blank(hub):
+        out["confirm_clear"] = True
+    return out
+
+
+__all__ = [
+    "ACCEPT_HUB",
+    "EXCLUDED_HR_FIELDS",
+    "SINK_FACTORY",
+    "accept_hub_hr",
+    "drop_hub_record",
+    "forget_sent",
+    "hr_field_of",
+    "hub_record",
+    "hub_record_id",
+    "is_two_way",
+    "make_writer",
+    "offers_accept_hub",
+    "remember_sent",
+    "sync_mode",
+]

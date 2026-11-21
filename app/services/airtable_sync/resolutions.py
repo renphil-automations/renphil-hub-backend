@@ -52,6 +52,7 @@ from app.db_v2.models.scope import ORIGIN_AIRTABLE, ScopeEdgeV2, ScopeV2
 from app.db_v2.models.user import UserV2
 from app.config import get_settings
 from app.services import rbac_assignment_service, rbac_service, user_admin_service
+from app.services.airtable_sync import two_way as two_way_service
 from app.services.airtable_sync.hr_fields import Plan
 from app.services.airtable_sync.items import NOT_REMEMBERED, ItemBook
 from app.services.airtable_sync.lock_sweep import release_unauthorized_locks
@@ -118,12 +119,18 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def allowed_choices(item: AirtableSyncItemV2) -> list[str]:
+def allowed_choices(item: AirtableSyncItemV2, two_way: bool = False) -> list[str]:
+    """The kind's choices ∩ the payload's. In 2-way mode, `accept_hub` is
+    added at read time where the item offers it (2-way plan §3.2, §5.5), so
+    open items gain and lose it with the mode; in 1-way never."""
     choices = CHOICES.get(item.kind, ())
     offered = (item.payload or {}).get("choices")
     if offered is not None:
         choices = tuple(c for c in choices if c in offered)
-    return list(choices)
+    out = list(choices)
+    if two_way and two_way_service.offers_accept_hub(item):
+        out.append(two_way_service.ACCEPT_HUB)
+    return out
 
 
 # ---------------------------------------------------------
@@ -131,7 +138,7 @@ def allowed_choices(item: AirtableSyncItemV2) -> list[str]:
 # ---------------------------------------------------------
 
 
-def serialize_item(item: AirtableSyncItemV2) -> dict:
+def serialize_item(item: AirtableSyncItemV2, two_way: bool = False) -> dict:
     return {
         "id": item.id,
         "entity": item.entity,
@@ -141,7 +148,7 @@ def serialize_item(item: AirtableSyncItemV2) -> dict:
         "kind": item.kind,
         "field": item.field or None,
         "payload": item.payload,
-        "choices": allowed_choices(item) if item.status == "open" else [],
+        "choices": allowed_choices(item, two_way) if item.status == "open" else [],
         "status": item.status,
         "resolution": item.resolution,
         "resolution_data": item.resolution_data,
@@ -188,7 +195,8 @@ def list_items(
     rows = query.order_by(AirtableSyncItemV2.id.asc()).limit(limit + 1).all()
     more = len(rows) > limit
     rows = rows[:limit]
-    return {"items": [serialize_item(r) for r in rows], "next_cursor": rows[-1].id if more and rows else None}
+    two_way = two_way_service.is_two_way(db)
+    return {"items": [serialize_item(r, two_way) for r in rows], "next_cursor": rows[-1].id if more and rows else None}
 
 
 # ---------------------------------------------------------
@@ -426,11 +434,11 @@ def _unanswered(plan: Plan, answers: dict[tuple[str, str], tuple[str, Any, dict]
     changed since the run (the next run raises it)."""
     out: list[str] = []
     for c in plan.conflicts:
-        if answers.get((FIELD_CONFLICT, c.field), ("",))[0] not in ("accept_airtable", "keep_current"):
+        if answers.get((FIELD_CONFLICT, c.field), ("",))[0] not in ("accept_airtable", "keep_current", "accept_hub"):
             out.append(FIELD_CONFLICT)
     if plan.email_change is not None:
         choice = answers.get((EMAIL_CHANGE, ""), ("",))[0]
-        if choice not in APPLY_EMAIL or (choice == "apply_keep_alias" and not plan.alias_offer):
+        if choice not in (*APPLY_EMAIL, "accept_hub") or (choice == "apply_keep_alias" and not plan.alias_offer):
             out.append(EMAIL_CHANGE)
     if plan.taken:
         out.append(EMAIL_TAKEN)
@@ -527,15 +535,37 @@ def _no_program_roles(res: _Res) -> dict:
     return _apply_person(res)
 
 
+def _accept_hub_hr(res: _Res) -> dict:
+    """2-way Accept Hub on an HR item (2-way plan §5.4, §5.5): the Airtable
+    write (or its simulation) happens NOW, at the click, whatever else holds
+    the person; then the Hub side is exactly Keep current (Rule 1: the base
+    moves to Airtable's OLD value), applied with the person's other answers
+    (C4). A failure anywhere rolls the whole answer back (the router)."""
+    sent = two_way_service.accept_hub_hr(
+        res.db,
+        res.item,
+        res.data,
+        settings=get_settings(),
+        log=lambda action, **kw: res.log(res.item.entity, action, **kw),
+        actor_email=res.log.actor_email,
+    )
+    res.data = sent
+    return {**_apply_person(res), "airtable": {"write": sent["write"], "row_id": sent.get("row_id")}}
+
+
 def _field_conflict(res: _Res) -> dict:
     # Accept Airtable and Keep current both move the base (M3); the person's
     # writes wait for their last open item (C4), like every person answer.
+    if res.choice == "accept_hub":
+        return _accept_hub_hr(res)
     return _apply_person(res)
 
 
 def _work_email_change(res: _Res) -> dict:
     if res.choice == "skip":  # remembered: the person stays held (v1 §5.4)
         return {"applied": True}
+    if res.choice == "accept_hub":  # unlike Skip, stops holding the person (§5.5)
+        return _accept_hub_hr(res)
     return _apply_person(res)
 
 
@@ -674,7 +704,7 @@ APPLIERS = {
 }
 
 
-def _check_choice(item: AirtableSyncItemV2, choice: str) -> None:
+def _check_choice(item: AirtableSyncItemV2, choice: str, two_way: bool = False) -> None:
     if item.status != "open":
         raise AirtableSyncError("item_not_open", "This item is no longer open.", item_id=item.id, status=item.status)
     if item.kind in NO_CHOICES:
@@ -683,7 +713,7 @@ def _check_choice(item: AirtableSyncItemV2, choice: str) -> None:
         )
     if item.kind not in APPLIERS:
         raise AirtableSyncError("unsupported_kind", f"Items of kind {item.kind!r} can't be resolved yet.", kind=item.kind)
-    if choice in allowed_choices(item):
+    if choice in allowed_choices(item, two_way):
         return
     if item.kind == "scope_ambiguous_match" and choice == "create_new":
         raise AirtableSyncError(
@@ -693,7 +723,9 @@ def _check_choice(item: AirtableSyncItemV2, choice: str) -> None:
         raise AirtableSyncError(
             "email_taken", "A new user can't have these emails: the candidates already have them. Link one, or Skip."
         )
-    raise AirtableSyncError("invalid_choice", f"{choice!r} is not a choice for this item.", choices=allowed_choices(item))
+    raise AirtableSyncError(
+        "invalid_choice", f"{choice!r} is not a choice for this item.", choices=allowed_choices(item, two_way)
+    )
 
 
 class PostCommit:
@@ -733,7 +765,8 @@ def resolve_item(
     item = db.query(AirtableSyncItemV2).filter(AirtableSyncItemV2.id == item_id).with_for_update().one_or_none()
     if item is None:
         return None
-    _check_choice(item, choice)
+    two_way = two_way_service.is_two_way(db)
+    _check_choice(item, choice, two_way)
 
     actor = (current.email or "").strip().lower() or None
     res = _Res(db=db, item=item, choice=choice, data=dict(data or {}), log=_ResolutionLog(db, item, actor), current=current)
@@ -761,7 +794,30 @@ def resolve_item(
         .order_by(AirtableSyncItemV2.id)
         .all()
     )
-    return {"item": serialize_item(item), "outcome": outcome, "open_items": [serialize_item(i) for i in open_items]}
+    return {
+        "item": serialize_item(item, two_way),
+        "outcome": outcome,
+        "open_items": [serialize_item(i, two_way) for i in open_items],
+    }
+
+
+def refuse_accept_hub_in_bulk(choice: str, *, where: str) -> None:
+    """409 for `accept_hub` in bulk. The old synchronous route refuses it for
+    good (2-way plan §7); the background job refuses it until phase 2W-10
+    builds its skip-and-continue rules (D6, §5.10)."""
+    if choice != two_way_service.ACCEPT_HUB:
+        return
+    if where == "request":
+        raise AirtableSyncError(
+            "accept_hub_not_in_bulk_resolve",
+            "Accept Hub can't be answered in bulk in one request. Answer the items one by one.",
+            choice=choice,
+        )
+    raise AirtableSyncError(
+        "accept_hub_bulk_not_available",
+        "\"Accept all from Hub\" is not available yet. Answer the items one by one.",
+        choice=choice,
+    )
 
 
 def bulk_targets(db: Session, *, item_ids: list[int] | None, run_id: int | None, kind: str | None, choice: str) -> list[int]:
@@ -791,7 +847,10 @@ def bulk_resolve(
     id order, so a person's last item is the one whose answer applies all of
     theirs (C4). Owns its commits; sweeps the locks once at the end. A live
     run → `SyncRunInProgress` before anything is touched (409), as is a
-    live background job (`bulk_in_progress`)."""
+    live background job (`bulk_in_progress`). Accept Hub is refused (2-way
+    plan §7): a long request that writes to Airtable is what the background
+    job replaced."""
+    refuse_accept_hub_in_bulk(choice, where="request")
     refuse_if_busy(db)
     ids = bulk_targets(db, item_ids=item_ids, run_id=run_id, kind=kind, choice=choice)
     db.rollback()  # the targets' read is not part of any item's transaction
