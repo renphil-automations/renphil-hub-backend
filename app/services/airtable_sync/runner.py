@@ -53,7 +53,7 @@ from app.db_v2.models.airtable_sync import (
     AirtableSyncRunV2,
     AirtableSyncSettingsV2,
 )
-from app.services.airtable_sync import airtable_reader
+from app.services.airtable_sync import airtable_reader, airtable_writer
 from app.services.airtable_sync.airtable_reader import (
     AirtableReadError,
     AirtableSource,
@@ -259,6 +259,11 @@ class RunContext:
     sync_mode: str = DEFAULT_SYNC_MODE
     review_scopes: bool = False
     review_assignments: bool = False
+    # 2W-5 (2-way plan §5.6.3, §5.8): the Origin a create would write, per
+    # scope type ("cluster" / "program" → the value, or None when that copy's
+    # Origin field is not set). A Hub-made program is listed only when its
+    # entry is set (`hub_programs_origin_unset` otherwise).
+    scope_origin: dict[str, str | None] = field(default_factory=dict)
 
     def log(
         self,
@@ -293,6 +298,15 @@ class RunContext:
 
     def commit(self) -> None:
         self.db.commit()
+
+
+def _scope_origin(settings: Any) -> dict[str, str | None]:
+    """RunContext.scope_origin, from the run's one settings read."""
+    value = airtable_writer.origin_hub_value(settings)
+    return {
+        "cluster": value if airtable_writer.origin_field(settings, "clusters") else None,
+        "program": value if airtable_writer.origin_field(settings, "programs") else None,
+    }
 
 
 # Models a preview may write. Anything else in a flush fails the run.
@@ -485,7 +499,8 @@ class SyncRunner:
             if started.dry_run:
                 _install_preview_guard(db)
             # Settings are read ONCE: the whole run sees one configuration.
-            config = airtable_reader.build_config(self.settings_provider())
+            settings = self.settings_provider()
+            config = airtable_reader.build_config(settings)
             secret = config.api_key
             # Snapshot first, fail fast: all four tables read and every
             # required field checked before any step writes anything.
@@ -501,6 +516,7 @@ class SyncRunner:
                 sync_mode=started.mode.sync_mode,
                 review_scopes=started.mode.review_scopes,
                 review_assignments=started.mode.review_assignments,
+                scope_origin=_scope_origin(settings),
             )
             for step in started.steps:
                 summary["current_step"] = step

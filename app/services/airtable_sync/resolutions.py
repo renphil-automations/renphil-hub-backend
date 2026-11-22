@@ -87,6 +87,9 @@ CHOICES: dict[str, tuple[str, ...]] = {
     # 2-way only, FIRST (`allowed_choices`); Keep in Hub only stays offered
     # after a switch back to 1-way, until the next run closes the item.
     "scope_name_hub_changed": ("keep_hub",),
+    # 2-way only (2-way plan §5.6.3, 2W-5): Accept Hub (creates the row) is
+    # added at read time, first, as above.
+    "scope_hub_added": ("keep_hub",),
     # `create_new` dropped (owner, 2026-10-22): the candidates already own
     # the name case-insensitively, so a new scope's name is always taken.
     "scope_ambiguous_match": ("link", "skip"),
@@ -360,6 +363,35 @@ def _scope_name_hub_changed(res: _Res) -> dict:
     return {"applied": True, "scope_id": res.item.hub_id, "airtable": _accept_hub_scope_name(res)}
 
 
+def _scope_hub_added(res: _Res) -> dict:
+    """A cluster or program made in the Hub (2-way plan §5.6.3). Keep in Hub
+    only is remembered by the fingerprint (scope id + name). Accept Hub
+    creates the row now, at the click; the scope is NOT linked (Rule 1): a
+    later run links it by the copy row id (§5.19)."""
+    if res.choice == "keep_hub":
+        return {"applied": True, "scope_id": res.item.hub_id}
+    sent = two_way_service.accept_hub_scope_added(
+        res.db,
+        res.item,
+        res.data,
+        settings=get_settings(),
+        log=res.log,
+        actor_email=res.log.actor_email,
+    )
+    res.data = sent
+    return {
+        "applied": True,
+        "scope_id": res.item.hub_id,
+        "airtable": {
+            "write": sent["write"],
+            "row_id": sent["row_id"],
+            "created": True,
+            "table": sent["table"],
+            "origin": sent["origin"],
+        },
+    }
+
+
 def _scope_ambiguous_match(res: _Res) -> dict:
     if res.choice == "skip":
         return {"applied": True}
@@ -393,6 +425,9 @@ def _scope_ambiguous_match(res: _Res) -> dict:
     record.hub_id = scope.id
     record.base = {"name": airtable}
     res.write("linked", hub_id=scope.id, old_value=scope.name, new_value=res.rid)
+    # A simulated create's `hub:` record (2W-5) is done once linked (§5.3).
+    if two_way_service.drop_hub_record(db, "scope_hub", scope.id):
+        res.write("hub_record_dropped", hub_id=scope.id, field="row")
     if scope.name != airtable:
         res.write("hub_differs", hub_id=scope.id, field="name", old_value=airtable, new_value=scope.name)
     res.data = {"scope_id": sid}
@@ -735,6 +770,7 @@ def _unmapped_designation(res: _Res) -> dict:
 APPLIERS = {
     "scope_name_conflict": _scope_name_conflict,
     "scope_name_hub_changed": _scope_name_hub_changed,
+    "scope_hub_added": _scope_hub_added,
     "scope_ambiguous_match": _scope_ambiguous_match,
     "scope_deleted": _scope_deleted,
     "cluster_edge_removed": _cluster_edge_removed,

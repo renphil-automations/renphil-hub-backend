@@ -426,6 +426,15 @@ class Settings(BaseSettings):
     # The source Master List's link to the source Cluster table ("Cluster").
     # No fallback: the copy's link setting names a different field.
     AIRTABLE_SYNC_WRITE_PROGRAMS_CLUSTER_LINK_FIELD: str | None = None
+    # Origin on a row the Hub creates (2-way plan §5.6.3, §5.8; R12, D26).
+    # The programs copy's Origin field (F9): blank → Hub-made programs are
+    # not sent, only counted (`hub_programs_origin_unset`). The value written
+    # there must already be one of the field's choices (no typecast). The
+    # Cluster copy's Origin field (F12): blank → a cluster is created with
+    # its name only. A Cluster Origin, once set, takes the same value.
+    AIRTABLE_SYNC_WRITE_PROGRAMS_ORIGIN_FIELD: str | None = None
+    AIRTABLE_SYNC_WRITE_PROGRAMS_ORIGIN_HUB_VALUE: str = "Hub"
+    AIRTABLE_SYNC_WRITE_CLUSTERS_ORIGIN_FIELD: str | None = None
     # Users and Program Roles: where Airtable accepts writes is not settled
     # (plan §4, B-1). Blank → the base and table the sync reads
     # (RENPHIL_HUB_BASE_ID, USERS_TABLE / AIRTABLE_SYNC_PROGRAM_ROLES_TABLE);

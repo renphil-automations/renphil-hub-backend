@@ -232,6 +232,15 @@ SWITCHES: Mapping[str, str] = MappingProxyType(
     {"scopes": SWITCH_SCOPES, "users": SWITCH_USERS, "program_roles": SWITCH_PROGRAM_ROLES}
 )
 
+# Origin on a scope row the Hub creates (2-way plan §5.6.3, §5.8; 2W-5).
+# Each is the `origin` logical field of its target; unset = not written (a
+# program is then not sent at all, the Programs step only counts it).
+ORIGIN_SETTINGS: Mapping[str, str] = MappingProxyType(
+    {"clusters": "AIRTABLE_SYNC_WRITE_CLUSTERS_ORIGIN_FIELD", "programs": "AIRTABLE_SYNC_WRITE_PROGRAMS_ORIGIN_FIELD"}
+)
+ORIGIN_HUB_VALUE_SETTING = "AIRTABLE_SYNC_WRITE_PROGRAMS_ORIGIN_HUB_VALUE"
+DEFAULT_ORIGIN_HUB_VALUE = "Hub"
+
 
 @dataclass(frozen=True)
 class WriteTarget:
@@ -296,6 +305,8 @@ class WriteConfig:
     clusters_local: WriteTarget
     users: WriteTarget
     program_roles: WriteTarget
+    # What a create writes to the `origin` field of a scope row (2W-5, §5.8).
+    origin_hub_value: str = DEFAULT_ORIGIN_HUB_VALUE
 
     def targets(self) -> tuple[WriteTarget, ...]:
         return (self.clusters, self.programs, self.programs_local, self.clusters_local, self.users, self.program_roles)
@@ -323,6 +334,16 @@ def _switch(settings: Any, name: str) -> bool:
     if isinstance(value, bool):
         return value
     return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def origin_field(settings: Any, target: str) -> str | None:
+    """The configured Origin field of `clusters` / `programs`, or None."""
+    return _setting(settings, ORIGIN_SETTINGS[target])
+
+
+def origin_hub_value(settings: Any) -> str:
+    """What a create writes to Origin (the cluster copy takes the same)."""
+    return _setting(settings, ORIGIN_HUB_VALUE_SETTING) or DEFAULT_ORIGIN_HUB_VALUE
 
 
 def write_modes(settings: Any) -> dict[str, str]:
@@ -448,6 +469,8 @@ def build_write_config(settings: Any) -> WriteConfig:
         fields={
             "record_id": ("AIRTABLE_SYNC_WRITE_CLUSTERS_RECORD_ID_FIELD", "AIRTABLE_SYNC_CLUSTERS_RECORD_ID_FIELD"),
             "name": ("AIRTABLE_SYNC_WRITE_CLUSTERS_NAME_FIELD", "AIRTABLE_SYNC_CLUSTERS_NAME_FIELD"),
+            # Optional (2W-5, §5.8): written only on a create, and only when set.
+            "origin": (ORIGIN_SETTINGS["clusters"],),
         },
     )
     programs = _target(
@@ -461,6 +484,8 @@ def build_write_config(settings: Any) -> WriteConfig:
             "record_id": ("AIRTABLE_SYNC_WRITE_PROGRAMS_RECORD_ID_FIELD", "AIRTABLE_SYNC_PROGRAMS_RECORD_ID_FIELD"),
             "name": ("AIRTABLE_SYNC_WRITE_PROGRAMS_NAME_FIELD", "AIRTABLE_SYNC_PROGRAMS_NAME_FIELD"),
             "cluster_link": ("AIRTABLE_SYNC_WRITE_PROGRAMS_CLUSTER_LINK_FIELD",),
+            # 2W-5 (§5.6.3): a program is created only once this is set.
+            "origin": (ORIGIN_SETTINGS["programs"],),
         },
     )
     # The local link ("Program Cluster") lives in the RenPhil Hub base, in
@@ -517,6 +542,7 @@ def build_write_config(settings: Any) -> WriteConfig:
         clusters_local=clusters_local,
         users=_users_target(settings),
         program_roles=program_roles,
+        origin_hub_value=origin_hub_value(settings),
     )
 
 

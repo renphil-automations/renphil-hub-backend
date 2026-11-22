@@ -63,7 +63,7 @@ from app.services.airtable_sync.airtable_writer import (
     WriteTarget,
     build_write_config,
 )
-from app.services.airtable_sync.scopes_step import HUB_CHANGED, name_key
+from app.services.airtable_sync.scopes_step import HUB_ADDED, HUB_CHANGED, ROW, SCOPE_HUB, name_key
 from app.services.airtable_sync.settings_service import SETTINGS_ROW_ID, AirtableSyncError
 
 TWO_WAY = "two_way"
@@ -77,6 +77,8 @@ EMAIL_CHANGE = "work_email_change_signed_in"
 SCOPE_NAME_CONFLICT = "scope_name_conflict"
 SCOPE_NAME_HUB_CHANGED = HUB_CHANGED
 SCOPE_NAME_KINDS = frozenset({SCOPE_NAME_CONFLICT, SCOPE_NAME_HUB_CHANGED})
+# A cluster or program made in the Hub (2W-5, §5.6.3): Accept Hub creates the row.
+SCOPE_HUB_ADDED = HUB_ADDED
 HUB_CHANGE_KINDS = notifications.HUB_CHANGE_KINDS  # one list (notes count them as "Hub changes")
 SCOPE_ENTITIES = ("cluster", "program")
 
@@ -133,7 +135,7 @@ def offers_accept_hub(item: AirtableSyncItemV2) -> bool:
     and scope names (2W-4). A conflict on an excluded field never does;
     neither does a Work Email item whose Hub side is blank (it could never be
     sent, §5.5)."""
-    if item.kind in SCOPE_NAME_KINDS:
+    if item.kind in SCOPE_NAME_KINDS or item.kind == SCOPE_HUB_ADDED:
         return item.entity in SCOPE_ENTITIES and bool(((item.payload or {}).get("hub") or "").strip())
     field = hr_field_of(item)
     if field is None or field in EXCLUDED_HR_FIELDS or field not in hr_fields.BY_NAME:
@@ -566,8 +568,125 @@ def accept_hub_scope_name(
     }
 
 
+# ---------------------------------------------------------
+# A cluster or program made in the Hub (2W-5, §5.6.3, §5.8, §5.19)
+# ---------------------------------------------------------
+
+
+def accept_hub_scope_added(
+    db: Session,
+    item: AirtableSyncItemV2,
+    data: dict,
+    *,
+    settings: Any,
+    log: Callable[..., Any],
+    actor_email: str | None,
+) -> dict:
+    """Accept Hub on `scope_hub_added`: create the scope's row in the copy
+    the sync reads. `log(entity, action, **kw)` (the resolution log). Raises
+    AirtableSyncError (409, the router rolls back) for every refusal and
+    writer error. Returns what was done, for `resolution_data`.
+
+      2. fresh Hub state: the scope still exists, is still unlinked, has the
+         item's type and name, and nothing was sent for it yet, else
+         `item_stale` (`side: "hub"`)
+      3. the name is not another Airtable row's, as the last runs read them
+         (`name_in_use_in_airtable`, 2W-4's guard)
+      4. the create, after the live check that no row of the copy has the
+         name (`airtable_record_exists`): a cluster gets Name (+ Origin only
+         when its Origin field is set), a program Name + Origin (the
+         configured field and value; a value that is not one of the field's
+         choices is `invalid_option`, never typecast; the field unset is
+         `writeback_not_configured`). Written, or simulated (switch off)
+      5. `hub_sent["row"]` on the scope's `hub:` record, holding the copy row
+         id Airtable returned (none when simulated), the log row
+
+    The scope is NOT linked here (Rule 1): a later run links it by the copy
+    row id once Airtable fills the row's "Record ID" (§5.19)."""
+    if item.kind != SCOPE_HUB_ADDED or not offers_accept_hub(item):
+        raise AirtableSyncError("invalid_choice", "Accept Hub is not offered for this item.")
+    payload = item.payload or {}
+    entity = item.entity
+
+    # ── 2. fresh Hub state ───────────────────────────────────────────────
+    scope = db.get(ScopeV2, item.hub_id) if item.hub_id is not None else None
+    if (
+        scope is None
+        or scope.type != entity
+        or scope.is_universal
+        or scope.is_public
+        or scope.is_system
+        or scope.airtable_record_id is not None
+    ):
+        raise _stale("scope", side="hub")
+    hub = scope.name
+    if hub != payload.get("hub"):
+        raise _stale("Hub name", field="name", shown=payload.get("hub"), now=hub, side="hub")
+    if not (hub or "").strip():  # the Hub never allows it (§5.9)
+        raise AirtableSyncError("invalid_value", "A scope name is never sent empty.", field="name")
+    record = hub_record(db, SCOPE_HUB, scope.id)
+    if record is not None and isinstance((record.hub_sent or {}).get(ROW), dict):
+        raise _stale("scope", side="hub")  # already sent: the next run links it
+
+    # ── 3. no other Airtable row has the name ────────────────────────────
+    _refuse_name_clash(db, hub, set())
+
+    # ── 4. create (or simulate) ──────────────────────────────────────────
+    writer = make_writer(settings)
+    target = writer.config.clusters if entity == "cluster" else writer.config.programs
+    values: dict[str, Any] = {"name": hub}
+    if entity == "program":
+        target.require("name", "origin")  # never a program without Origin (§5.6.3)
+    else:
+        target.require("name")
+    origin = writer.config.origin_hub_value if "origin" in target.fields else None
+    if origin is not None:
+        values["origin"] = origin
+    result = writer.create(target, values, absent=Locator.name(hub))
+
+    # ── 5. remember it (Rule 2) and log (§5.12) ──────────────────────────
+    record = hub_record(db, SCOPE_HUB, scope.id, create=True)
+    remember_sent(
+        record,
+        ROW,
+        {
+            "value": hub,
+            "type": entity,
+            "sent": dict(result.sent),
+            "simulated": result.simulated,
+            "at": _utc_now().isoformat(),
+            "by": actor_email,
+            "item_id": item.id,
+            "table": target.name,
+            "row_id": result.row_id,
+        },
+    )
+    log(
+        entity,
+        "airtable_written" if result.written else "airtable_write_simulated",
+        airtable_record_id=item.airtable_record_id,
+        hub_id=scope.id,
+        subject=item.subject,
+        field=ROW,
+        old_value=None,
+        new_value={"table": target.label, "row_id": result.row_id, "sent": dict(result.sent), "created": True},
+    )
+    return {
+        "field": ROW,
+        "sent": hub,
+        "write": result.status,
+        "row_id": result.row_id,
+        "created": True,
+        "type": entity,
+        "table": target.label,
+        "origin": origin,
+        "fields": dict(result.sent),
+    }
+
+
 __all__ = [
     "ACCEPT_HUB",
+    "accept_hub_scope_added",
     "EXCLUDED_HR_FIELDS",
     "HUB_CHANGE_KINDS",
     "SCOPE_NAME_KINDS",

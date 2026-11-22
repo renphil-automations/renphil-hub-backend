@@ -113,6 +113,8 @@ class ItemBook:
         # transaction can restore the in-memory index (`rolled_back`).
         self._journal: list[tuple[_Key, AirtableSyncItemV2 | None]] = []
         self.counts: dict[str, int] = {}
+        # The answer the last `raise_item` set aside as spent, if any.
+        self.last_spent: Answer | None = None
 
     def committed(self) -> None:
         self._journal.clear()
@@ -159,10 +161,15 @@ class ItemBook:
         subject: str | None,
         hub_id: int | None = None,
         field: str = "",
+        spent: Iterable[str] = (),
     ) -> str:
         """Record that the condition holds. Returns the outcome: `opened`,
         `refreshed`, `superseded` or `remembered` (in a preview, what a real
-        run would have done). Implies `evaluate` for this kind."""
+        run would have done). Implies `evaluate` for this kind.
+
+        `spent`: resolutions the caller knows are used up, so the same
+        problem coming back asks again instead of being remembered (2W-5: an
+        Accept Hub that created a row the Hub has since linked and lost)."""
         ctx = self.ctx
         key = (airtable_record_id, kind, field)
         self._checked.add((airtable_record_id, kind))
@@ -170,6 +177,11 @@ class ItemBook:
         fp = fingerprint(kind, inputs)
         current = self._open.get(key)
         answered = self._answered.get((airtable_record_id, kind, field, fp))
+        self.last_spent = None
+        if answered is not None and answered[1] in tuple(spent):
+            self._count("items_spent")
+            self.last_spent = answered  # the caller logs it
+            answered = None
         self._remembered.pop(key, None)
         if current is not None:
             outcome = "refreshed" if current.fingerprint == fp else "superseded"

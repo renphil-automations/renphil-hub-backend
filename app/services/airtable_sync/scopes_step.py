@@ -42,6 +42,16 @@ Airtable doesn't (`airtable_write_pending`, no item), dropped once the Hub
 changed again; a `kept` entry (Keep current on a 2-way conflict) stops the
 item for that same decision. A run never calls Airtable.
 
+2-way, a cluster or program made in the Hub (2-way plan §5.6.3, §5.19, phase
+2W-5): after the step's matching, `hub_added` raises `scope_hub_added` (on
+`hub:<scope id>`, holds nothing; Accept Hub creates the row at the click,
+two_way.accept_hub_scope_added) for every unlinked scope of the step's type,
+programs only once their Origin field is set. The click leaves the copy row
+id on a `scope_hub` record; BEFORE name matching, `adopt_sent_row` links
+THAT scope to the row with that copy row id once its "Record ID" is filled
+(pending and counted until then; never matched by name meanwhile), keeps
+Origin "Hub", and deletes the `hub:` record.
+
 Programs, on top: a row with no Cluster Record Id named like a cluster IS
 that cluster (C2: an alias record, no scope). The alias is also REMEMBERED
 (2W-4, owner 2026-11-22): a row with no Cluster Record Id whose record says
@@ -105,6 +115,12 @@ VIRTUAL_SCOPES = "virtual_scopes"
 PROGRAM_ALIASES = "program_aliases"
 
 HUB_CHANGED = "scope_name_hub_changed"  # 2-way only (2-way plan §5.6.1)
+# 2-way only (2-way plan §5.6.3, 2W-5). Its items live on `hub:<scope id>`
+# (the scope has no Airtable record), so it is NOT one of SCOPE_KINDS, which
+# are checked per Airtable record: `_ScopeStep.hub_added` checks it.
+HUB_ADDED = "scope_hub_added"
+SCOPE_HUB = "scope_hub"  # the `hub:` records' entity for scopes (§5.3)
+ROW = "row"  # the hub_sent key of a row the Hub created
 SCOPE_KINDS = (
     "scope_type_mismatch",
     "scope_ambiguous_match",
@@ -131,6 +147,12 @@ def _utc_now() -> datetime:
 def name_key(name: str) -> str:
     """K3's comparison: trimmed, case-insensitive."""
     return name.strip().casefold()
+
+
+def hub_key(scope_id: int) -> str:
+    """The `airtable_record_id` of a scope's `hub:` record and of its
+    `scope_hub_added` item (two_way.hub_record_id, §5.3)."""
+    return f"hub:{int(scope_id)}"
 
 
 def slugify(name: str) -> str:
@@ -170,6 +192,10 @@ class ScopeIndex:
         self.by_record_id: dict[str, HubScope] = {}
         self._by_name: dict[str, list[HubScope]] = {}
         self.keys: set[str] = set()
+        # Scopes waiting for the row an Accept Hub created (by copy row id,
+        # §5.19): never matched by name meanwhile, so another row with the
+        # name can't take them (it is held as `scope_name_taken`).
+        self.waiting: set[int] = set()
         for hs in scopes:
             self.add(hs)
 
@@ -226,7 +252,9 @@ class ScopeIndex:
         typed. A NULL-type scope is never a candidate (R6); `taken_by` still
         sees it, so the record is held as `scope_name_taken` (R7)."""
         return [
-            hs for hs in self.named(name) if hs.record_id is None and not hs.reserved and hs.type is not None
+            hs
+            for hs in self.named(name)
+            if hs.record_id is None and not hs.reserved and hs.type is not None and hs.id not in self.waiting
         ]
 
     def unique_key(self, name: str) -> str:
@@ -263,6 +291,8 @@ class _ScopeStep:
         self.book = ItemBook(ctx, entity)
         self.index = ScopeIndex.load(self.db, ctx.state.get(VIRTUAL_SCOPES, ()) if ctx.dry_run else ())
         self._load_records()
+        self._load_sent()
+        self.pending_counted: set[int] = set()
         # Names that block this step's scopes besides the Hub's own (the
         # Programs step adds the snapshot's cluster names, A-2).
         self.reserved_names: dict[str, str] = {}
@@ -272,6 +302,83 @@ class _ScopeStep:
             r.airtable_record_id: r
             for r in self.db.query(AirtableSyncRecordV2).filter(AirtableSyncRecordV2.entity == self.entity)
         }
+
+    def _load_sent(self) -> None:
+        """2W-5 (§5.3, §5.19): this type's `hub:` records holding a row an
+        Accept Hub created (or simulated): by scope id, and by the copy row id
+        Airtable returned (none when simulated)."""
+        self.sent: dict[int, AirtableSyncRecordV2] = {}
+        self.sent_rows: dict[str, AirtableSyncRecordV2] = {}
+        for r in self.db.query(AirtableSyncRecordV2).filter(AirtableSyncRecordV2.entity == SCOPE_HUB):
+            entry = (r.hub_sent or {}).get(ROW)
+            if r.hub_id is None or not isinstance(entry, dict) or entry.get("type") != self.type:
+                continue
+            self.sent[r.hub_id] = r
+            if entry.get("row_id"):
+                self.sent_rows[entry["row_id"]] = r
+        self.index.waiting = {r.hub_id for r in self.sent_rows.values()}
+
+    def _drop_sent(self, record: AirtableSyncRecordV2) -> None:
+        """The scope is linked (or gone): its `hub:` record goes, the normal
+        record takes over (§5.3). Real runs only."""
+        self.sent.pop(record.hub_id, None)
+        for row_id in [k for k, v in self.sent_rows.items() if v is record]:
+            del self.sent_rows[row_id]
+        self.index.waiting.discard(record.hub_id)
+        if not self.ctx.dry_run:
+            self.db.delete(record)
+            self.db.flush()
+
+    def _count_pending(self, scope_id: int, name: str | None, row_id: str | None) -> None:
+        """Rule 2: a created row not linked yet is counted once per run, not
+        asked about again and not skipped silently."""
+        if scope_id in self.pending_counted:
+            return
+        self.pending_counted.add(scope_id)
+        self.counts["airtable_writes_pending"] += 1
+        self.log("airtable_write_pending", airtable_record_id=hub_key(scope_id), hub_id=scope_id, subject=name, field=ROW, new_value=row_id)
+
+    def adopt_sent_row(self, rec: SnapshotRecord) -> str | None:
+        """Linking a row the Hub created (§5.19, D26), BEFORE name matching:
+        the snapshot row whose copy row id (`api_id`) an Accept Hub recorded.
+
+          "Record ID" still empty → "pending": counted, the row is consumed
+                                    (not a silent `skipped_no_record_id`)
+          filled                  → "linked": THAT scope gets the Record ID
+                                    (even if either side was renamed since:
+                                    no duplicate, no ambiguous match), keeps
+                                    Origin "Hub", the `hub:` record goes,
+                                    `airtable_write_confirmed`; the record is
+                                    then synced as usual (a first link by
+                                    Record ID, so a rename since is a Hub
+                                    change or a rename, as for any first link)
+          the scope gone, or linked to another record → the entry is spent
+                                    (`hub_record_dropped`), the row is
+                                    matched like any other (None)
+        None when the row is not one the Hub created."""
+        record = self.sent_rows.get(rec.api_id)
+        if record is None:
+            return None
+        name, rid, sid = rec.fields.get("name"), rec.record_id, record.hub_id
+        if not rid:
+            self._count_pending(sid, name, rec.api_id)
+            return "pending"
+        hs = self.index.by_id.get(sid)
+        owner = self.index.by_record_id.get(rid)
+        if hs is None or hs.type != self.type or hs.record_id not in (None, rid) or owner not in (None, hs):
+            self.log("hub_record_dropped", airtable_record_id=rid, hub_id=sid, subject=name, field=ROW, old_value=rec.api_id)
+            self._drop_sent(record)
+            self.commit()
+            return None
+        if hs.record_id is None:
+            self._set_link(hs, rid)
+            self.counts["linked"] += 1
+            self.log("linked", airtable_record_id=rid, hub_id=hs.id, subject=name, old_value=hs.name, new_value=rid)
+        self.counts["airtable_writes_confirmed"] += 1
+        self.log("airtable_write_confirmed", airtable_record_id=rid, hub_id=hs.id, subject=name, field=ROW, old_value=rec.api_id, new_value=rid)
+        self._drop_sent(record)
+        self.commit()
+        return "linked"
 
     # ── transactions ────────────────────────────────────────────────────
 
@@ -286,6 +393,7 @@ class _ScopeStep:
         self.book.rolled_back()
         self.index = ScopeIndex.load(self.db)
         self._load_records()
+        self._load_sent()
         self.counts["errors"] += 1
         self.log(action, old_value=exc.code, new_value=exc.message, **log)
         self.commit()
@@ -484,6 +592,12 @@ class _ScopeStep:
             self._set_link(hs, rid)
             self.log("linked", airtable_record_id=rid, hub_id=hs.id, subject=name, old_value=hs.name, new_value=rid)
             self.counts["linked"] += 1
+            sent = self.sent.get(hs.id)
+            if sent is not None:
+                # A simulated create (no copy row id): a row made by hand
+                # with the name took over. The `hub:` record is done.
+                self.log("hub_record_dropped", airtable_record_id=rid, hub_id=hs.id, subject=name, field=ROW)
+                self._drop_sent(sent)
             if hs.name != name:
                 self._hub_changed(rid, hs, name, name)
             self.save_record(rid, rec, hub_id=hs.id, base={"name": name})
@@ -604,6 +718,67 @@ class _ScopeStep:
             # Airtable, so it is left as Keep in Hub only is.
             self.log("accept_hub_not_repeated", airtable_record_id=rid, hub_id=hs.id, subject=airtable_name, field="name", old_value=airtable_name, new_value=hs.name)
 
+    # ── 2-way: a cluster or program made in the Hub (§5.6.3, 2W-5) ──────
+
+    def hub_added(self, table_names: set[str]) -> None:
+        """After the step's normal matching: every live scope of this step's
+        type with no Record ID (never a plain Scope, never the universal,
+        public or a system scope) is checked for `scope_hub_added` on its
+        `hub:<scope id>` key, so a run that doesn't raise it (1-way, linked
+        meanwhile, …) closes it. In a 2-way run it is raised unless:
+
+          - an Accept Hub already sent it (Rule 2): counted
+            `airtable_writes_pending`, not asked again
+          - a row of either scope table has its name: the normal matching's
+            items (type mismatch, name taken, …) are about it already
+          - a program while the programs copy's Origin field is unset: not
+            listed, only counted (`hub_programs_origin_unset`)
+
+        Holds nothing. Keep in Hub only is remembered by the fingerprint
+        (scope id + name: a Hub rename asks again, owner 2026-11-22). An
+        Accept Hub is never "remembered": while its row is pending the
+        `hub:` record stops the item; once the record is gone (linked, then
+        kept Hub-only after "Deleted from Airtable") the scope is asked about
+        again (`accept_hub_spent`), never re-created by a run. A run never
+        calls Airtable."""
+        two_way = self.ctx.sync_mode == TWO_WAY
+        origin = self.ctx.scope_origin.get(self.type)
+        for hs in list(self.index.scopes):
+            if hs.id is None or hs.record_id or hs.reserved or hs.type != self.type:
+                continue
+            rid = hub_key(hs.id)
+            self.book.evaluate(rid, (HUB_ADDED,))
+            sent = self.sent.get(hs.id)
+            if sent is not None:
+                self._count_pending(hs.id, hs.name, ((sent.hub_sent or {}).get(ROW) or {}).get("row_id"))
+                continue
+            if not two_way or name_key(hs.name) in table_names:
+                continue
+            if self.type == "program" and origin is None:
+                self.counts["hub_programs_origin_unset"] += 1
+                continue
+            outcome = self.book.raise_item(
+                rid,
+                HUB_ADDED,
+                inputs={"scope_id": hs.id, "name": hs.name},
+                subject=hs.name,
+                hub_id=hs.id,
+                payload={
+                    "scope_id": hs.id,
+                    "hub": hs.name,
+                    "type": self.type,
+                    "airtable_table": self.table,
+                    "origin": origin,  # what a create writes to Origin, or None
+                    "choices": ["accept_hub", "keep_hub"],
+                },
+                spent=(ACCEPT_HUB,),
+            )
+            if self.book.last_spent is not None:
+                self.log("accept_hub_spent", airtable_record_id=rid, hub_id=hs.id, subject=hs.name, old_value=self.book.last_spent[0])
+            if outcome != "remembered":
+                self.counts["hub_added"] += 1
+        self.commit()
+
     # ── deleted from Airtable (S4) ──────────────────────────────────────
 
     def belongs(self, hs: HubScope) -> bool:
@@ -670,6 +845,15 @@ class _ScopeStep:
         return dict(sorted(out.items()))
 
 
+def _names(*tables: Iterable[SnapshotRecord]) -> set[str]:
+    """Every name in these tables of the snapshot (rows with no Record ID
+    too). `hub_added` gets both scope tables: a name on a row of the OTHER
+    table already has its item (`scope_type_mismatch`, A-2's
+    `scope_name_taken`), and Accept Hub could only be refused there
+    (`name_in_use_in_airtable`)."""
+    return {name_key(r.fields["name"]) for records in tables for r in records if r.fields.get("name")}
+
+
 def _valid(step: _ScopeStep, rec: SnapshotRecord, seen: set[str]) -> tuple[str, str] | None:
     """(record id, name), or None after logging why the record is skipped.
     A skipped record with a Record ID still counts as seen (not deleted)."""
@@ -700,11 +884,14 @@ def clusters_step(ctx: RunContext) -> dict:
     seen: set[str] = set()
     for rec in ctx.snapshot.clusters:
         step.counts["records"] += 1
+        if step.adopt_sent_row(rec) == "pending":
+            continue
         valid = _valid(step, rec, seen)
         if valid is not None:
             step.sync_scope(rec, *valid)
     step.commit()
     step.detect_deleted(seen, item_kinds_for_gone=SCOPE_KINDS)
+    step.hub_added(_names(ctx.snapshot.clusters, ctx.snapshot.programs))
     if ctx.dry_run:
         ctx.state[VIRTUAL_SCOPES] = [replace(hs) for hs in step.index.scopes if hs.virtual]
     return step.summary()
@@ -744,13 +931,17 @@ class _ProgramsStep(_ScopeStep):
         aliases: set[str] = set()
         for rec in self.ctx.snapshot.programs:
             self.counts["records"] += 1
+            adopted = self.adopt_sent_row(rec)
+            if adopted == "pending":
+                continue
             valid = _valid(self, rec, seen)
             if valid is None:
                 continue
             rid, name = valid
             air = list(rec.fields.get("cluster_record_ids") or [])
             self._mismatch(rid, name, rec, air)
-            same_named = self.cluster_names.get(name_key(name), [])
+            # A row the Hub created is a program, never a C2 alias (§5.19).
+            same_named = [] if adopted else self.cluster_names.get(name_key(name), [])
             if not air and len(same_named) == 1:
                 aliases.add(rid)
                 self.alias_clusters[rid] = same_named[0]
@@ -776,6 +967,7 @@ class _ProgramsStep(_ScopeStep):
         # A program row that became a cluster alias no longer owns a program
         # scope: if one is still linked to its Record ID, that's S4 too.
         self.detect_deleted(seen - aliases, item_kinds_for_gone=SCOPE_KINDS + EDGE_KINDS)
+        self.hub_added(_names(self.ctx.snapshot.programs, self.ctx.snapshot.clusters))
         self.ctx.state[PROGRAM_ALIASES] = dict(self.alias_clusters)
         if self.ctx.dry_run:
             self.ctx.state[VIRTUAL_SCOPES] = [replace(hs) for hs in self.index.scopes if hs.virtual]
