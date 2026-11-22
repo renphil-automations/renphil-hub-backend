@@ -409,17 +409,18 @@ class Settings(BaseSettings):
     AIRTABLE_SYNC_WRITE_PROGRAM_ROLES: bool = False  # Program Roles cells, new and deleted rows
     # The token for writes. Blank → AIRTABLE_API_KEY. A secret: never log it.
     AIRTABLE_SYNC_WRITE_API_KEY: str | None = None
-    # Scope names are written to the SOURCE tables in Fund & Program Tracker,
-    # not to the synced copies the sync reads. Base blank →
-    # AIRTABLE_FUND_PROGRAM_BASE_ID. Tables have no default: unset → the
-    # target is "not configured". Field names blank → the sync's read setting
-    # (AIRTABLE_SYNC_CLUSTERS_* / AIRTABLE_SYNC_PROGRAMS_*).
+    # Scope names are written to the synced COPIES the sync reads, in the
+    # RenPhil Hub base (2-way plan D3; never the Fund & Program Tracker base).
+    # Base blank → RENPHIL_HUB_BASE_ID; table blank → the read setting
+    # (AIRTABLE_SYNC_CLUSTERS_TABLE / AIRTABLE_SYNC_PROGRAMS_TABLE); field
+    # names blank → the sync's read settings (AIRTABLE_SYNC_CLUSTERS_* /
+    # AIRTABLE_SYNC_PROGRAMS_*). Set these only to point at a test base.
     AIRTABLE_SYNC_WRITE_CLUSTERS_BASE: str | None = None
-    AIRTABLE_SYNC_WRITE_CLUSTERS_TABLE: str | None = None  # source "Cluster"
+    AIRTABLE_SYNC_WRITE_CLUSTERS_TABLE: str | None = None
     AIRTABLE_SYNC_WRITE_CLUSTERS_RECORD_ID_FIELD: str | None = None
     AIRTABLE_SYNC_WRITE_CLUSTERS_NAME_FIELD: str | None = None
     AIRTABLE_SYNC_WRITE_PROGRAMS_BASE: str | None = None
-    AIRTABLE_SYNC_WRITE_PROGRAMS_TABLE: str | None = None  # source "Master List of Funds & Sub-Programs"
+    AIRTABLE_SYNC_WRITE_PROGRAMS_TABLE: str | None = None
     AIRTABLE_SYNC_WRITE_PROGRAMS_RECORD_ID_FIELD: str | None = None
     AIRTABLE_SYNC_WRITE_PROGRAMS_NAME_FIELD: str | None = None
     # The source Master List's link to the source Cluster table ("Cluster").

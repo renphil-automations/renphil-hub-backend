@@ -270,7 +270,8 @@ class OfferRuleTests(phase6.unittest.TestCase):
         self.assertTrue(two_way.offers_accept_hub(self.item("field_conflict", "first_name", hub=None)))
 
     def test_other_kinds_are_not_offered_in_2w3(self) -> None:
-        for kind in ("scope_name_conflict", "assignment_conflict", "assignment_removed", "cluster_edge_removed", "email_taken", "possible_match"):
+        # Scope names are offered from 2W-4 (test_airtable_sync_two_way_scopes).
+        for kind in ("assignment_conflict", "assignment_removed", "cluster_edge_removed", "email_taken", "possible_match"):
             self.assertFalse(two_way.offers_accept_hub(self.item(kind)), kind)
 
 

@@ -83,6 +83,10 @@ if TYPE_CHECKING:
 # What each kind offers. The payload's own `choices` narrows it further.
 CHOICES: dict[str, tuple[str, ...]] = {
     "scope_name_conflict": ("accept_airtable", "keep_current"),
+    # 2-way only (2-way plan §5.6.1). Accept Hub is added at read time, in
+    # 2-way only, FIRST (`allowed_choices`); Keep in Hub only stays offered
+    # after a switch back to 1-way, until the next run closes the item.
+    "scope_name_hub_changed": ("keep_hub",),
     # `create_new` dropped (owner, 2026-10-22): the candidates already own
     # the name case-insensitively, so a new scope's name is always taken.
     "scope_ambiguous_match": ("link", "skip"),
@@ -129,7 +133,10 @@ def allowed_choices(item: AirtableSyncItemV2, two_way: bool = False) -> list[str
         choices = tuple(c for c in choices if c in offered)
     out = list(choices)
     if two_way and two_way_service.offers_accept_hub(item):
-        out.append(two_way_service.ACCEPT_HUB)
+        if item.kind in two_way_service.HUB_CHANGE_KINDS:  # "Accept Hub / Keep in Hub only"
+            out.insert(0, two_way_service.ACCEPT_HUB)
+        else:
+            out.append(two_way_service.ACCEPT_HUB)
     return out
 
 
@@ -237,6 +244,8 @@ class _Res:
     data: dict
     log: _ResolutionLog
     current: CurrentHubUser
+    # The mode at the click (2-way: Accept Hub offered, Keep current remembered).
+    two_way: bool = False
     # Writers whose old headshots are deleted once the router has committed.
     after_commit: list[UserWriter] = field(default_factory=list)
 
@@ -297,12 +306,38 @@ def _name_taken(db: Session, name: str, *, entity: str, exclude_id: int | None) 
     return None
 
 
+def _accept_hub_scope_name(res: _Res) -> dict:
+    """2-way Accept Hub on a scope name (2-way plan §5.4, §5.6.1): the write
+    (or its simulation) happens now, at the click; a cluster's C2 alias row
+    is renamed in the same click. Returns the outcome's `airtable` part."""
+    sent = two_way_service.accept_hub_scope_name(
+        res.db,
+        res.item,
+        res.data,
+        settings=get_settings(),
+        log=res.log,
+        actor_email=res.log.actor_email,
+    )
+    res.data = sent
+    return {"write": sent["write"], "row_id": sent.get("row_id"), "rows": sent["rows"]}
+
+
 def _scope_name_conflict(res: _Res) -> dict:
     scope = _linked_scope(res)
     record = res.record()
     if record is None:
         raise _stale("sync record")
     airtable = _airtable_name(res, record)
+    if res.choice == "accept_hub":
+        airtable_part = _accept_hub_scope_name(res)
+        # Rule 1: exactly Keep current's Hub side. The base takes Airtable's
+        # OLD name; it moves to the Hub's only when a run reads it back.
+        record.base = {**(record.base or {}), "name": airtable}
+        return {"applied": True, "scope_id": scope.id, "airtable": airtable_part}
+    if res.choice == "keep_current" and res.two_way and two_way_service.offers_accept_hub(res.item):
+        # "Keep current is remembered" (§5.3): without it the next run would
+        # raise "Changed in the Hub" for the decision just made.
+        two_way_service.remember_kept(record, "name", scope.name, item_id=res.item.id, actor_email=res.log.actor_email)
     if res.choice == "accept_airtable" and scope.name != airtable:
         taken = _name_taken(res.db, airtable, entity=res.item.entity, exclude_id=scope.id)
         if taken is not None:
@@ -313,6 +348,16 @@ def _scope_name_conflict(res: _Res) -> dict:
     # Both choices move the base to Airtable's value (Keep: M3).
     record.base = {**(record.base or {}), "name": airtable}
     return {"applied": True, "scope_id": scope.id}
+
+
+def _scope_name_hub_changed(res: _Res) -> dict:
+    """Only the Hub renamed it (2-way plan §5.6.1). Keep in Hub only is
+    today's behaviour, remembered by the fingerprint (which holds the Hub
+    name). Accept Hub sends the name; the base already is Airtable's name,
+    so the Hub side has nothing to do (Rule 1)."""
+    if res.choice == "keep_hub":
+        return {"applied": True, "scope_id": res.item.hub_id}
+    return {"applied": True, "scope_id": res.item.hub_id, "airtable": _accept_hub_scope_name(res)}
 
 
 def _scope_ambiguous_match(res: _Res) -> dict:
@@ -689,6 +734,7 @@ def _unmapped_designation(res: _Res) -> dict:
 
 APPLIERS = {
     "scope_name_conflict": _scope_name_conflict,
+    "scope_name_hub_changed": _scope_name_hub_changed,
     "scope_ambiguous_match": _scope_ambiguous_match,
     "scope_deleted": _scope_deleted,
     "cluster_edge_removed": _cluster_edge_removed,
@@ -769,7 +815,9 @@ def resolve_item(
     _check_choice(item, choice, two_way)
 
     actor = (current.email or "").strip().lower() or None
-    res = _Res(db=db, item=item, choice=choice, data=dict(data or {}), log=_ResolutionLog(db, item, actor), current=current)
+    res = _Res(
+        db=db, item=item, choice=choice, data=dict(data or {}), log=_ResolutionLog(db, item, actor), current=current, two_way=two_way
+    )
     if post_commit is not None:
         res.after_commit = post_commit.writers
     # Resolved first: a person-level answer looks at what is still open.

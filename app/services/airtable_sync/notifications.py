@@ -75,6 +75,10 @@ MODES_FOR_FINAL_FAILURE = ("all", "failures")
 # Item kinds counted as "conflicts" in the summary line: both sides changed
 # (v1 M1). Every other open item is a "warning".
 CONFLICT_KINDS = frozenset({"field_conflict", "assignment_conflict", "scope_name_conflict"})
+# 2-way "Changed in the Hub" kinds (2-way plan §5.11, §7; raised in 2-way
+# runs only): counted as "Hub changes", neither conflicts nor warnings. The
+# frontend's labels.ts HUB_CHANGE_KINDS lists these and the later phases'.
+HUB_CHANGE_KINDS = frozenset({"scope_name_hub_changed"})
 
 # summary.steps counts that make "created" and "updated". Per step, zero
 # counts are omitted, so a missing key is 0.
@@ -149,15 +153,17 @@ def _step_total(summary: dict | None, keys: tuple[str, ...]) -> int:
     return sum(int(counts.get(k) or 0) for counts in steps.values() if isinstance(counts, dict) for k in keys)
 
 
-def _open_items(db: Session, run_id: int) -> tuple[int, int]:
-    """(conflicts, warnings): the open items this run raised or refreshed."""
+def _open_items(db: Session, run_id: int) -> tuple[int, int, int]:
+    """(conflicts, warnings, Hub changes): the open items this run raised or
+    refreshed."""
     kinds = (
         db.query(AirtableSyncItemV2.kind)
         .filter(AirtableSyncItemV2.status == "open", AirtableSyncItemV2.last_run_id == run_id)
         .all()
     )
     conflicts = sum(1 for (kind,) in kinds if kind in CONFLICT_KINDS)
-    return conflicts, len(kinds) - conflicts
+    hub_changes = sum(1 for (kind,) in kinds if kind in HUB_CHANGE_KINDS)
+    return conflicts, len(kinds) - conflicts - hub_changes, hub_changes
 
 
 def attempt_number(db: Session, run: AirtableSyncRunV2) -> int | None:
@@ -194,13 +200,15 @@ def _end_note(db: Session, run: AirtableSyncRunV2) -> tuple[str, bool]:
         if n is not None and n > 1:
             return _clip(f"Scheduled Airtable sync failed after {n} attempts: {error}"), True
         return _clip(f"Airtable sync failed: {error}"), True
-    conflicts, warnings = _open_items(db, run.id)
+    conflicts, warnings, hub_changes = _open_items(db, run.id)
     head = "Airtable sync finished"
     if n is not None and n > 1:
         head = f"Airtable sync finished on attempt {n} of {scheduler.MAX_ATTEMPTS}"
     excerpt = _clip(
         f"{head}: {_step_total(run.summary, UPDATED_COUNTS)} updated, "
         f"{_step_total(run.summary, CREATED_COUNTS)} created, {conflicts} conflicts, {warnings} warnings"
+        # Only when above zero (§5.11), so a 1-way note is unchanged.
+        + (f", {hub_changes} Hub changes" if hub_changes else "")
     )
     return excerpt, False
 

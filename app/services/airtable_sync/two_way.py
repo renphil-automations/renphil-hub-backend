@@ -1,5 +1,6 @@
 """The 2-way sync's Hub side (AI Docs/plan_airtable_two_way_sync_2026-11-14.md),
-phase 2W-3: Accept Hub on HR fields.
+phase 2W-3: Accept Hub on HR fields; phase 2W-4: Accept Hub on scope names
+(`accept_hub_scope_name`, at the end of this module).
 
   - the MODE as a resolution reads it (`is_two_way`), and which open items
     offer `accept_hub` in 2-way (`offers_accept_hub`, added to an item's
@@ -38,6 +39,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.db_v2.models.airtable_sync import (
@@ -47,15 +49,21 @@ from app.db_v2.models.airtable_sync import (
     AirtableSyncRecordV2,
     AirtableSyncSettingsV2,
 )
+from app.db_v2.models.scope import ScopeV2
 from app.db_v2.models.user import UserV2
-from app.services.airtable_sync import airtable_reader, hr_fields, normalize
+from app.services.airtable_sync import airtable_reader, hr_fields, normalize, notifications
 from app.services.airtable_sync.airtable_writer import (
+    SIMULATED,
+    WRITTEN,
     AirtableSink,
     AirtableWriter,
+    LocatedRow,
     Locator,
     WriteConfig,
+    WriteTarget,
     build_write_config,
 )
+from app.services.airtable_sync.scopes_step import HUB_CHANGED, name_key
 from app.services.airtable_sync.settings_service import SETTINGS_ROW_ID, AirtableSyncError
 
 TWO_WAY = "two_way"
@@ -63,6 +71,14 @@ ACCEPT_HUB = "accept_hub"
 
 FIELD_CONFLICT = "field_conflict"
 EMAIL_CHANGE = "work_email_change_signed_in"
+
+# Scope names (2W-4, §5.6.1): both kinds offer Accept Hub, for clusters and
+# programs. `scope_name_hub_changed` is the first "Changed in the Hub" kind.
+SCOPE_NAME_CONFLICT = "scope_name_conflict"
+SCOPE_NAME_HUB_CHANGED = HUB_CHANGED
+SCOPE_NAME_KINDS = frozenset({SCOPE_NAME_CONFLICT, SCOPE_NAME_HUB_CHANGED})
+HUB_CHANGE_KINDS = notifications.HUB_CHANGE_KINDS  # one list (notes count them as "Hub changes")
+SCOPE_ENTITIES = ("cluster", "program")
 
 # HR fields Accept Hub never sends (§5.5): the headshot is compared by
 # attachment id (an upload makes a new one), `is_fellow` is derived and has no
@@ -113,9 +129,12 @@ def hr_field_of(item: AirtableSyncItemV2) -> str | None:
 
 
 def offers_accept_hub(item: AirtableSyncItemV2) -> bool:
-    """Whether an open item offers Accept Hub in 2-way mode (2W-3: HR fields
-    only). A conflict on an excluded field never does; neither does a Work
-    Email item whose Hub side is blank (it could never be sent, §5.5)."""
+    """Whether an open item offers Accept Hub in 2-way mode: HR fields (2W-3)
+    and scope names (2W-4). A conflict on an excluded field never does;
+    neither does a Work Email item whose Hub side is blank (it could never be
+    sent, §5.5)."""
+    if item.kind in SCOPE_NAME_KINDS:
+        return item.entity in SCOPE_ENTITIES and bool(((item.payload or {}).get("hub") or "").strip())
     field = hr_field_of(item)
     if field is None or field in EXCLUDED_HR_FIELDS or field not in hr_fields.BY_NAME:
         return False
@@ -173,6 +192,18 @@ def forget_sent(record: AirtableSyncRecordV2, *keys: str) -> None:
     record.hub_sent = remaining or None
 
 
+def remember_kept(record: AirtableSyncRecordV2, key: str, value: Any, *, item_id: int | None, actor_email: str | None) -> None:
+    """"Keep current is remembered" (§5.3): Keep current on a 2-way item
+    that offered Accept Hub. Nothing was sent; the entry only stops the next
+    run asking again ("Changed in the Hub") about the same decision, and
+    goes once the Hub value changes or the two sides agree."""
+    remember_sent(
+        record,
+        key,
+        {"value": value, "kept": True, "simulated": False, "at": _utc_now().isoformat(), "by": actor_email, "item_id": item_id},
+    )
+
+
 # ---------------------------------------------------------
 # The writer
 # ---------------------------------------------------------
@@ -204,6 +235,7 @@ def _value_to_send(f: hr_fields.HrField, row: UserV2, canonical: Any) -> Any:
 
 
 def _stale(what: str, **details: Any) -> AirtableSyncError:
+    # `side` (2W-4): which check refused it, "hub" or "airtable".
     return AirtableSyncError(
         "item_stale",
         f"The {what} changed since this item was raised. The next run refreshes or closes it.",
@@ -241,7 +273,7 @@ def accept_hub_hr(
         raise _stale("Hub user")
     hub = hr_fields.hub_value(f, user, None)  # the headshot is excluded: no R2 needed
     if hub != payload.get("hub"):
-        raise _stale("Hub value", field=field, shown=payload.get("hub"), now=hub)
+        raise _stale("Hub value", field=field, shown=payload.get("hub"), now=hub, side="hub")
     if _is_blank(hub):
         if field == "work_email":
             raise AirtableSyncError(
@@ -268,7 +300,7 @@ def accept_hub_hr(
         log("airtable_already_equal", **common, old_value=before, new_value=hub)
         return {"field": field, "sent": hub, "airtable_before": before, "write": "already_equal", "row_id": row.row_id}
     if before != payload.get("airtable"):
-        raise _stale("Airtable value", field=field, shown=payload.get("airtable"), now=before)
+        raise _stale("Airtable value", field=field, shown=payload.get("airtable"), now=before, side="airtable")
 
     # ── 4. Work Email: no other Airtable row holds the address ───────────
     if field == "work_email":
@@ -314,11 +346,236 @@ def accept_hub_hr(
     return out
 
 
+# ---------------------------------------------------------
+# Scope names (2W-4, §5.6.1)
+# ---------------------------------------------------------
+
+_TABLE_LABELS = {"cluster": "Cluster", "program": "programs"}
+
+
+class _ScopeRow:
+    """One Airtable row a scope-name click renames: the scope's own row, or
+    a cluster's C2 alias row in the programs copy."""
+
+    def __init__(self, entity: str, rid: str, record: AirtableSyncRecordV2, expected: Any, *, alias_of: str | None = None):
+        self.entity = entity
+        self.rid = rid
+        self.record = record
+        self.expected = expected  # the name the item showed / last read
+        self.alias_of = alias_of
+        self.target: WriteTarget | None = None
+        self.located: LocatedRow | None = None
+        self.before: Any = None
+        self.write: str | None = None
+
+    def out(self) -> dict:
+        return {
+            "entity": self.entity,
+            "airtable_record_id": self.rid,
+            "row_id": self.located.row_id if self.located is not None else None,
+            "airtable_before": self.before,
+            "write": self.write,
+            "alias": self.alias_of is not None,
+        }
+
+
+def _latest_records(db: Session, entity: str) -> list[AirtableSyncRecordV2]:
+    """The records the last run of that entity saw (rows since gone from
+    Airtable are left out)."""
+    latest = (
+        db.query(func.max(AirtableSyncRecordV2.last_seen_run_id)).filter(AirtableSyncRecordV2.entity == entity).scalar()
+    )
+    if latest is None:
+        return []
+    return (
+        db.query(AirtableSyncRecordV2)
+        .filter(AirtableSyncRecordV2.entity == entity, AirtableSyncRecordV2.last_seen_run_id == latest)
+        .order_by(AirtableSyncRecordV2.id)
+        .all()
+    )
+
+
+def alias_records(db: Session, cluster_rid: str) -> list[AirtableSyncRecordV2]:
+    """The C2 alias rows of a cluster: program records whose base says they
+    ARE that cluster (scopes_step._alias), as the last Programs run saw them."""
+    return [
+        r
+        for r in _latest_records(db, "program")
+        if isinstance(r.base, dict) and r.base.get("is_cluster") and r.base.get("cluster_record_id") == cluster_rid
+    ]
+
+
+def _refuse_name_clash(db: Session, name: str, own: set[str]) -> None:
+    """A name another Airtable row already has (as the last run read it)
+    would make that row the cluster's alias, or be held as taken (A-2, K3):
+    409 `name_in_use_in_airtable`. No Airtable call."""
+    key = name_key(name)
+    for entity in SCOPE_ENTITIES:
+        for r in _latest_records(db, entity):
+            other = (r.latest_airtable or {}).get("name")
+            if r.airtable_record_id not in own and isinstance(other, str) and name_key(other) == key:
+                raise AirtableSyncError(
+                    "name_in_use_in_airtable",
+                    f"{name!r} is already the name of another row in the Airtable {_TABLE_LABELS[entity]} table "
+                    f"({other!r}). Sending it would mix the two rows up.",
+                    name=name,
+                    table=entity,
+                    airtable_record_id=r.airtable_record_id,
+                )
+
+
+def accept_hub_scope_name(
+    db: Session,
+    item: AirtableSyncItemV2,
+    data: dict,
+    *,
+    settings: Any,
+    log: Callable[..., Any],
+    actor_email: str | None,
+) -> dict:
+    """Accept Hub on `scope_name_conflict` / `scope_name_hub_changed` (§5.4,
+    §5.6.1): the Hub's name goes to "Name" in the copy the sync reads.
+
+    `log(entity, action, **kw)` (the resolution log: a cluster's alias row is
+    logged under `program`). Raises AirtableSyncError (409, the router rolls
+    back) for every refusal and writer error. Returns what was done, for
+    `resolution_data`; the caller applies the Hub side (Rule 1).
+
+      2. fresh Hub state: the scope (the cluster, for an alias item) is still
+         linked to the record, and its name is still what the item showed
+      3. the name is not another Airtable row's (`name_in_use_in_airtable`)
+      4. every row read live FIRST (the scope's row, then for a cluster its
+         C2 alias rows): already the Hub's name → that row is skipped
+         (`airtable_already_equal`); otherwise it must still hold what the
+         item showed, else `item_stale` (`side: "airtable"`)
+      5. write (or simulate): the cluster first, then its alias rows. A
+         failure after a row was written fails the click with
+         `alias_write_failed`; the next click finds the cluster equal and
+         retries only the alias row
+      6. `hub_sent["name"]` on each row's record, the log rows
+    """
+    if item.kind not in SCOPE_NAME_KINDS or not offers_accept_hub(item):
+        raise AirtableSyncError("invalid_choice", "Accept Hub is not offered for this item.")
+    payload = item.payload or {}
+    rid, entity = item.airtable_record_id, item.entity
+    alias_of = payload.get("alias_of") if item.kind == SCOPE_NAME_HUB_CHANGED else None
+
+    # ── 2. fresh Hub state ───────────────────────────────────────────────
+    scope = db.get(ScopeV2, item.hub_id) if item.hub_id is not None else None
+    if scope is None or scope.airtable_record_id != (alias_of or rid):
+        raise _stale("scope")
+    hub = scope.name
+    if hub != payload.get("hub"):
+        raise _stale("Hub name", field="name", shown=payload.get("hub"), now=hub, side="hub")
+    if not (hub or "").strip():  # the Hub never allows it (§5.9)
+        raise AirtableSyncError("invalid_value", "A scope name is never sent empty.", field="name")
+    record = db.query(AirtableSyncRecordV2).filter_by(entity=entity, airtable_record_id=rid).one_or_none()
+    if record is None:
+        raise _stale("sync record")
+
+    rows = [_ScopeRow(entity, rid, record, payload.get("airtable"), alias_of=alias_of)]
+    own = {rid}
+    if alias_of is not None:
+        own |= {alias_of} | {r.airtable_record_id for r in alias_records(db, alias_of)}
+    elif entity == "cluster":
+        for ar in alias_records(db, rid):
+            rows.append(_ScopeRow("program", ar.airtable_record_id, ar, (ar.latest_airtable or {}).get("name"), alias_of=rid))
+            own.add(ar.airtable_record_id)
+
+    # ── 3. no other Airtable row has the name ────────────────────────────
+    _refuse_name_clash(db, hub, own)
+
+    # ── 4. every row read live first ─────────────────────────────────────
+    writer = make_writer(settings)
+    for row in rows:
+        target = writer.config.clusters if row.entity == "cluster" else writer.config.programs
+        target.require("record_id", "name")
+        row.target = target
+        row.located = writer.locate(target, Locator.record_id(row.rid))
+        row.before = normalize.text(row.located.fields.get(target.field_name("name")))
+        if row.before == hub:
+            row.write = "already_equal"
+        elif row.before != row.expected:
+            raise _stale(
+                "Airtable name", field="name", shown=row.expected, now=row.before, side="airtable", airtable_record_id=row.rid
+            )
+
+    # ── 5. write (cluster first) and 6. remember ─────────────────────────
+    done: list[_ScopeRow] = []
+    for row in rows:
+        common = {"airtable_record_id": row.rid, "hub_id": scope.id, "subject": item.subject, "field": "name"}
+        if row.write == "already_equal":
+            log(row.entity, "airtable_already_equal", **common, old_value=row.before, new_value=hub)
+            continue
+        try:
+            result = writer.update_located(row.target, row.located, {"name": hub})
+        except AirtableSyncError as exc:
+            if not done:
+                raise
+            first = done[0]
+            how = "renamed in Airtable" if first.write == WRITTEN else "simulated (test mode)"
+            raise AirtableSyncError(
+                "alias_write_failed",
+                f"The cluster's row was {how}, but renaming its alias row in the programs table failed: {exc.message} "
+                "Nothing was saved in the Hub. Answer again to retry: a row that already has the Hub's name is not "
+                "written again.",
+                cause=exc.code,
+                airtable_record_id=row.rid,
+                written=[r.rid for r in done],
+                first_write=first.write,
+                **{k: v for k, v in exc.details.items() if k == "status"},
+            ) from exc
+        row.write = result.status
+        done.append(row)
+        entry = {
+            "value": hub,
+            "sent": dict(result.sent),
+            "airtable_before": row.before,
+            "simulated": result.simulated,
+            "at": _utc_now().isoformat(),
+            "by": actor_email,
+            "item_id": item.id,
+            "table": row.target.name,
+            "row_id": row.located.row_id,
+        }
+        if row.alias_of is not None:
+            entry["alias_of"] = row.alias_of
+        remember_sent(row.record, "name", entry)
+        log(
+            row.entity,
+            "airtable_written" if result.written else "airtable_write_simulated",
+            **common,
+            old_value=row.before,
+            new_value={"table": row.target.label, "row_id": row.located.row_id, "sent": dict(result.sent)},
+        )
+
+    writes = [r.write for r in rows]
+    if all(w == "already_equal" for w in writes):
+        overall = "already_equal"
+    elif SIMULATED in writes:
+        overall = SIMULATED
+    else:
+        overall = WRITTEN
+    return {
+        "field": "name",
+        "sent": hub,
+        "airtable_before": rows[0].before,
+        "write": overall,
+        "row_id": rows[0].located.row_id,
+        "rows": [r.out() for r in rows],
+    }
+
+
 __all__ = [
     "ACCEPT_HUB",
     "EXCLUDED_HR_FIELDS",
+    "HUB_CHANGE_KINDS",
+    "SCOPE_NAME_KINDS",
     "SINK_FACTORY",
     "accept_hub_hr",
+    "accept_hub_scope_name",
+    "alias_records",
+    "remember_kept",
     "drop_hub_record",
     "forget_sent",
     "hr_field_of",

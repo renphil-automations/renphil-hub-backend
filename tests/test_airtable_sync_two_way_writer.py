@@ -121,8 +121,8 @@ HUB_CLUSTERS_SCHEMA = {"Record Id": text("Record Id")}
 SCHEMAS = {
     TableRef(HUB, "tblHubUsers000000"): USERS_SCHEMA,
     TableRef(HUB, "tblHubRoles000000"): ROLES_SCHEMA,
-    TableRef(FPT, "tblISsCcfN04d0Z0N"): CLUSTERS_SCHEMA,
-    TableRef(FPT, "tblj34ByiDh40US4x"): PROGRAMS_SCHEMA,
+    TableRef(HUB, "tblISsCcfN04d0Z0N"): CLUSTERS_SCHEMA,
+    TableRef(HUB, "tblj34ByiDh40US4x"): PROGRAMS_SCHEMA,
     TableRef(HUB, "tblHubPrograms000"): HUB_PROGRAMS_SCHEMA,
     TableRef(HUB, "tblHubClusters000"): HUB_CLUSTERS_SCHEMA,
 }
@@ -377,11 +377,11 @@ class ConvertThroughWriterTests(WriterTestBase):
 class LocateTests(WriterTestBase):
     def test_record_id_locate_is_filtered_list_on_right_table(self):
         writer = self.writer()
-        self.sink.answer(TableRef(FPT, "tblISsCcfN04d0Z0N"), row(ROW1, Name="Old", **{"Record ID": REC1}))
+        self.sink.answer(TableRef(HUB, "tblISsCcfN04d0Z0N"), row(ROW1, Name="Old", **{"Record ID": REC1}))
         found = writer.locate(self.config.clusters, Locator.record_id(REC1))
         self.assertEqual(found.row_id, ROW1)
         self.assertEqual(found.value(self.config.clusters, "name"), "Old")
-        self.assertEqual(self.sink.calls, [("find", TableRef(FPT, "tblISsCcfN04d0Z0N"), f"{{Record ID}} = '{REC1}'")])
+        self.assertEqual(self.sink.calls, [("find", TableRef(HUB, "tblISsCcfN04d0Z0N"), f"{{Record ID}} = '{REC1}'")])
 
     def test_every_operation_locates_with_find_never_by_id(self):
         writer = self.writer()
@@ -433,7 +433,7 @@ class LocateTests(WriterTestBase):
 
     def test_zero_and_two_matches_for_update_and_delete(self):
         writer = self.writer()
-        clusters = TableRef(FPT, "tblISsCcfN04d0Z0N")
+        clusters = TableRef(HUB, "tblISsCcfN04d0Z0N")
         for op in ("update", "delete"):
             call = (lambda: writer.update(self.config.clusters, Locator.record_id(REC1), {"name": "x"})) \
                 if op == "update" else (lambda: writer.delete(self.config.clusters, Locator.record_id(REC1)))
@@ -449,7 +449,7 @@ class LocateTests(WriterTestBase):
 
     def test_existing_row_refuses_create(self):
         writer = self.writer()
-        self.sink.answer(TableRef(FPT, "tblISsCcfN04d0Z0N"), row(ROW1, Name="AI for Math"))
+        self.sink.answer(TableRef(HUB, "tblISsCcfN04d0Z0N"), row(ROW1, Name="AI for Math"))
         with self.assertRaises(AirtableSyncError) as ctx:
             writer.create(self.config.clusters, {"name": "AI for Math"}, absent=Locator.name("AI for Math"))
         self.assertEqual(ctx.exception.code, w.AIRTABLE_RECORD_EXISTS)
@@ -477,7 +477,7 @@ class LocateTests(WriterTestBase):
         self.assertTrue(result.written)
         self.assertEqual(result.row_id, "recNEWNEWNEWNEW01")
         self.assertIsNone(result.before)
-        self.assertEqual(self.sink.writes(), [("create", TableRef(FPT, "tblj34ByiDh40US4x"), {"Name": "New Program"})])
+        self.assertEqual(self.sink.writes(), [("create", TableRef(HUB, "tblj34ByiDh40US4x"), {"Name": "New Program"})])
 
 
 # ---------------------------------------------------------
@@ -501,7 +501,7 @@ class SwitchTests(WriterTestBase):
 
     def test_switch_off_simulates_every_operation_but_still_reads(self):
         writer = self.writer(make_settings())
-        clusters = TableRef(FPT, "tblISsCcfN04d0Z0N")
+        clusters = TableRef(HUB, "tblISsCcfN04d0Z0N")
         roles = TableRef(HUB, "tblHubRoles000000")
         self.sink.answer(clusters, row(ROW1, Name="Old"))
         update = writer.update(self.config.clusters, Locator.record_id(REC1), {"name": "New"})
@@ -534,7 +534,7 @@ class SwitchTests(WriterTestBase):
         users = TableRef(HUB, "tblHubUsers000000")
         self.sink.answer(roles, row(ROW1))
         self.sink.answer(users, row(ROW2))
-        self.sink.answer(TableRef(FPT, "tblISsCcfN04d0Z0N"), row(ROW2))
+        self.sink.answer(TableRef(HUB, "tblISsCcfN04d0Z0N"), row(ROW2))
         roles_result = writer.update(self.config.program_roles, Locator.pair(REC1, REC2), {"designation": "Advisor"})
         users_result = writer.update(self.config.users, Locator.record_id(REC1), {"name": "Ada"})
         scopes_result = writer.update(self.config.clusters, Locator.record_id(REC1), {"name": "X"})
@@ -583,18 +583,46 @@ class TargetConfigTests(unittest.TestCase):
 
     def test_scopes_targets(self):
         config = build_write_config(make_settings())
-        self.assertEqual(config.clusters.ref, TableRef(FPT, "tblISsCcfN04d0Z0N"))
+        # The table overrides (a test base's tables); the base is the copies'.
+        self.assertEqual(config.clusters.ref, TableRef(HUB, "tblISsCcfN04d0Z0N"))
         self.assertEqual(config.clusters.fields["record_id"], "Record ID")  # write override
         self.assertEqual(config.clusters.fields["name"], "Name")  # read fallback
-        self.assertEqual(config.programs.ref, TableRef(FPT, "tblj34ByiDh40US4x"))
+        self.assertEqual(config.programs.ref, TableRef(HUB, "tblj34ByiDh40US4x"))
         self.assertEqual(config.programs.fields["cluster_link"], "Cluster")
         self.assertEqual(config.programs_local.ref, TableRef(HUB, "tblHubPrograms000"))
         self.assertEqual(config.programs_local.fields["cluster_link"], "Program Cluster")
         self.assertEqual(config.clusters_local.fields["record_id"], "Record Id")
 
+    def test_scope_targets_default_to_the_copies_the_sync_reads(self):
+        # 2W-4 (2-way plan §5.8, D3): no write override → the RenPhil Hub
+        # base and the copies' tables and fields; the Fund & Program Tracker
+        # base is never used, even when it is set.
+        config = build_write_config(SimpleNamespace(**READ_SETTINGS))
+        self.assertEqual(config.clusters.ref, TableRef(HUB, "tblHubClusters000"))
+        self.assertEqual(config.clusters.fields["record_id"], "Record Id")
+        self.assertEqual(config.clusters.fields["name"], "Name")
+        self.assertEqual(config.programs.ref, TableRef(HUB, "tblHubPrograms000"))
+        self.assertEqual(config.programs.fields["record_id"], "Record ID")
+        self.assertEqual(config.programs.fields["name"], "Name")
+        for target in config.targets():
+            self.assertNotEqual(target.base_id, FPT, target.name)
+        # The copies: the same tables as the local targets.
+        self.assertEqual(config.clusters.ref, config.clusters_local.ref)
+        self.assertEqual(config.programs.ref, config.programs_local.ref)
+
+    def test_scope_targets_without_the_hub_base_are_not_configured(self):
+        settings = SimpleNamespace(**{k: v for k, v in READ_SETTINGS.items() if k != "RENPHIL_HUB_BASE_ID"})
+        config = build_write_config(settings)
+        for target in (config.clusters, config.programs):
+            with self.assertRaises(AirtableSyncError) as ctx:
+                target.ref
+            self.assertIn("AIRTABLE_SYNC_WRITE_", ctx.exception.message)
+            self.assertNotIn("FUND_PROGRAM", ctx.exception.message)
+
     def test_unconfigured_scopes_target(self):
         settings = make_settings(AIRTABLE_SYNC_WRITE_SCOPES=True)
         del settings.AIRTABLE_SYNC_WRITE_CLUSTERS_TABLE
+        settings.AIRTABLE_SYNC_CLUSTERS_TABLE = None
         settings.AIRTABLE_SYNC_WRITE_PROGRAMS_CLUSTER_LINK_FIELD = None
         config = build_write_config(settings)
         sink = FakeSink()
@@ -604,8 +632,12 @@ class TargetConfigTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, w.WRITEBACK_NOT_CONFIGURED)
         self.assertIn("AIRTABLE_SYNC_WRITE_CLUSTERS_TABLE", ctx.exception.message)
         self.assertTrue(w.is_general_failure(ctx.exception))
-        sink.answer(TableRef(FPT, "tblj34ByiDh40US4x"), row(ROW1))
+        sink.answer(TableRef(HUB, "tblj34ByiDh40US4x"), row(ROW1))
         sink.answer(TableRef(HUB, "tblHubClusters000"), row(ROW2))
+        # The link field has no fallback (the clusters' tables are set again).
+        settings.AIRTABLE_SYNC_CLUSTERS_TABLE = "tblHubClusters000"
+        config = build_write_config(settings)
+        writer = AirtableWriter(config, sink)
         with self.assertRaises(AirtableSyncError) as ctx:
             writer.change_link(config.programs, Locator.record_id(REC1), "cluster_link",
                                config.clusters_local, Locator.record_id(REC2), add=True)
@@ -614,10 +646,10 @@ class TargetConfigTests(unittest.TestCase):
         # The other targets still work.
         self.assertTrue(config.users.configured)
 
-    def test_fund_program_base_override(self):
+    def test_scope_base_override(self):
         config = build_write_config(make_settings(AIRTABLE_SYNC_WRITE_CLUSTERS_BASE="appOTHERBASE00001"))
         self.assertEqual(config.clusters.base_id, "appOTHERBASE00001")
-        self.assertEqual(config.programs.base_id, FPT)
+        self.assertEqual(config.programs.base_id, HUB)
 
     def test_token_fallback_and_repr(self):
         self.assertEqual(build_write_config(make_settings()).api_key, TOKEN)
@@ -639,8 +671,8 @@ class LinkTests(WriterTestBase):
     def setUp(self):
         super().setUp()
         self.writer_ = self.writer()
-        self.programs = TableRef(FPT, "tblj34ByiDh40US4x")
-        self.clusters = TableRef(FPT, "tblISsCcfN04d0Z0N")
+        self.programs = TableRef(HUB, "tblj34ByiDh40US4x")
+        self.clusters = TableRef(HUB, "tblISsCcfN04d0Z0N")
 
     def _link(self, add, current, linked_row=ROW2):
         self.sink.answer(self.programs, row(ROW1, Cluster=list(current)))
@@ -714,7 +746,7 @@ class LinkTests(WriterTestBase):
 class ErrorTests(WriterTestBase):
     def _failing_update(self, exc):
         writer = self.writer()
-        self.sink.answer(TableRef(FPT, "tblISsCcfN04d0Z0N"), row(ROW1))
+        self.sink.answer(TableRef(HUB, "tblISsCcfN04d0Z0N"), row(ROW1))
         self.sink.fail["update"] = exc
         with self.assertRaises(AirtableSyncError) as ctx:
             writer.update(self.config.clusters, Locator.record_id(REC1), {"name": "x"})

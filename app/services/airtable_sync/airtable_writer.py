@@ -430,14 +430,21 @@ def _users_target(settings: Any) -> WriteTarget:
 def build_write_config(settings: Any) -> WriteConfig:
     """Resolve every write target from `settings`. Never raises: a target
     that is not configured raises writeback_not_configured when it is used,
-    so one missing table never blocks the others."""
+    so one missing table never blocks the others.
+
+    Every target is a synced COPY in the RenPhil Hub base (2-way plan §5.8,
+    D3): the cluster and program targets default to the base and tables the
+    sync reads (RENPHIL_HUB_BASE_ID, AIRTABLE_SYNC_CLUSTERS_TABLE /
+    AIRTABLE_SYNC_PROGRAMS_TABLE), never to the Fund & Program Tracker base
+    (COPY-ONLY rule). The AIRTABLE_SYNC_WRITE_* overrides stay, for the test
+    base."""
     clusters = _target(
         settings,
         name="clusters",
-        label="Cluster (Fund & Program Tracker)",
+        label="Cluster (RenPhil Hub copy)",
         switch=SWITCH_SCOPES,
-        base=("AIRTABLE_SYNC_WRITE_CLUSTERS_BASE", "AIRTABLE_FUND_PROGRAM_BASE_ID"),
-        table=("AIRTABLE_SYNC_WRITE_CLUSTERS_TABLE",),
+        base=("AIRTABLE_SYNC_WRITE_CLUSTERS_BASE", "RENPHIL_HUB_BASE_ID"),
+        table=("AIRTABLE_SYNC_WRITE_CLUSTERS_TABLE", "AIRTABLE_SYNC_CLUSTERS_TABLE"),
         fields={
             "record_id": ("AIRTABLE_SYNC_WRITE_CLUSTERS_RECORD_ID_FIELD", "AIRTABLE_SYNC_CLUSTERS_RECORD_ID_FIELD"),
             "name": ("AIRTABLE_SYNC_WRITE_CLUSTERS_NAME_FIELD", "AIRTABLE_SYNC_CLUSTERS_NAME_FIELD"),
@@ -446,10 +453,10 @@ def build_write_config(settings: Any) -> WriteConfig:
     programs = _target(
         settings,
         name="programs",
-        label="Master List of Funds & Sub-Programs",
+        label="Public incl. Finance Dashboard (RenPhil Hub copy)",
         switch=SWITCH_SCOPES,
-        base=("AIRTABLE_SYNC_WRITE_PROGRAMS_BASE", "AIRTABLE_FUND_PROGRAM_BASE_ID"),
-        table=("AIRTABLE_SYNC_WRITE_PROGRAMS_TABLE",),
+        base=("AIRTABLE_SYNC_WRITE_PROGRAMS_BASE", "RENPHIL_HUB_BASE_ID"),
+        table=("AIRTABLE_SYNC_WRITE_PROGRAMS_TABLE", "AIRTABLE_SYNC_PROGRAMS_TABLE"),
         fields={
             "record_id": ("AIRTABLE_SYNC_WRITE_PROGRAMS_RECORD_ID_FIELD", "AIRTABLE_SYNC_PROGRAMS_RECORD_ID_FIELD"),
             "name": ("AIRTABLE_SYNC_WRITE_PROGRAMS_NAME_FIELD", "AIRTABLE_SYNC_PROGRAMS_NAME_FIELD"),

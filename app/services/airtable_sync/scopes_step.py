@@ -22,15 +22,35 @@ Both steps run the same per-record scope logic (`_ScopeStep.sync_scope`):
            Cluster / Program keeps "Hub", plan §6). Origin is never read
            from Airtable and never merged (R8).
   rename   three-way on `name` (S3): Airtable changed, Hub didn't → rename;
-           Hub changed only → keep, log `hub_differs`; both → item.
+           Hub changed only → keep, log `hub_differs` (and in 2-way, a
+           `scope_name_hub_changed` item, below); both → item.
   deleted  a linked scope of this step's type whose Record ID is gone from
            Airtable → `scope_deleted` item with what uses it (S4).
 
 `type` is written only on create and link, and never flipped: a matched
 scope of the other type is a `scope_type_mismatch` item (v2 §4.1).
 
+2-way (AI Docs/plan_airtable_two_way_sync_2026-11-14.md §5.3, §5.6.1, phase
+2W-4): where `hub_differs` is logged, a run stamped 2-way also raises
+`scope_name_hub_changed` (holds nothing; Accept Hub / Keep in Hub only; its
+fingerprint includes the Hub name, so Keep in Hub only comes back only when
+the Hub name changes again). In 1-way the kind is checked and never raised,
+so the next 1-way run closes any still open (`auto_closed`). Rule 2: a name
+Accept Hub sent (`hub_sent["name"]`) is confirmed when Airtable shows it
+(`airtable_write_confirmed`), pending while the Hub still holds it and
+Airtable doesn't (`airtable_write_pending`, no item), dropped once the Hub
+changed again; a `kept` entry (Keep current on a 2-way conflict) stops the
+item for that same decision. A run never calls Airtable.
+
 Programs, on top: a row with no Cluster Record Id named like a cluster IS
-that cluster (C2: an alias record, no scope); a row WITH one named like a
+that cluster (C2: an alias record, no scope). The alias is also REMEMBERED
+(2W-4, owner 2026-11-22): a row with no Cluster Record Id whose record says
+it is the alias of a cluster still in Airtable stays the alias when the two
+names differ (logged `alias_name_differs`), so a rename that reached only
+the cluster row never makes a duplicate program scope; in 2-way, when the
+cluster row already agrees with the Hub, the alias row gets its own
+`scope_name_hub_changed` (payload `alias_of`), whose Accept Hub renames only
+that row. A row WITH one named like a
 cluster → `scope_name_taken` (A-2); its parent set is three-way merged
 against the base and the Hub's `airtable_sync` edges (C3); the text and the
 "Program Cluster" link disagreeing is a log line only (D-6).
@@ -84,13 +104,19 @@ if TYPE_CHECKING:
 VIRTUAL_SCOPES = "virtual_scopes"
 PROGRAM_ALIASES = "program_aliases"
 
+HUB_CHANGED = "scope_name_hub_changed"  # 2-way only (2-way plan §5.6.1)
 SCOPE_KINDS = (
     "scope_type_mismatch",
     "scope_ambiguous_match",
     "scope_name_taken",
     "scope_name_conflict",
+    HUB_CHANGED,
     "scope_deleted",
 )
+NAME_KINDS = ("scope_name_taken", "scope_name_conflict", HUB_CHANGED)
+TWO_WAY = "two_way"
+ACCEPT_HUB = "accept_hub"
+NAME = "name"  # the hub_sent key of a scope name
 EDGE_KINDS = ("unknown_cluster", "cluster_edge_removed")
 
 SYNC_EDGE = "airtable_sync"
@@ -364,21 +390,22 @@ class _ScopeStep:
     def _linked(self, rec: SnapshotRecord, rid: str, name: str, hs: HubScope) -> HubScope | None:
         if not self._type_ok(rec, rid, name, hs):
             return None
-        self.book.evaluate(rid, ("scope_name_taken", "scope_name_conflict"))
+        self.book.evaluate(rid, NAME_KINDS)
         if hs.type is None:  # Record ID set by hand: the sync's from now on
             self._set_link(hs, rid)
             self.log("linked", airtable_record_id=rid, hub_id=hs.id, subject=name, field="type", new_value=self.type)
             self.counts["linked"] += 1
         base = self.base_of(rid, hs)
         base_name = base.get("name") if base else None
+        sent = self._name_sent(rid, hs, name)
         if base_name is None:
             # First link by Record ID: Airtable's name becomes the base.
             if hs.name != name:
-                self._hub_differs(rid, hs, name, name)
+                self._hub_changed(rid, hs, name, name, sent)
             self.save_record(rid, rec, hub_id=hs.id, base={**(base or {}), "name": name})
         elif name == base_name:
             if hs.name != base_name:
-                self._hub_differs(rid, hs, base_name, name)
+                self._hub_changed(rid, hs, base_name, name, sent)
             else:
                 self.counts["unchanged"] += 1
             self.save_record(rid, rec, hub_id=hs.id)
@@ -400,8 +427,7 @@ class _ScopeStep:
             self.counts["unchanged"] += 1
             self.save_record(rid, rec, hub_id=hs.id, base={**base, "name": name})
         else:
-            self.counts["held"] += 1
-            self.book.raise_item(
+            outcome = self.book.raise_item(
                 rid,
                 "scope_name_conflict",
                 inputs=name,
@@ -415,7 +441,17 @@ class _ScopeStep:
                     "choices": ["accept_airtable", "keep_current"],
                 },
             )
-            self.save_record(rid, rec, hub_id=hs.id)
+            answer = self.book.answer(rid, "scope_name_conflict") if outcome == "remembered" else None
+            if answer is not None and answer[0] == ACCEPT_HUB:
+                # A remembered Accept Hub, explicitly (2-way plan §5.4): never
+                # an Airtable call. Its Hub side is Keep current's (Rule 1):
+                # the Hub is kept, the base takes Airtable's value.
+                self.log("hub_differs", airtable_record_id=rid, hub_id=hs.id, subject=name, field="name", old_value=name, new_value=hs.name)
+                self.counts["hub_differs"] += 1
+                self.save_record(rid, rec, hub_id=hs.id, base={**base, "name": name})
+            else:
+                self.counts["held"] += 1
+                self.save_record(rid, rec, hub_id=hs.id)
         self.commit()
         return hs
 
@@ -444,17 +480,17 @@ class _ScopeStep:
             hs = candidates[0]
             if not self._type_ok(rec, rid, name, hs):
                 return None
-            book.evaluate(rid, ("scope_name_taken", "scope_name_conflict"))
+            book.evaluate(rid, NAME_KINDS)
             self._set_link(hs, rid)
             self.log("linked", airtable_record_id=rid, hub_id=hs.id, subject=name, old_value=hs.name, new_value=rid)
             self.counts["linked"] += 1
             if hs.name != name:
-                self._hub_differs(rid, hs, name, name)
+                self._hub_changed(rid, hs, name, name)
             self.save_record(rid, rec, hub_id=hs.id, base={"name": name})
             self.commit()
             return hs
 
-        book.evaluate(rid, ("scope_name_taken", "scope_name_conflict"))
+        book.evaluate(rid, NAME_KINDS)
         taken = self.taken_by(name)
         if taken is not None:
             self.name_taken(rid, name, taken, reason="cluster_name" if taken["kind"] == "cluster" else "create")
@@ -502,6 +538,71 @@ class _ScopeStep:
     def _hub_differs(self, rid: str, hs: HubScope, base_name: str, airtable_name: str) -> None:
         self.counts["hub_differs"] += 1
         self.log("hub_differs", airtable_record_id=rid, hub_id=hs.id, subject=airtable_name, field="name", old_value=base_name, new_value=hs.name)
+
+    # ── 2-way: Hub-only name changes (2-way plan §5.3, §5.6.1) ──────────
+
+    def _name_sent(self, rid: str, hs: HubScope, airtable_name: str) -> str | None:
+        """Rule 2 for this record's name: what an Accept Hub sent (or a Keep
+        current kept), checked against this run's Airtable name and the
+        Hub's. Returns "pending" (sent, the Hub still holds it, Airtable
+        doesn't show it yet), "kept" (the same decision still stands) or
+        None. Confirmed, superseded and spent entries are cleared (real runs
+        only: a preview changes nothing). Never calls Airtable."""
+        record = self.records.get(rid)
+        if record is None or hs.id is None or record.hub_id != hs.id:
+            return None
+        entry = (record.hub_sent or {}).get(NAME)
+        if not isinstance(entry, dict):
+            return None
+        value = entry.get("value")
+        log = {"airtable_record_id": rid, "hub_id": hs.id, "subject": airtable_name, "field": "name"}
+        if entry.get("kept"):
+            if hs.name == value and airtable_name != value:
+                return "kept"
+            if hs.name != value:  # asked again: the Hub changed since
+                self.log("hub_kept_superseded", **log, old_value=value, new_value=hs.name)
+            # (or the two sides agree now: nothing left to remember)
+        elif airtable_name == value:
+            self.counts["airtable_writes_confirmed"] += 1
+            self.log("airtable_write_confirmed", **log, old_value=entry.get("airtable_before"), new_value=value)
+        elif hs.name == value:
+            self.counts["airtable_writes_pending"] += 1
+            return "pending"
+        else:
+            self.log("airtable_write_superseded", **log, old_value=value, new_value=airtable_name)
+        if not self.ctx.dry_run:
+            remaining = {k: v for k, v in (record.hub_sent or {}).items() if k != NAME}
+            record.hub_sent = remaining or None
+        return None
+
+    def _hub_changed(
+        self, rid: str, hs: HubScope, base_name: str, airtable_name: str, sent: str | None = None, *, alias_of: str | None = None
+    ) -> None:
+        """Only the Hub's name differs from the agreed one. Always the
+        `hub_differs` log row (unless an Accept Hub is still on its way:
+        `airtable_write_pending`); in a 2-way run, also the item."""
+        if sent == "pending":
+            self.log("airtable_write_pending", airtable_record_id=rid, hub_id=hs.id, subject=airtable_name, field="name", old_value=airtable_name, new_value=hs.name)
+            return
+        self._hub_differs(rid, hs, base_name, airtable_name)
+        if sent == "kept" or self.ctx.sync_mode != TWO_WAY or hs.id is None:
+            return
+        inputs: dict[str, Any] = {"airtable": airtable_name, "hub": hs.name}
+        payload: dict[str, Any] = {
+            "scope_id": hs.id,
+            "base": base_name,
+            "airtable": airtable_name,
+            "hub": hs.name,
+            "choices": ["accept_hub", "keep_hub"],
+        }
+        if alias_of is not None:
+            inputs["alias_of"] = payload["alias_of"] = alias_of
+        outcome = self.book.raise_item(rid, HUB_CHANGED, inputs=inputs, subject=airtable_name, hub_id=hs.id, payload=payload)
+        answer = self.book.answer(rid, HUB_CHANGED) if outcome == "remembered" else None
+        if answer is not None and answer[0] == ACCEPT_HUB:
+            # A remembered Accept Hub, explicitly (§5.4): a run never calls
+            # Airtable, so it is left as Keep in Hub only is.
+            self.log("accept_hub_not_repeated", airtable_record_id=rid, hub_id=hs.id, subject=airtable_name, field="name", old_value=airtable_name, new_value=hs.name)
 
     # ── deleted from Airtable (S4) ──────────────────────────────────────
 
@@ -655,9 +756,15 @@ class _ProgramsStep(_ScopeStep):
                 self.alias_clusters[rid] = same_named[0]
                 self._alias(rec, rid, name, same_named[0])
                 continue
+            remembered = self._remembered_alias(rid) if not air and not same_named else None
+            if remembered is not None:
+                aliases.add(rid)
+                self.alias_clusters[rid] = remembered
+                self._alias(rec, rid, name, remembered, remembered=True)
+                continue
             if air and same_named and rid not in self.index.by_record_id:
                 # A-2: named like a cluster but not the cluster itself.
-                self.book.evaluate(rid, ("scope_deleted", "scope_type_mismatch", "scope_ambiguous_match", "scope_name_taken", "scope_name_conflict"))
+                self.book.evaluate(rid, SCOPE_KINDS)
                 self.name_taken(rid, name, {"kind": "cluster", "cluster_record_id": same_named[0]}, reason="cluster_name")
                 self.save_record(rid, rec, hub_id=None)
                 self.commit()
@@ -676,7 +783,18 @@ class _ProgramsStep(_ScopeStep):
 
     # ── C2 ──────────────────────────────────────────────────────────────
 
-    def _alias(self, rec: SnapshotRecord, rid: str, name: str, cluster_rid: str) -> None:
+    def _remembered_alias(self, rid: str) -> str | None:
+        """The cluster this row was the alias of, when its record says so and
+        that cluster is still in Airtable (the names may differ now: a rename
+        that reached one row only)."""
+        record = self.records.get(rid)
+        base = record.base if record is not None else None
+        if not isinstance(base, dict) or not base.get("is_cluster"):
+            return None
+        crid = base.get("cluster_record_id")
+        return crid if crid in self.clusters else None
+
+    def _alias(self, rec: SnapshotRecord, rid: str, name: str, cluster_rid: str, *, remembered: bool = False) -> None:
         """The row IS the cluster: no scope of its own, a `program` record
         pointing at the cluster's scope (Program Roles on it land there)."""
         self.book.evaluate(rid, SCOPE_KINDS + EDGE_KINDS)
@@ -684,11 +802,30 @@ class _ProgramsStep(_ScopeStep):
         hub_id = cluster.id if cluster is not None else None
         self.counts["aliases"] += 1
         self.log("program_is_cluster", airtable_record_id=rid, hub_id=hub_id, subject=name, new_value=cluster_rid)
+        if remembered:
+            self.counts["aliases_remembered"] += 1
+            self.log("alias_name_differs", airtable_record_id=rid, hub_id=hub_id, subject=name, field="name", old_value=self.cluster_name(cluster_rid), new_value=name)
         if cluster is None:
             self.counts["waiting"] += 1
             self.log("scope_not_synced", airtable_record_id=rid, subject=name, field="cluster", new_value=cluster_rid)
+        else:
+            self._alias_name(rid, name, cluster, cluster_rid)
         self.save_record(rid, rec, hub_id=hub_id, base={"name": name, "is_cluster": True, "cluster_record_id": cluster_rid})
         self.commit()
+
+    def _alias_name(self, rid: str, name: str, cluster: HubScope, cluster_rid: str) -> None:
+        """The alias row's name against the cluster's Hub name (2-way plan
+        §5.6.1). While the cluster's own row still differs from the Hub, the
+        cluster's item covers both rows; once it agrees, a differing alias
+        row is a Hub-only change of its own (a rename that reached only the
+        cluster row)."""
+        sent = self._name_sent(rid, cluster, name)
+        if name_key(name) == name_key(cluster.name):
+            return
+        cluster_name = self.cluster_name(cluster_rid)
+        if cluster_name is None or name_key(cluster_name) != name_key(cluster.name):
+            return
+        self._hub_changed(rid, cluster, name, name, sent, alias_of=cluster_rid)
 
     # ── D-6: text vs link ───────────────────────────────────────────────
 

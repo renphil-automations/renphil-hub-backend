@@ -512,14 +512,37 @@ class SameRunInBothModesTests(unittest.TestCase):
         return out
 
     def test_two_way_matches_one_way(self) -> None:
+        """Identical, except what 2W-4 adds in 2-way (2-way plan §5.6.1,
+        §5.11): the Hub-only cluster rename raises ONE `scope_name_hub_changed`
+        item in the second run (its `hub_differs` log row stays in both
+        modes), and that run's note counts it as "1 Hub changes"."""
         one = self._run_in("one_way")
         two = self._run_in("two_way")
         self.assertTrue(one["runs"][1][3], "the first real run should log changes")
-        self.assertEqual(two["runs"], one["runs"])
+        self.assertEqual(two["runs"][:2], one["runs"][:2])
+        (t1, s1, sum1, log1), (t2, s2, sum2, log2) = one["runs"][2], two["runs"][2]
+        self.assertEqual((t2, s2, log2), (t1, s1, log1))
+        self.assertTrue(any(row[1] == "hub_differs" for row in log1))
+        clusters_one, clusters_two = dict(sum1["steps"]["clusters"]), dict(sum2["steps"]["clusters"])
+        self.assertEqual(clusters_two.pop("items_opened"), 1)
+        self.assertNotIn("items_opened", clusters_one)
+        self.assertEqual(clusters_two, clusters_one)
+        self.assertEqual({k: v for k, v in sum2["steps"].items() if k != "clusters"}, {k: v for k, v in sum1["steps"].items() if k != "clusters"})
         self.assertEqual(two["state"].keys(), one["state"].keys())
         for table in one["state"]:
             with self.subTest(table=table):
-                self.assertEqual(two["state"][table], one["state"][table])
+                if table == "airtable_sync_items":
+                    extra = [r for r in two["state"][table] if r not in one["state"][table]]
+                    self.assertEqual(len(extra), 1)
+                    self.assertIn("scope_name_hub_changed", extra[0])
+                    self.assertEqual([r for r in two["state"][table] if r not in extra], one["state"][table])
+                elif table == "notifications":
+                    # The second run's note counts the item as a Hub change (§5.11).
+                    as_one = [tuple(str(v).replace(", 1 Hub changes", "") if isinstance(v, str) else v for v in r) for r in two["state"][table]]
+                    self.assertEqual(as_one, one["state"][table])
+                    self.assertTrue(any(", 1 Hub changes" in str(v) for r in two["state"][table] for v in r))
+                else:
+                    self.assertEqual(two["state"][table], one["state"][table])
 
 
 # ─────────────────────────────────────────────────────────────────────────────
