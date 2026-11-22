@@ -35,7 +35,18 @@ What it creates:
      text in the real copy but a link in the real SOURCE table; here it is a
      link, with "Related Funds/Programs" as its other side, so the link write
      of plan §5.6.4 can be tested in one base.
-  4. Invented rows (people at example.com), only when all four tables are
+  4. The fields only the 2-way WRITES use (plan §5.16, revised 2026-11-21):
+     the bridge text fields ("Bridge Field to Cluster Record Id" on the
+     programs table; "Bridge Field to Original Employee Record ID" and
+     "Bridge Field to Original Program Record ID" on Program Roles) and the
+     programs table's "Origin" single select with a "Hub" choice. Names follow
+     the writer's settings when they are set (AIRTABLE_SYNC_WRITE_PROGRAMS_
+     CLUSTER_BRIDGE_FIELD, ..._PROGRAM_ROLES_EMPLOYEE_BRIDGE_FIELD,
+     ..._PROGRAM_ROLES_PROGRAM_BRIDGE_FIELD, ..._PROGRAMS_ORIGIN_FIELD,
+     ..._PROGRAMS_ORIGIN_HUB_VALUE), else the plan's defaults. Invented rows
+     leave them empty. No automation is set up: the tests check the text the
+     Hub writes.
+  5. Invented rows (people at example.com), only when all four tables are
      empty: clusters; programs under one, two and no cluster; a program row
      named like a cluster (the C2 alias); people of several statuses; one
      person with several roles; every Designation; and a few deliberate
@@ -43,9 +54,11 @@ What it creates:
      with the same Work Email, a role on a program id that doesn't exist).
 
 What it cannot create (Airtable's API has no way): formula, lookup, rollup and
-created-time fields, views, Airtable's own sync between bases. It prints them.
-None is read by the sync. To test rows CREATED by Accept Hub, change the three
-ID columns to formulas by hand afterwards; the script prints how.
+created-time fields, views, Airtable's own sync between bases, a new choice on
+an existing select, or a change of a field's type. It prints them. None is
+read by the sync. The hand steps left (the three ID columns to RECORD_ID(),
+Users "Name" to a formula of First and Last Name) are printed at the end, and
+by --check, each marked done or to do.
 
 Safe to re-run: existing tables and fields are left as they are, missing ones
 are added, and rows are written only when all four tables are empty.
@@ -184,6 +197,10 @@ class FieldPlan:
     note: str = ""
     link_to: str | None = None
     inverse_name: str | None = None
+    # A field only the 2-way writes use (write_only_fields): created when
+    # missing, left empty in invented rows, checked by hand_steps.
+    write_only: bool = False
+    required_choices: tuple[str, ...] = ()
 
     def spec(self, linked_table_id: str | None = None) -> dict:
         out: dict[str, Any] = {"name": self.name, "type": self.type}
@@ -234,7 +251,55 @@ def write_options(f: dict) -> dict | None:
     return None
 
 
-def build_plan(cfg: SyncConfig, real_tables: list[dict]) -> dict[str, TablePlan]:
+def write_only_fields(settings: Any) -> dict[str, list[FieldPlan]]:
+    """The fields the 2-way writes need in the test base (plan §5.16, "By
+    hand", revised 2026-11-21), by entity. Named as the writer's settings name
+    them once they exist, else the plan's defaults."""
+
+    def setting(name: str, default: str) -> str:
+        return (getattr(settings, name, None) or "").strip() or default
+
+    hub = setting("AIRTABLE_SYNC_WRITE_PROGRAMS_ORIGIN_HUB_VALUE", "Hub")
+    note = "for the 2-way writes; the sync doesn't read it"
+    return {
+        "programs": [
+            FieldPlan(setting("AIRTABLE_SYNC_WRITE_PROGRAMS_CLUSTER_BRIDGE_FIELD", "Bridge Field to Cluster Record Id"),
+                      "singleLineText", note=note, write_only=True),
+            FieldPlan(setting("AIRTABLE_SYNC_WRITE_PROGRAMS_ORIGIN_FIELD", "Origin"), "singleSelect",
+                      {"choices": [{"name": hub}]}, note=note, write_only=True, required_choices=(hub,)),
+        ],
+        "program_roles": [
+            FieldPlan(setting("AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_EMPLOYEE_BRIDGE_FIELD",
+                              "Bridge Field to Original Employee Record ID"),
+                      "singleLineText", note=note, write_only=True),
+            FieldPlan(setting("AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_PROGRAM_BRIDGE_FIELD",
+                              "Bridge Field to Original Program Record ID"),
+                      "singleLineText", note=note, write_only=True),
+        ],
+    }
+
+
+def _add_write_only(plans: dict[str, TablePlan], extra: dict[str, list[FieldPlan]]) -> None:
+    """Add the write-only fields to the plan. One the real table already has
+    keeps the real definition (plus any required choice it lacks)."""
+    for entity, fields in extra.items():
+        p = plans[entity]
+        for fp in fields:
+            existing = p.get(fp.name)
+            if existing is None:
+                p.fields.append(fp)
+                continue
+            existing.write_only, existing.required_choices = True, fp.required_choices
+            if existing.type in ("singleSelect", "multipleSelects") and fp.required_choices:
+                have = [c["name"] for c in (existing.options or {}).get("choices", [])]
+                extra_choices = [{"name": c} for c in fp.required_choices if c not in have]
+                if extra_choices:
+                    existing.options = {"choices": [*(existing.options or {}).get("choices", []), *extra_choices]}
+
+
+def build_plan(
+    cfg: SyncConfig, real_tables: list[dict], extra: dict[str, list[FieldPlan]] | None = None
+) -> dict[str, TablePlan]:
     by_id = {t["id"]: t for t in real_tables}
     by_name = {t["name"]: t for t in real_tables}
     real: dict[str, dict] = {}
@@ -281,6 +346,8 @@ def build_plan(cfg: SyncConfig, real_tables: list[dict]) -> dict[str, TablePlan]
         src.type, src.options, src.action, src.link_to, src.inverse_name = "multipleRecordLinks", None, "link", "clusters", other.name
         src.note = "text in the real copy; a link here, as in the real source table"
         other.action, other.note = "inverse", f"other side of {src.name!r} in {plans['programs'].name}"
+    if extra:
+        _add_write_only(plans, extra)
     return plans
 
 
@@ -297,7 +364,11 @@ def print_plan(plans: dict[str, TablePlan], cfg: SyncConfig) -> None:
                 "by_hand": "NOT created (API can't)",
                 "skip": "NOT created",
             }[f.action]
-            marks = ("primary " if f is p.primary else "") + (f"sync:{read[f.name]} " if f.name in read else "")
+            marks = (
+                ("primary " if f is p.primary else "")
+                + (f"sync:{read[f.name]} " if f.name in read else "")
+                + ("2-way write " if f.write_only else "")
+            )
             print(f"   {f.name[:40]:40} {what:28} {marks}{('(' + f.note + ')') if f.note else ''}")
         missing = [n for n in read if p.get(n) is None]
         if missing:
@@ -531,11 +602,12 @@ class Filler:
         """`explicit` (by Airtable field name) wins, None meaning "leave
         blank"; every other writable non-link field gets an invented value."""
         out: dict[str, Any] = {}
+        write_only = {fp.name for fp in self.b.plans[entity].fields if fp.write_only}
         for name, f in self._writable(entity).items():
             if name in explicit:
                 value = explicit[name]
-            elif f["type"] == "multipleRecordLinks":
-                continue
+            elif f["type"] == "multipleRecordLinks" or name in write_only:
+                continue  # links are set explicitly; bridges and Origin stay empty (Hub writes fill them)
             else:
                 value = _auto(f, self.rng, label)
             if value is None or value == [] or value == "":
@@ -690,23 +762,85 @@ def next_steps(builder: Builder, cfg: SyncConfig) -> None:
             print(f"   {table}.{f.name}: {f.note}. Add by hand only if you want the base to look complete.")
         for table, f in skipped:
             print(f"   {table}.{f.name}: {f.note}")
-    c, p, u = (cfg.table(e).required for e in ("clusters", "programs", "users"))
-    print(
-        "\nBy hand, only before testing rows CREATED by Accept Hub (a new cluster, program or link):\n"
-        f"   1. {plans['clusters'].name}.{c['record_id']}, {plans['programs'].name}.{p['record_id']} and "
-        f"{plans['users'].name}.{u['record_id']}: edit the field, type Formula, RECORD_ID()\n"
-        f"      (the values stay the same: this script already wrote each row's own id there).\n"
-        f"   2. {plans['programs'].name}.{p['cluster_record_ids']}: edit the field, type Lookup, through "
-        f"{SOURCE_LINK[0]!r}, field {c['record_id']!r}.\n"
-        "   Until then they are plain text, exactly as in the real tables the sync reads."
-    )
-    print("\nTo point a backend at this base (a backend with its OWN database, plan O-9), set in its .env:")
-    print(f"   RENPHIL_HUB_BASE_ID={builder.base}")
+    hand_steps(builder, cfg)
+    print("\nTo point a backend at this base (a backend with its OWN database, plan O-9, D25), set in its env file:")
+    for setting in ("RENPHIL_HUB_BASE_ID", "AIRTABLE_FUND_PROGRAM_BASE_ID", "AIRTABLE_FUNDRAISING_BASE_ID"):
+        print(f"   {setting}={builder.base}")
     for entity in ORDER:
         t = builder.tables.get(plans[entity].name)
-        print(f"   {cfg.table(entity).spec.table_setting}={t['id'] if t else '(table not created)'}")
+        table_id = t["id"] if t else "(table not created)"
+        print(f"   {cfg.table(entity).spec.table_setting}={table_id}")
+        print(f"   AIRTABLE_SYNC_WRITE_{WRITE_PREFIX[entity]}_BASE={builder.base}")
+        print(f"   AIRTABLE_SYNC_WRITE_{WRITE_PREFIX[entity]}_TABLE={table_id}")
     print("   AIRTABLE_API_KEY=<the test token>")
-    print("   Other features that use RENPHIL_HUB_BASE_ID or USERS_TABLE on that backend will read the test base too.")
+    print("   AIRTABLE_SYNC_WRITE_API_KEY=<the test token>")
+    print(
+        "   All three base ids point here so no fallback reaches a real base. Other features that read these\n"
+        "   bases on that backend read the test base too (or fail: their tables aren't in it)."
+    )
+
+
+# The writer's settings prefix per entity (AIRTABLE_SYNC_WRITE_<prefix>_BASE / _TABLE).
+WRITE_PREFIX = {"clusters": "CLUSTERS", "programs": "PROGRAMS", "users": "USERS", "program_roles": "PROGRAM_ROLES"}
+
+
+def _live_field(builder: Builder, entity: str, name: str | None) -> dict | None:
+    t = builder.tables.get(builder.plans[entity].name)
+    return next((f for f in (t or {}).get("fields", []) if f["name"] == name), None) if name else None
+
+
+def hand_steps(builder: Builder, cfg: SyncConfig) -> None:
+    """What the 2-way tests still need in the test base, each marked done or
+    to do from the base as it is now (plan §5.16, "By hand")."""
+    plans = builder.plans
+
+    print("\nFields for the 2-way writes (this script adds them when missing):")
+    for entity in ORDER:
+        for fp in plans[entity].fields:
+            if not fp.write_only:
+                continue
+            f = _live_field(builder, entity, fp.name)
+            done = False
+            if f is None:
+                state = "MISSING: run with --commit to add it"
+            elif fp.type in TEXT_TYPES and f["type"] not in TEXT_TYPES:
+                state = f"is {f['type']}, must be text: change it by hand"
+            elif fp.type == "singleSelect" and f["type"] != "singleSelect":
+                state = f"is {f['type']}, must be a single select: change it by hand"
+            elif missing := [c for c in fp.required_choices if c not in _choices(f)]:
+                state = f"lacks the choice {', '.join(map(repr, missing))}: add it by hand (the API can't)"
+            else:
+                done = True
+                state = f"{f['type']}" + (f", choices {_choices(f)}" if fp.required_choices else "")
+            print(f"   [{'x' if done else ' '}] {plans[entity].name}.{fp.name}: {state}")
+
+    def is_formula(f: dict | None, needle: str = "") -> bool:
+        if f is None or f["type"] != "formula":
+            return False
+        return needle in ((f.get("options") or {}).get("formula") or "").replace(" ", "")
+
+    print("\nBy hand in Airtable's UI (the API can't make a formula or change a field's type):")
+    for entity in ("clusters", "programs", "users"):
+        name = cfg.table(entity).required["record_id"]
+        done = is_formula(_live_field(builder, entity, name), "RECORD_ID()")
+        print(
+            f"   [{'x' if done else ' '}] {plans[entity].name}.{name}: type Formula, RECORD_ID(). Before testing rows "
+            "CREATED by Accept Hub; the values stay the same (each row's own id is already there)."
+        )
+    users = {**cfg.table("users").optional, **cfg.table("users").required}
+    name, first, last = users.get("name"), users.get("first_name"), users.get("last_name")
+    if name:
+        done = is_formula(_live_field(builder, "users", name))
+        formula = f'TRIM({{{first}}} & " " & {{{last}}})' if first and last else "First Name & Last Name"
+        print(
+            f"   [{'x' if done else ' '}] {plans['users'].name}.{name}: type Formula, {formula}. Before testing HR "
+            "fields and new people (in the original table it is a formula, so the Hub must never be able to write it)."
+        )
+    print(
+        "   Withdrawn (2026-11-21): no lookup of \"Cluster Record Id\" through \"Program Cluster\"; the Hub writes the\n"
+        "   bridge field instead. Optional, to test the full loop by hand: after a Hub write, fill the target fields\n"
+        "   as the colleague's automation would and empty the bridge, then run the sync (plan §5.16)."
+    )
 
 
 # ---------------------------------------------------------
@@ -727,7 +861,7 @@ def main() -> int:
     settings = get_settings()
     cfg = build_config(settings)
     real = Airtable(cfg.api_key, writes=False)  # the real base: GET only, schema only
-    plans = build_plan(cfg, real.tables(cfg.base_id))
+    plans = build_plan(cfg, real.tables(cfg.base_id), write_only_fields(settings))
     if not args.check:
         print("PLAN (from the real tables' schema; no real record was read)")
         print_plan(plans, cfg)
@@ -765,7 +899,9 @@ def main() -> int:
             return 2
         builder = Builder(test, base, plans)
         if args.check:
-            return 0 if check(builder, cfg) else 1
+            ok = check(builder, cfg)
+            next_steps(builder, cfg)
+            return 0 if ok else 1
         there = [plans[e].name for e in ORDER if plans[e].name in builder.tables]
         print(f"\nTest base {base}: {len(builder.tables)} table(s) now; of the four, already there: {there or 'none'}")
         if not args.commit:
