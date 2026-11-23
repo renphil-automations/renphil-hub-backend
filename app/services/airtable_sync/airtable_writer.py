@@ -241,6 +241,22 @@ ORIGIN_SETTINGS: Mapping[str, str] = MappingProxyType(
 ORIGIN_HUB_VALUE_SETTING = "AIRTABLE_SYNC_WRITE_PROGRAMS_ORIGIN_HUB_VALUE"
 DEFAULT_ORIGIN_HUB_VALUE = "Hub"
 
+# Cluster links through the bridge (2-way plan §5.6.4, §5.8 "The bridge", D18;
+# 2W-6). The Hub writes the program's FULL list of original cluster ids into
+# one text cell of the programs copy; the colleague's automation in the
+# original REPLACES the link with exactly those ids (D27) and clears the
+# cell. An empty cell does nothing (the automation empties it itself), so an
+# empty list is written as the CLEAR WORD (F17). "Program Cluster" (the Hub
+# base's local link) is never written; only the program side is (F18).
+CLUSTER_BRIDGE_SETTING = "AIRTABLE_SYNC_WRITE_PROGRAMS_CLUSTER_BRIDGE_FIELD"
+DEFAULT_CLUSTER_BRIDGE_FIELD = "Bridge Field to Cluster Record Id"
+BRIDGE_SEPARATOR_SETTING = "AIRTABLE_SYNC_WRITE_BRIDGE_SEPARATOR"
+DEFAULT_BRIDGE_SEPARATOR = ","  # until F16 says "," or ", "
+BRIDGE_CLEAR_SETTING = "AIRTABLE_SYNC_WRITE_BRIDGE_CLEAR_VALUE"
+DEFAULT_BRIDGE_CLEAR_VALUE = "none"  # "empty", "none" or "null" (F17)
+# A bridge cell must be plain text (the automation reads text).
+BRIDGE_TEXT_TYPES = frozenset({"singleLineText", "multilineText"})
+
 
 @dataclass(frozen=True)
 class WriteTarget:
@@ -250,7 +266,7 @@ class WriteTarget:
     messages, configured or not). `missing` lists the settings without which
     the table itself is unknown."""
 
-    name: str  # clusters / programs / programs_local / clusters_local / users / program_roles
+    name: str  # clusters / programs / users / program_roles
     label: str  # for messages
     switch: str
     live: bool
@@ -301,15 +317,17 @@ class WriteConfig:
     api_key: str | None = field(repr=False)
     clusters: WriteTarget
     programs: WriteTarget
-    programs_local: WriteTarget
-    clusters_local: WriteTarget
     users: WriteTarget
     program_roles: WriteTarget
     # What a create writes to the `origin` field of a scope row (2W-5, §5.8).
     origin_hub_value: str = DEFAULT_ORIGIN_HUB_VALUE
+    # A bridge's id separator, and the word an empty list is written as
+    # (2W-6, §5.8 "The bridge", D27).
+    bridge_separator: str = DEFAULT_BRIDGE_SEPARATOR
+    bridge_clear_value: str = DEFAULT_BRIDGE_CLEAR_VALUE
 
     def targets(self) -> tuple[WriteTarget, ...]:
-        return (self.clusters, self.programs, self.programs_local, self.clusters_local, self.users, self.program_roles)
+        return (self.clusters, self.programs, self.users, self.program_roles)
 
     def require_token(self) -> str:
         if not self.api_key:
@@ -346,6 +364,20 @@ def origin_hub_value(settings: Any) -> str:
     return _setting(settings, ORIGIN_HUB_VALUE_SETTING) or DEFAULT_ORIGIN_HUB_VALUE
 
 
+def bridge_clear_value(settings: Any) -> str:
+    """The clear word a bridge gets for an empty list (D27, F17), trimmed;
+    blank → "none"."""
+    return _setting(settings, BRIDGE_CLEAR_SETTING) or DEFAULT_BRIDGE_CLEAR_VALUE
+
+
+def bridge_separator(settings: Any) -> str:
+    """The bridge's id separator as set (not trimmed: ", " stays ", ")."""
+    value = getattr(settings, BRIDGE_SEPARATOR_SETTING, None)
+    if value is None or not str(value).strip():
+        return DEFAULT_BRIDGE_SEPARATOR
+    return str(value)
+
+
 def write_modes(settings: Any) -> dict[str, str]:
     """Per switch, `live` or `simulated` (for the status payload)."""
     return {key: ("live" if _switch(settings, setting) else "simulated") for key, setting in SWITCHES.items()}
@@ -371,6 +403,7 @@ def _target(
     table: tuple[str, ...],
     fields: dict[str, tuple[str, ...]],
     extra_missing: Iterable[str] = (),
+    defaults: Mapping[str, str] | None = None,
 ) -> WriteTarget:
     base_id, base_setting = _first(settings, *base)
     table_id, table_setting = _first(settings, *table)
@@ -381,6 +414,8 @@ def _target(
     for logical, names in fields.items():
         value, setting = _first(settings, *names)
         sources[logical] = setting
+        if value is None and defaults and logical in defaults:
+            value = defaults[logical]
         if value is not None:
             resolved[logical] = value
     return WriteTarget(
@@ -483,33 +518,18 @@ def build_write_config(settings: Any) -> WriteConfig:
         fields={
             "record_id": ("AIRTABLE_SYNC_WRITE_PROGRAMS_RECORD_ID_FIELD", "AIRTABLE_SYNC_PROGRAMS_RECORD_ID_FIELD"),
             "name": ("AIRTABLE_SYNC_WRITE_PROGRAMS_NAME_FIELD", "AIRTABLE_SYNC_PROGRAMS_NAME_FIELD"),
-            "cluster_link": ("AIRTABLE_SYNC_WRITE_PROGRAMS_CLUSTER_LINK_FIELD",),
             # 2W-5 (§5.6.3): a program is created only once this is set.
             "origin": (ORIGIN_SETTINGS["programs"],),
+            # 2W-6 (§5.6.4): read live, never written. The original link's
+            # ids, what the sync reads (the stale check and the full list).
+            "cluster_record_ids": (
+                "AIRTABLE_SYNC_WRITE_PROGRAMS_CLUSTER_RECORD_ID_FIELD",
+                "AIRTABLE_SYNC_PROGRAMS_CLUSTER_RECORD_ID_FIELD",
+            ),
+            # 2W-6 (§5.8 "The bridge"): the only cluster-link cell written.
+            "cluster_bridge": (CLUSTER_BRIDGE_SETTING,),
         },
-    )
-    # The local link ("Program Cluster") lives in the RenPhil Hub base, in
-    # the copies the sync reads, so it uses the read settings as they are.
-    programs_local = _target(
-        settings,
-        name="programs_local",
-        label="Public incl. Finance Dashboard (RenPhil Hub)",
-        switch=SWITCH_SCOPES,
-        base=("RENPHIL_HUB_BASE_ID",),
-        table=("AIRTABLE_SYNC_PROGRAMS_TABLE",),
-        fields={
-            "record_id": ("AIRTABLE_SYNC_PROGRAMS_RECORD_ID_FIELD",),
-            "cluster_link": ("AIRTABLE_SYNC_PROGRAMS_CLUSTER_LINK_FIELD",),
-        },
-    )
-    clusters_local = _target(
-        settings,
-        name="clusters_local",
-        label="Cluster (RenPhil Hub)",
-        switch=SWITCH_SCOPES,
-        base=("RENPHIL_HUB_BASE_ID",),
-        table=("AIRTABLE_SYNC_CLUSTERS_TABLE",),
-        fields={"record_id": ("AIRTABLE_SYNC_CLUSTERS_RECORD_ID_FIELD",)},
+        defaults={"cluster_bridge": DEFAULT_CLUSTER_BRIDGE_FIELD},
     )
     program_roles = _target(
         settings,
@@ -538,11 +558,11 @@ def build_write_config(settings: Any) -> WriteConfig:
         api_key=api_key,
         clusters=clusters,
         programs=programs,
-        programs_local=programs_local,
-        clusters_local=clusters_local,
         users=_users_target(settings),
         program_roles=program_roles,
         origin_hub_value=origin_hub_value(settings),
+        bridge_separator=bridge_separator(settings),
+        bridge_clear_value=bridge_clear_value(settings),
     )
 
 
@@ -649,7 +669,7 @@ class Locator:
 
 WRITTEN = "written"
 SIMULATED = "simulated"
-UNCHANGED = "unchanged"  # a link entry already present / already absent
+UNCHANGED = "unchanged"  # an id-list cell that already holds exactly that
 
 
 @dataclass(frozen=True)
@@ -670,7 +690,7 @@ class WriteResult:
     create); `sent` is what was (or would have been) sent, by Airtable field
     name; `row_id` is None for a simulated create."""
 
-    operation: str  # update / create / delete / link_add / link_remove
+    operation: str  # update / create / delete / set_id_list
     target: str
     row_id: str | None
     before: Mapping[str, Any] | None
@@ -967,46 +987,51 @@ class AirtableWriter:
         return WriteResult("delete", target.name, row.row_id, row.fields, MappingProxyType({}),
                            WRITTEN if target.live else SIMULATED)
 
-    def change_link(
-        self,
-        target: WriteTarget,
-        locator: Locator,
-        link_field: str,
-        linked_target: WriteTarget,
-        linked_locator: Locator,
-        *,
-        add: bool,
-    ) -> WriteResult:
-        """Add or remove ONE entry of a link cell, keeping the others. Both
-        rows are located (the linked row's id is what the cell holds); the
-        cell is read live and written back whole."""
-        row = self.locate(target, locator)
-        linked = self.locate(linked_target, linked_locator)
-        airtable_name = target.field_name(link_field)
-        info = self.field_info(target, airtable_name, target.field_settings.get(link_field))
-        if info.type != "multipleRecordLinks":
+    def set_id_list(self, target: WriteTarget, locator: Locator, field: str, ids: Iterable[str]) -> WriteResult:
+        """Write a list of record ids into ONE text cell (a bridge, §5.8) of
+        the ONE located row. The ids are checked before any call."""
+        ids = [check_record_id(i) for i in ids]
+        return self.set_id_list_located(target, self.locate(target, locator), field, ids)
+
+    def id_list_text(self, ids: Iterable[str]) -> str:
+        """What `set_id_list` writes for these ids: checked, repeats dropped,
+        order kept, joined with the separator; an empty list is the clear
+        word (D27: an empty bridge does nothing)."""
+        checked = list(dict.fromkeys(check_record_id(i) for i in ids))
+        return self.config.bridge_separator.join(checked) if checked else self.config.bridge_clear_value
+
+    def bridge_cell(self, target: WriteTarget, field: str, ids: Iterable[str]) -> tuple[str, str]:
+        """(Airtable field name, text) for an id list in a bridge cell: the
+        field must be a plain text field (else field_not_writable), the text
+        is `id_list_text`. Also used by a create that fills a bridge (D29)."""
+        text_value = self.id_list_text(ids)
+        airtable_name = target.field_name(field)
+        info = self.field_info(target, airtable_name, target.field_settings.get(field))
+        if info.type not in BRIDGE_TEXT_TYPES:
             raise AirtableSyncError(
-                FIELD_NOT_WRITABLE, f"The Airtable field {airtable_name!r} is not a link field ({info.type}).",
+                FIELD_NOT_WRITABLE,
+                f"The Airtable field {airtable_name!r} is a {info.type} field; a list of record ids is written "
+                "only to a text field.",
                 field=airtable_name,
             )
-        linked_table = linked_target.table_id or ""
-        if info.linked_table_id and linked_table.startswith("tbl") and info.linked_table_id != linked_table:
-            raise AirtableSyncError(
-                WRITEBACK_NOT_CONFIGURED,
-                f"The Airtable field {airtable_name!r} links to table {info.linked_table_id}, not to the "
-                f"{linked_target.label} table ({linked_table}).",
-                field=airtable_name,
-            )
-        current = [str(v) for v in (row.fields.get(airtable_name) or [])]
-        operation = "link_add" if add else "link_remove"
-        present = linked.row_id in current
-        if present == add:
-            return WriteResult(operation, target.name, row.row_id, row.fields, MappingProxyType({}), UNCHANGED)
-        new = current + [linked.row_id] if add else [v for v in current if v != linked.row_id]
-        cells = {airtable_name: convert_value(info, new)}
+        return airtable_name, text_value
+
+    def set_id_list_located(self, target: WriteTarget, row: LocatedRow, field: str, ids: Iterable[str]) -> WriteResult:
+        """`set_id_list` on a row the caller has already located and read (an
+        Accept Hub click checks the live cells first, §5.4 step 4). Written
+        as text in one update (`id_list_text`: an empty list is the clear
+        word, never an empty cell); `unchanged` (no write) when the cell
+        already holds exactly that text. The field must be a plain text
+        field, anything else is field_not_writable."""
+        airtable_name, new_text = self.bridge_cell(target, field, ids)
+        current = row.fields.get(airtable_name)
+        current_text = (str(current).strip() or None) if current is not None else None
+        cells = {airtable_name: new_text}
+        if current_text == new_text:
+            return WriteResult("set_id_list", target.name, row.row_id, row.fields, MappingProxyType(cells), UNCHANGED)
         if target.live:
             self._call(target, "updating", lambda: self.sink.update(target.ref, row.row_id, cells))
-        return WriteResult(operation, target.name, row.row_id, row.fields, MappingProxyType(cells),
+        return WriteResult("set_id_list", target.name, row.row_id, row.fields, MappingProxyType(cells),
                            WRITTEN if target.live else SIMULATED)
 
 

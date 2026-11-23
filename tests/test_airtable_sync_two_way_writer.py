@@ -69,7 +69,6 @@ WRITE_SETTINGS = {
     "AIRTABLE_SYNC_WRITE_CLUSTERS_TABLE": "tblISsCcfN04d0Z0N",
     "AIRTABLE_SYNC_WRITE_PROGRAMS_TABLE": "tblj34ByiDh40US4x",
     "AIRTABLE_SYNC_WRITE_CLUSTERS_RECORD_ID_FIELD": "Record ID",
-    "AIRTABLE_SYNC_WRITE_PROGRAMS_CLUSTER_LINK_FIELD": "Cluster",
 }
 
 
@@ -110,7 +109,9 @@ CLUSTERS_SCHEMA = {"Record ID": FieldInfo("Record ID", "formula"), "Name": text(
 PROGRAMS_SCHEMA = {
     "Record ID": FieldInfo("Record ID", "formula"),
     "Name": text("Name"),
-    "Cluster": FieldInfo("Cluster", "multipleRecordLinks", linked_table_id="tblISsCcfN04d0Z0N"),
+    "Cluster Record Id": text("Cluster Record Id"),
+    "Bridge Field to Cluster Record Id": text("Bridge Field to Cluster Record Id"),
+    "Program Cluster": FieldInfo("Program Cluster", "multipleRecordLinks", linked_table_id="tblISsCcfN04d0Z0N"),
 }
 HUB_PROGRAMS_SCHEMA = {
     "Record ID": text("Record ID"),
@@ -588,10 +589,12 @@ class TargetConfigTests(unittest.TestCase):
         self.assertEqual(config.clusters.fields["record_id"], "Record ID")  # write override
         self.assertEqual(config.clusters.fields["name"], "Name")  # read fallback
         self.assertEqual(config.programs.ref, TableRef(HUB, "tblj34ByiDh40US4x"))
-        self.assertEqual(config.programs.fields["cluster_link"], "Cluster")
-        self.assertEqual(config.programs_local.ref, TableRef(HUB, "tblHubPrograms000"))
-        self.assertEqual(config.programs_local.fields["cluster_link"], "Program Cluster")
-        self.assertEqual(config.clusters_local.fields["record_id"], "Record Id")
+        # 2W-6: the bridge (default name) and the read-side "Cluster Record
+        # Id" (read fallback); no link field, no local targets.
+        self.assertEqual(config.programs.fields["cluster_bridge"], "Bridge Field to Cluster Record Id")
+        self.assertEqual(config.programs.fields["cluster_record_ids"], "Cluster Record Id")
+        self.assertNotIn("cluster_link", config.programs.fields)
+        self.assertEqual([t.name for t in config.targets()], ["clusters", "programs", "users", "program_roles"])
 
     def test_scope_targets_default_to_the_copies_the_sync_reads(self):
         # 2W-4 (2-way plan §5.8, D3): no write override → the RenPhil Hub
@@ -606,9 +609,6 @@ class TargetConfigTests(unittest.TestCase):
         self.assertEqual(config.programs.fields["name"], "Name")
         for target in config.targets():
             self.assertNotEqual(target.base_id, FPT, target.name)
-        # The copies: the same tables as the local targets.
-        self.assertEqual(config.clusters.ref, config.clusters_local.ref)
-        self.assertEqual(config.programs.ref, config.programs_local.ref)
 
     def test_scope_targets_without_the_hub_base_are_not_configured(self):
         settings = SimpleNamespace(**{k: v for k, v in READ_SETTINGS.items() if k != "RENPHIL_HUB_BASE_ID"})
@@ -623,7 +623,7 @@ class TargetConfigTests(unittest.TestCase):
         settings = make_settings(AIRTABLE_SYNC_WRITE_SCOPES=True)
         del settings.AIRTABLE_SYNC_WRITE_CLUSTERS_TABLE
         settings.AIRTABLE_SYNC_CLUSTERS_TABLE = None
-        settings.AIRTABLE_SYNC_WRITE_PROGRAMS_CLUSTER_LINK_FIELD = None
+        settings.AIRTABLE_SYNC_PROGRAMS_CLUSTER_RECORD_ID_FIELD = None
         config = build_write_config(settings)
         sink = FakeSink()
         writer = AirtableWriter(config, sink)
@@ -632,16 +632,11 @@ class TargetConfigTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, w.WRITEBACK_NOT_CONFIGURED)
         self.assertIn("AIRTABLE_SYNC_WRITE_CLUSTERS_TABLE", ctx.exception.message)
         self.assertTrue(w.is_general_failure(ctx.exception))
-        sink.answer(TableRef(HUB, "tblj34ByiDh40US4x"), row(ROW1))
-        sink.answer(TableRef(HUB, "tblHubClusters000"), row(ROW2))
-        # The link field has no fallback (the clusters' tables are set again).
-        settings.AIRTABLE_SYNC_CLUSTERS_TABLE = "tblHubClusters000"
-        config = build_write_config(settings)
-        writer = AirtableWriter(config, sink)
+        # "Cluster Record Id" unset on both settings: requiring it names the
+        # write setting, before any call.
         with self.assertRaises(AirtableSyncError) as ctx:
-            writer.change_link(config.programs, Locator.record_id(REC1), "cluster_link",
-                               config.clusters_local, Locator.record_id(REC2), add=True)
-        self.assertIn("AIRTABLE_SYNC_WRITE_PROGRAMS_CLUSTER_LINK_FIELD", ctx.exception.message)
+            config.programs.require("record_id", "cluster_record_ids")
+        self.assertIn("AIRTABLE_SYNC_WRITE_PROGRAMS_CLUSTER_RECORD_ID_FIELD", ctx.exception.message)
         self.assertEqual(sink.writes(), [])
         # The other targets still work.
         self.assertTrue(config.users.configured)
@@ -667,75 +662,92 @@ class TargetConfigTests(unittest.TestCase):
 # ---------------------------------------------------------
 
 
-class LinkTests(WriterTestBase):
+BRIDGE = "Bridge Field to Cluster Record Id"
+
+
+class BridgeTests(WriterTestBase):
+    """2W-6 (§5.8 "The bridge"): `set_id_list` writes one text cell."""
+
     def setUp(self):
         super().setUp()
         self.writer_ = self.writer()
         self.programs = TableRef(HUB, "tblj34ByiDh40US4x")
-        self.clusters = TableRef(HUB, "tblISsCcfN04d0Z0N")
 
-    def _link(self, add, current, linked_row=ROW2):
-        self.sink.answer(self.programs, row(ROW1, Cluster=list(current)))
-        self.sink.answer(self.clusters, row(linked_row))
-        return self.writer_.change_link(
-            self.config.programs, Locator.record_id(REC1), "cluster_link",
-            self.config.clusters, Locator.record_id(REC2), add=add,
-        )
+    def _set(self, ids, current=None, writer=None):
+        fields = {BRIDGE: current} if current is not None else {}
+        self.sink.answer(self.programs, row(ROW1, **fields))
+        return (writer or self.writer_).set_id_list(self.config.programs, Locator.record_id(REC1), "cluster_bridge", ids)
 
-    def test_add_keeps_the_others(self):
-        result = self._link(True, ["recOTHEROTHER0001", "recOTHEROTHER0002"])
+    def test_ids_joined_in_one_text_update(self):
+        result = self._set([REC2, REC3, REC2])
         self.assertTrue(result.written)
-        self.assertEqual(result.operation, "link_add")
-        self.assertEqual(
-            self.sink.writes(),
-            [("update", self.programs, ROW1, {"Cluster": ["recOTHEROTHER0001", "recOTHEROTHER0002", ROW2]})],
-        )
-
-    def test_remove_keeps_the_others(self):
-        result = self._link(False, ["recOTHEROTHER0001", ROW2, "recOTHEROTHER0002"])
-        self.assertTrue(result.written)
-        self.assertEqual(
-            self.sink.writes(),
-            [("update", self.programs, ROW1, {"Cluster": ["recOTHEROTHER0001", "recOTHEROTHER0002"]})],
-        )
-
-    def test_already_present_or_absent_is_unchanged(self):
-        self.assertEqual(self._link(True, [ROW2]).status, w.UNCHANGED)
-        self.assertEqual(self._link(False, ["recOTHEROTHER0001"]).status, w.UNCHANGED)
-        self.assertEqual(self.sink.writes(), [])
-
-    def test_local_link_uses_copy_rows(self):
-        hub_programs = TableRef(HUB, "tblHubPrograms000")
-        hub_clusters = TableRef(HUB, "tblHubClusters000")
-        self.sink.answer(hub_programs, row(ROW1, **{"Program Cluster": []}))
-        self.sink.answer(hub_clusters, row(ROW2))
-        result = self.writer_.change_link(
-            self.config.programs_local, Locator.record_id(REC1), "cluster_link",
-            self.config.clusters_local, Locator.record_id(REC2), add=True,
-        )
-        self.assertTrue(result.written)
+        self.assertEqual(result.operation, "set_id_list")
+        self.assertEqual(self.sink.writes(), [("update", self.programs, ROW1, {BRIDGE: f"{REC2},{REC3}"})])
         finds = [c for c in self.sink.calls if c[0] == "find"]
-        self.assertEqual(finds[0], ("find", hub_programs, f"{{Record ID}} = '{REC1}'"))
-        self.assertEqual(finds[1], ("find", hub_clusters, f"{{Record Id}} = '{REC2}'"))
-        self.assertEqual(self.sink.writes(), [("update", hub_programs, ROW1, {"Program Cluster": [ROW2]})])
+        self.assertEqual(finds, [("find", self.programs, f"{{Record ID}} = '{REC1}'")])
 
-    def test_link_to_wrong_table_refused(self):
-        self.sink.answer(self.programs, row(ROW1))
-        self.sink.answer(TableRef(HUB, "tblHubClusters000"), row(ROW2))
+    def test_every_id_checked_before_any_call(self):
         with self.assertRaises(AirtableSyncError) as ctx:
-            self.writer_.change_link(
-                self.config.programs, Locator.record_id(REC1), "cluster_link",
-                self.config.clusters_local, Locator.record_id(REC2), add=True,
-            )
-        self.assertEqual(ctx.exception.code, w.WRITEBACK_NOT_CONFIGURED)
+            self.writer_.set_id_list(self.config.programs, Locator.record_id(REC1), "cluster_bridge", [REC2, "recSHORT"])
+        self.assertEqual(ctx.exception.code, w.INVALID_VALUE)
+        self.assertEqual(self.sink.calls, [])
+
+    def test_same_text_is_unchanged(self):
+        self.assertEqual(self._set([REC2, REC3], current=f"{REC2},{REC3}").status, w.UNCHANGED)
+        self.assertEqual(self._set([], current="none").status, w.UNCHANGED)
+        self.assertEqual(self.sink.writes(), [])
+        # Different order is a different list: written.
+        self.assertTrue(self._set([REC3, REC2], current=f"{REC2},{REC3}").written)
+
+    def test_empty_list_writes_the_clear_word_never_an_empty_cell(self):
+        # D27: an empty bridge does nothing; the last cluster is cleared
+        # with the clear word (default "none").
+        self.assertTrue(self._set([], current=None).written)
+        self.assertTrue(self._set([], current=REC2).written)
+        self.assertEqual(
+            self.sink.writes(),
+            [("update", self.programs, ROW1, {BRIDGE: "none"}), ("update", self.programs, ROW1, {BRIDGE: "none"})],
+        )
+        writer = self.writer(all_on(AIRTABLE_SYNC_WRITE_BRIDGE_CLEAR_VALUE=" null "))
+        self._set([], writer=writer)
+        self.assertEqual(self.sink.writes()[-1][3], {BRIDGE: "null"})
+        self.assertEqual(w.bridge_clear_value(make_settings(AIRTABLE_SYNC_WRITE_BRIDGE_CLEAR_VALUE="")), "none")
+
+    def test_separator_setting_kept_untrimmed(self):
+        writer = self.writer(all_on(AIRTABLE_SYNC_WRITE_BRIDGE_SEPARATOR=", "))
+        self._set([REC2, REC3], writer=writer)
+        self.assertEqual(self.sink.writes()[-1][3], {BRIDGE: f"{REC2}, {REC3}"})
+        self.assertEqual(w.bridge_separator(make_settings(AIRTABLE_SYNC_WRITE_BRIDGE_SEPARATOR="  ")), ",")
+
+    def test_bridge_name_setting(self):
+        config = build_write_config(make_settings(AIRTABLE_SYNC_WRITE_PROGRAMS_CLUSTER_BRIDGE_FIELD="My Bridge"))
+        self.assertEqual(config.programs.fields["cluster_bridge"], "My Bridge")
+        self.assertEqual(config.programs.field_settings["cluster_bridge"], w.CLUSTER_BRIDGE_SETTING)
+
+    def test_non_text_field_not_writable(self):
+        for name, info in (
+            ("link", FieldInfo(BRIDGE, "multipleRecordLinks")),
+            ("lookup", FieldInfo(BRIDGE, "multipleLookupValues")),
+            ("email", FieldInfo(BRIDGE, "email")),
+        ):
+            self.sink.schemas[self.programs] = {**PROGRAMS_SCHEMA, BRIDGE: info}
+            writer = self.writer()
+            with self.assertRaises(AirtableSyncError, msg=name) as ctx:
+                self._set([REC2], writer=writer)
+            self.assertEqual(ctx.exception.code, w.FIELD_NOT_WRITABLE)
         self.assertEqual(self.sink.writes(), [])
 
-    def test_link_switch_off_simulates(self):
-        self.writer_ = self.writer(make_settings())
-        result = self._link(True, [])
+    def test_switch_off_simulates(self):
+        result = self._set([REC2], writer=self.writer(make_settings()))
         self.assertTrue(result.simulated)
-        self.assertEqual(dict(result.sent), {"Cluster": [ROW2]})
+        self.assertEqual(dict(result.sent), {BRIDGE: REC2})
         self.assertEqual(self.sink.writes(), [])
+
+    def test_no_link_write_path_left(self):
+        self.assertFalse(hasattr(AirtableWriter, "change_link"))
+        config = build_write_config(make_settings())
+        self.assertFalse(hasattr(config, "programs_local"))
+        self.assertFalse(hasattr(config, "clusters_local"))
 
 
 # ---------------------------------------------------------

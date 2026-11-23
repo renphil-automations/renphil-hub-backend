@@ -631,8 +631,12 @@ class OfferTests(phase6.unittest.TestCase):
             self.assertFalse(two_way.offers_accept_hub(AirtableSyncItemV2(kind=kind, entity="cluster", payload={"hub": " "})))
 
     def test_hub_change_kinds(self) -> None:
-        # 2W-5 adds scope_hub_added (one list, notifications.HUB_CHANGE_KINDS).
-        self.assertEqual(two_way.HUB_CHANGE_KINDS, frozenset({HUB_CHANGED, "scope_hub_added"}))
+        # 2W-5 adds scope_hub_added, 2W-6 the two cluster-link kinds (one
+        # list, notifications.HUB_CHANGE_KINDS).
+        self.assertEqual(
+            two_way.HUB_CHANGE_KINDS,
+            frozenset({HUB_CHANGED, "scope_hub_added", "cluster_edge_hub_added", "cluster_edge_hub_removed"}),
+        )
 
 
 if __name__ == "__main__":

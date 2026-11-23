@@ -94,7 +94,11 @@ CHOICES: dict[str, tuple[str, ...]] = {
     # the name case-insensitively, so a new scope's name is always taken.
     "scope_ambiguous_match": ("link", "skip"),
     "scope_deleted": ("delete_scope", "keep_hub_only"),
+    # 2-way adds Accept Hub at read time, LAST ("puts it back", 2W-6).
     "cluster_edge_removed": ("remove_edge", "keep"),
+    # 2-way only (2-way plan §5.6.4, 2W-6): Accept Hub added at read time, first.
+    "cluster_edge_hub_added": ("keep_hub",),
+    "cluster_edge_hub_removed": ("keep_hub",),
     "possible_match": ("link", "create_new", "skip"),
     "ambiguous_match": ("link", "create_new", "skip"),
     "no_program_roles": ("assign_default", "skip"),
@@ -468,18 +472,58 @@ def _cluster_edge_removed(res: _Res) -> dict:
         else None
     )
     log = {"hub_id": program_id, "field": "cluster", "old_value": {"cluster": crid, "cluster_scope_id": cluster_id}}
-    if edge is not None and edge.source == SYNC_EDGE:
+    airtable_part = None
+    if res.choice == "accept_hub":
+        # 2W-6 ("put it back in Airtable"): the click writes the program's
+        # full list with this cluster. Rule 1: the Hub keeps its SYNC edge,
+        # and the base drops the cluster as Keep does (Airtable's old set);
+        # the pending add (hub_sent) stops the item until a run reads it.
+        airtable_part = _accept_hub_cluster_link(res)
+    elif edge is not None and edge.source == SYNC_EDGE:
         if res.choice == "remove_edge":
             delete_scope_edge(db, cluster_id, program_id)
             res.write("edge_removed", **log)
         else:
             edge.source = "manual"
             res.write("edge_kept_manual", **log)
-    # Either way the cluster leaves the agreed set.
+    # Every choice: the cluster leaves the agreed set.
     record = res.record()
     if record is not None and record.base:
         record.base = {**record.base, "clusters": sorted(c for c in record.base.get("clusters") or [] if c != crid)}
-    return {"applied": True, "edge_found": edge is not None}
+    if res.choice == "keep" and res.two_way and record is not None and two_way_service.offers_accept_hub(res.item):
+        # "Keep is remembered" in 2-way (owner 2026-11-23, like Keep current,
+        # §5.3): the now-manual edge Airtable lacks is not raised again as
+        # `cluster_edge_hub_added` for the decision just made.
+        two_way_service.remember_kept(
+            record, two_way_service.link_key(crid), crid, item_id=res.item.id, actor_email=res.log.actor_email
+        )
+    out = {"applied": True, "edge_found": edge is not None}
+    if airtable_part is not None:
+        out["airtable"] = airtable_part
+    return out
+
+
+def _accept_hub_cluster_link(res: _Res) -> dict:
+    """2-way Accept Hub on a cluster link (2-way plan §5.4, §5.6.4): the
+    bridge write (or its simulation) happens now, at the click. Returns the
+    outcome's `airtable` part. Nothing is marked agreed (Rule 1)."""
+    sent = two_way_service.accept_hub_cluster_link(
+        res.db, res.item, res.data, settings=get_settings(), log=res.log, actor_email=res.log.actor_email
+    )
+    res.data = sent
+    return {"write": sent["write"], "row_id": sent.get("row_id"), "op": sent["op"], "sent": sent["sent"],
+            "cluster": sent["cluster"]}
+
+
+def _cluster_edge_hub_changed(res: _Res) -> dict:
+    """`cluster_edge_hub_added` / `_hub_removed` (2-way plan §5.6.4). Keep in
+    Hub only is today's behaviour, remembered by the fingerprint (the pair,
+    plus the Hub edge for an add). Accept Hub writes the bridge; the base
+    stays as it was (Rule 1: nothing is agreed at the click)."""
+    out = {"applied": True, "program_scope_id": (res.item.payload or {}).get("program_scope_id")}
+    if res.choice == "keep_hub":
+        return out
+    return {**out, "airtable": _accept_hub_cluster_link(res)}
 
 
 # ── users ───────────────────────────────────────────────────────────────
@@ -774,6 +818,8 @@ APPLIERS = {
     "scope_ambiguous_match": _scope_ambiguous_match,
     "scope_deleted": _scope_deleted,
     "cluster_edge_removed": _cluster_edge_removed,
+    "cluster_edge_hub_added": _cluster_edge_hub_changed,
+    "cluster_edge_hub_removed": _cluster_edge_hub_changed,
     "possible_match": _match_item,
     "ambiguous_match": _match_item,
     "no_program_roles": _no_program_roles,

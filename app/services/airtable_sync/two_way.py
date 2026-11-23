@@ -49,7 +49,7 @@ from app.db_v2.models.airtable_sync import (
     AirtableSyncRecordV2,
     AirtableSyncSettingsV2,
 )
-from app.db_v2.models.scope import ScopeV2
+from app.db_v2.models.scope import ScopeEdgeV2, ScopeV2
 from app.db_v2.models.user import UserV2
 from app.services.airtable_sync import airtable_reader, hr_fields, normalize, notifications
 from app.services.airtable_sync.airtable_writer import (
@@ -63,7 +63,24 @@ from app.services.airtable_sync.airtable_writer import (
     WriteTarget,
     build_write_config,
 )
-from app.services.airtable_sync.scopes_step import HUB_ADDED, HUB_CHANGED, ROW, SCOPE_HUB, name_key
+from app.services.airtable_sync.scopes_step import (
+    ADD,
+    BRIDGE_SENT,
+    EDGE_REMOVED,
+    HUB_ADDED,
+    HUB_CHANGED,
+    HUB_EDGE_ADDED,
+    HUB_EDGE_REMOVED,
+    LINK_KINDS,
+    REMOVE,
+    ROW,
+    SCOPE_HUB,
+    SYNC_EDGE,
+    full_link_list,
+    link_entries,
+    link_key,
+    name_key,
+)
 from app.services.airtable_sync.settings_service import SETTINGS_ROW_ID, AirtableSyncError
 
 TWO_WAY = "two_way"
@@ -137,6 +154,9 @@ def offers_accept_hub(item: AirtableSyncItemV2) -> bool:
     sent, §5.5)."""
     if item.kind in SCOPE_NAME_KINDS or item.kind == SCOPE_HUB_ADDED:
         return item.entity in SCOPE_ENTITIES and bool(((item.payload or {}).get("hub") or "").strip())
+    if item.kind in LINK_KINDS:  # 2W-6, §5.6.4: on the program, field = the cluster
+        payload = item.payload or {}
+        return item.entity == "program" and bool(item.field) and payload.get("program_scope_id") is not None
     field = hr_field_of(item)
     if field is None or field in EXCLUDED_HR_FIELDS or field not in hr_fields.BY_NAME:
         return False
@@ -642,7 +662,16 @@ def accept_hub_scope_added(
     origin = writer.config.origin_hub_value if "origin" in target.fields else None
     if origin is not None:
         values["origin"] = origin
-    result = writer.create(target, values, absent=Locator.name(hub))
+    # D29 (2W-6, F15 assumed): a program is created with its already LINKED
+    # clusters' original ids in the bridge, so the automation sets them on
+    # the new row. None linked yet → no bridge (never the clear word).
+    clusters = linked_clusters_of(db, scope.id) if entity == "program" else []
+    extra: dict[str, Any] = {}
+    bridge_text = None
+    if clusters:
+        bridge_name, bridge_text = writer.bridge_cell(target, "cluster_bridge", clusters)
+        extra[bridge_name] = bridge_text
+    result = writer.create(target, values, absent=Locator.name(hub), extra_fields=extra or None)
 
     # ── 5. remember it (Rule 2) and log (§5.12) ──────────────────────────
     record = hub_record(db, SCOPE_HUB, scope.id, create=True)
@@ -659,6 +688,9 @@ def accept_hub_scope_added(
             "item_id": item.id,
             "table": target.name,
             "row_id": result.row_id,
+            # D29: the clusters the create carried (pending once linked).
+            "clusters": clusters,
+            "bridge_text": bridge_text,
         },
     )
     log(
@@ -669,7 +701,10 @@ def accept_hub_scope_added(
         subject=item.subject,
         field=ROW,
         old_value=None,
-        new_value={"table": target.label, "row_id": result.row_id, "sent": dict(result.sent), "created": True},
+        new_value={
+            "table": target.label, "row_id": result.row_id, "sent": dict(result.sent), "created": True,
+            "clusters": clusters,
+        },
     )
     return {
         "field": ROW,
@@ -681,12 +716,170 @@ def accept_hub_scope_added(
         "table": target.label,
         "origin": origin,
         "fields": dict(result.sent),
+        "clusters": clusters,
+    }
+
+
+def linked_clusters_of(db: Session, program_id: int) -> list[str]:
+    """The original ids (`scopes.airtable_record_id`) of the LINKED Cluster
+    scopes a program is under, in edge order. Nothing is looked up."""
+    rows = (
+        db.query(ScopeV2.airtable_record_id)
+        .join(ScopeEdgeV2, ScopeEdgeV2.parent_scope_id == ScopeV2.id)
+        .filter(ScopeEdgeV2.child_scope_id == program_id, ScopeV2.type == "cluster", ScopeV2.airtable_record_id.isnot(None))
+        .order_by(ScopeEdgeV2.id)
+        .all()
+    )
+    return list(dict.fromkeys(r[0] for r in rows))
+
+
+# ---------------------------------------------------------
+# Cluster links (2W-6, §5.6.4, §5.8 "The bridge", D18, D27)
+# ---------------------------------------------------------
+
+_LINK_LABELS = {
+    HUB_EDGE_ADDED: "the cluster link",
+    HUB_EDGE_REMOVED: "the removed cluster link",
+    EDGE_REMOVED: "the cluster link",
+}
+
+
+def accept_hub_cluster_link(
+    db: Session,
+    item: AirtableSyncItemV2,
+    data: dict,
+    *,
+    settings: Any,
+    log: Callable[..., Any],
+    actor_email: str | None,
+) -> dict:
+    """Accept Hub on `cluster_edge_hub_added`, `cluster_edge_hub_removed` and
+    `cluster_edge_removed` ("put it back"): ONE bridge `update` on the
+    program's row in the programs copy, holding the program's FULL intended
+    list of original cluster ids (the automation replaces the link with it,
+    D27). `log(entity, action, **kw)` (the resolution log). Raises
+    AirtableSyncError (409, the router rolls back) for every refusal and
+    writer error. Returns what was done, for `resolution_data`; the caller
+    applies the Hub side (Rule 1).
+
+      2. fresh Hub state: the program and the cluster are still linked to the
+         item's records, the cluster is a Cluster scope, and the edge is
+         still there (an add, a put-back: a SYNC edge) or still gone (a
+         removal), else `item_stale` (`side: "hub"`)
+      3. the program's row read live: "Cluster Record Id" must equal what the
+         item showed (`side: "airtable"`), and the bridge must be empty or
+         exactly the text the Hub last sent for that program (a list, or the
+         clear word), else `item_stale` (`reason: "bridge_in_use"`)
+      4. the full list: live "Cluster Record Id" + pending adds − pending
+         removes (`hub_sent` on the program's record) ± this change; already
+         equal to the live ids → `airtable_already_equal`, no write
+      5. write or simulate through `set_id_list` (an empty list is the clear
+         word); "Program Cluster" is never written; only the program side
+      6. `hub_sent["cluster:<id>"]` + `hub_sent["cluster_bridge"]` on the
+         program's `program` record, the log row with the full list sent"""
+    if item.kind not in LINK_KINDS or not offers_accept_hub(item):
+        raise AirtableSyncError("invalid_choice", "Accept Hub is not offered for this item.")
+    payload = item.payload or {}
+    rid, crid = item.airtable_record_id, item.field
+    op = REMOVE if item.kind == HUB_EDGE_REMOVED else ADD
+
+    # ── 2. fresh Hub state ───────────────────────────────────────────────
+    program = db.get(ScopeV2, payload.get("program_scope_id") or item.hub_id)
+    if program is None or program.airtable_record_id != rid or program.type != "program":
+        raise _stale("program", side="hub")
+    cluster = db.query(ScopeV2).filter(ScopeV2.airtable_record_id == crid).one_or_none()
+    if cluster is None or cluster.type != "cluster":
+        raise _stale("cluster", side="hub")
+    edge = db.query(ScopeEdgeV2).filter_by(parent_scope_id=cluster.id, child_scope_id=program.id).one_or_none()
+    if item.kind == HUB_EDGE_REMOVED:
+        fresh = edge is None
+    elif item.kind == EDGE_REMOVED:
+        fresh = edge is not None and edge.source == SYNC_EDGE
+    else:
+        fresh = edge is not None
+    if not fresh:
+        raise _stale(_LINK_LABELS[item.kind], side="hub", cluster_record_id=crid)
+    record = db.query(AirtableSyncRecordV2).filter_by(entity="program", airtable_record_id=rid).one_or_none()
+    if record is None or record.hub_id != program.id:
+        raise _stale("sync record")
+    entries = link_entries(record.hub_sent)
+
+    # ── 3. the program's row, read live ──────────────────────────────────
+    writer = make_writer(settings)
+    target = writer.config.programs
+    target.require("record_id", "cluster_record_ids", "cluster_bridge")
+    row = writer.locate(target, Locator.record_id(rid))
+    live = normalize.id_list(row.fields.get(target.field_name("cluster_record_ids")))
+    shown = [c for c in payload.get("cluster_record_ids") or [] if isinstance(c, str)]
+    if set(live) != set(shown):
+        raise _stale("Airtable cluster list", field="cluster", shown=shown, now=live, side="airtable")
+    bridge_now = normalize.text(row.fields.get(target.field_name("cluster_bridge")))
+    last_sent = ((record.hub_sent or {}).get(BRIDGE_SENT) or {}).get("text")
+    if bridge_now is not None and bridge_now != last_sent:
+        raise AirtableSyncError(
+            "item_stale",
+            "The program's bridge field in Airtable holds something the Hub did not send last: an earlier write "
+            "is still on its way, or someone else wrote it. The next run re-checks.",
+            side="airtable",
+            reason="bridge_in_use",
+            field="cluster",
+            now=bridge_now,
+        )
+
+    # ── 4. the full list ─────────────────────────────────────────────────
+    others = {c: e for c, e in entries.items() if c != crid}  # this change replaces its own entry
+    intended = full_link_list(live, others, **({"add": crid} if op == ADD else {"remove": crid}))
+    common = {"airtable_record_id": rid, "hub_id": program.id, "subject": item.subject, "field": "cluster"}
+    if intended == live:
+        log("program", "airtable_already_equal", **common, old_value=live, new_value=intended)
+        return {"field": "cluster", "cluster": crid, "op": op, "sent": intended, "airtable_before": live,
+                "write": "already_equal", "row_id": row.row_id}
+
+    # ── 5. write (or simulate) ───────────────────────────────────────────
+    result = writer.set_id_list_located(target, row, "cluster_bridge", intended)
+    text = next(iter(result.sent.values()))
+
+    # ── 6. remember it (Rule 2) and log (§5.12; F19: the full list) ──────
+    at = _utc_now().isoformat()
+    simulated = result.simulated
+    remember_sent(record, link_key(crid), {
+        "op": op, "list": intended, "text": text, "airtable_before": live, "simulated": simulated, "at": at,
+        "by": actor_email, "item_id": item.id, "table": target.name, "row_id": row.row_id,
+        "cluster_scope_id": cluster.id,
+    })
+    remember_sent(record, BRIDGE_SENT, {
+        "text": text, "ids": intended, "simulated": simulated, "at": at, "by": actor_email, "item_id": item.id,
+    })
+    action = {WRITTEN: "airtable_written", SIMULATED: "airtable_write_simulated"}.get(
+        result.status, "airtable_bridge_unchanged"  # the bridge already holds exactly this list
+    )
+    log(
+        "program",
+        action,
+        **common,
+        old_value={"cluster_record_ids": live, "bridge": bridge_now},
+        new_value={
+            "table": target.label, "row_id": row.row_id, "sent": dict(result.sent), "list": intended,
+            "cluster": crid, "op": op,
+        },
+    )
+    return {
+        "field": "cluster",
+        "cluster": crid,
+        "op": op,
+        "sent": intended,
+        "text": text,
+        "airtable_before": live,
+        "write": result.status,  # written / simulated / unchanged
+        "row_id": row.row_id,
     }
 
 
 __all__ = [
     "ACCEPT_HUB",
+    "accept_hub_cluster_link",
     "accept_hub_scope_added",
+    "linked_clusters_of",
     "EXCLUDED_HR_FIELDS",
     "HUB_CHANGE_KINDS",
     "SCOPE_NAME_KINDS",

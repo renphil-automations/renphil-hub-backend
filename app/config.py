@@ -404,7 +404,7 @@ class Settings(BaseSettings):
     # prod read the SAME Airtable bases, so each switch is off unless set to
     # true: with a switch off, the writer locates, reads and validates but
     # never writes, and reports the operation as simulated.
-    AIRTABLE_SYNC_WRITE_SCOPES: bool = False  # clusters, programs, both cluster-link cells
+    AIRTABLE_SYNC_WRITE_SCOPES: bool = False  # clusters, programs, the cluster bridge cell
     AIRTABLE_SYNC_WRITE_USERS: bool = False  # Users HR fields and new Users rows
     AIRTABLE_SYNC_WRITE_PROGRAM_ROLES: bool = False  # Program Roles cells, new and deleted rows
     # The token for writes. Blank → AIRTABLE_API_KEY. A secret: never log it.
@@ -423,9 +423,20 @@ class Settings(BaseSettings):
     AIRTABLE_SYNC_WRITE_PROGRAMS_TABLE: str | None = None
     AIRTABLE_SYNC_WRITE_PROGRAMS_RECORD_ID_FIELD: str | None = None
     AIRTABLE_SYNC_WRITE_PROGRAMS_NAME_FIELD: str | None = None
-    # The source Master List's link to the source Cluster table ("Cluster").
-    # No fallback: the copy's link setting names a different field.
-    AIRTABLE_SYNC_WRITE_PROGRAMS_CLUSTER_LINK_FIELD: str | None = None
+    # Cluster links (2-way plan §5.6.4, §5.8 "The bridge", D18; 2W-6). The Hub
+    # writes the program's full list of ORIGINAL cluster ids into one text
+    # field of the programs copy (the bridge); the colleague's automation in
+    # the original sets the link and clears the bridge. No link field is
+    # written ("Program Cluster" neither), and only the program side (F18).
+    # The automation REPLACES the link with the list (D27). The read field is
+    # "Cluster Record Id" (blank → AIRTABLE_SYNC_PROGRAMS_CLUSTER_RECORD_ID_FIELD),
+    # read live at the click. The separator: "," until F16. An empty list (a
+    # program's last cluster removed) is written as the clear word, since an
+    # empty bridge does nothing: "empty", "none" or "null" (F17).
+    AIRTABLE_SYNC_WRITE_PROGRAMS_CLUSTER_BRIDGE_FIELD: str = "Bridge Field to Cluster Record Id"
+    AIRTABLE_SYNC_WRITE_PROGRAMS_CLUSTER_RECORD_ID_FIELD: str | None = None
+    AIRTABLE_SYNC_WRITE_BRIDGE_SEPARATOR: str = ","
+    AIRTABLE_SYNC_WRITE_BRIDGE_CLEAR_VALUE: str = "none"
     # Origin on a row the Hub creates (2-way plan §5.6.3, §5.8; R12, D26).
     # The programs copy's Origin field (F9): blank → Hub-made programs are
     # not sent, only counted (`hub_programs_origin_unset`). The value written

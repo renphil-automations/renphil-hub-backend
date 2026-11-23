@@ -52,6 +52,15 @@ THAT scope to the row with that copy row id once its "Record ID" is filled
 (pending and counted until then; never matched by name meanwhile), keeps
 Origin "Hub", and deletes the `hub:` record.
 
+2-way, cluster links (2-way plan §5.6.4, §5.19, phase 2W-6): `_edges` raises
+`cluster_edge_hub_added` (a hand-made cluster → program edge between two
+linked scopes that "Cluster Record Id" doesn't list) and
+`cluster_edge_hub_removed` (where `hub_differs` is logged for an edge), both
+on the program, field = the cluster's Record Id; Accept Hub (two_way.
+accept_hub_cluster_link) writes the program's full list to the bridge. Rule
+2 per cluster on `hub_sent["cluster:<id>"]`; a Hub-made program's create
+carries its linked clusters (D29), handed over at `adopt_sent_row`.
+
 Programs, on top: a row with no Cluster Record Id named like a cluster IS
 that cluster (C2: an alias record, no scope). The alias is also REMEMBERED
 (2W-4, owner 2026-11-22): a row with no Cluster Record Id whose record says
@@ -133,7 +142,54 @@ NAME_KINDS = ("scope_name_taken", "scope_name_conflict", HUB_CHANGED)
 TWO_WAY = "two_way"
 ACCEPT_HUB = "accept_hub"
 NAME = "name"  # the hub_sent key of a scope name
-EDGE_KINDS = ("unknown_cluster", "cluster_edge_removed")
+# Cluster links (2-way plan §5.6.4, 2W-6). All on the PROGRAM's record, field
+# = the cluster's Record Id. The two `_hub_` kinds are 2-way only.
+EDGE_REMOVED = "cluster_edge_removed"
+HUB_EDGE_ADDED = "cluster_edge_hub_added"
+HUB_EDGE_REMOVED = "cluster_edge_hub_removed"
+LINK_KINDS = (EDGE_REMOVED, HUB_EDGE_ADDED, HUB_EDGE_REMOVED)
+EDGE_KINDS = ("unknown_cluster", *LINK_KINDS)
+# hub_sent on the program's `program` record (Rule 2): one entry per cluster
+# under `cluster:<Record Id>` ({op: add / remove, list, text, simulated, at,
+# by, item_id} or {kept: True, ...}), and the bridge text last sent under
+# `cluster_bridge` (the click's stale check).
+LINK_PREFIX = "cluster:"
+BRIDGE_SENT = "cluster_bridge"
+ADD, REMOVE = "add", "remove"
+
+
+def link_key(cluster_record_id: str) -> str:
+    return LINK_PREFIX + cluster_record_id
+
+
+def link_entries(hub_sent: dict | None) -> dict[str, dict]:
+    """The program's per-cluster hub_sent entries, by cluster Record Id."""
+    return {
+        k[len(LINK_PREFIX):]: v
+        for k, v in (hub_sent or {}).items()
+        if k.startswith(LINK_PREFIX) and isinstance(v, dict)
+    }
+
+
+def full_link_list(
+    live: Iterable[str], entries: dict[str, dict], *, add: str | None = None, remove: str | None = None
+) -> list[str]:
+    """The program's FULL intended cluster list for the bridge (§5.6.4; the
+    automation replaces, D27): the live "Cluster Record Id" ids, plus the
+    adds already sent and still pending, minus the removals still pending,
+    plus or minus this change. Order kept (pending adds by when they were
+    sent), no duplicates. `kept` entries sent nothing and count for nothing."""
+    sent = [(e.get("at") or "", c, e) for c, e in entries.items() if not e.get("kept")]
+    removes = {c for _at, c, e in sent if e.get("op") == REMOVE}
+    out = [c for c in dict.fromkeys(live) if c not in removes]
+    for _at, c, e in sorted(sent, key=lambda t: (t[0], t[1])):
+        if e.get("op") == ADD and c not in out:
+            out.append(c)
+    if add is not None and add not in out:
+        out.append(add)
+    if remove is not None:
+        out = [c for c in out if c != remove]
+    return out
 
 SYNC_EDGE = "airtable_sync"
 KEY_MAX = 64  # scopes.key
@@ -293,6 +349,12 @@ class _ScopeStep:
         self._load_records()
         self._load_sent()
         self.pending_counted: set[int] = set()
+        # 2W-6 (D29): cluster links a Hub-made program's create carried in its
+        # bridge, by the program's Record ID, handed from `adopt_sent_row` to
+        # the Programs step's `_edges` (which writes them onto the program's
+        # record as pending adds), and the bridge text that create sent.
+        self.carried: dict[str, dict[str, dict]] = {}
+        self.carried_bridge: dict[str, dict] = {}
         # Names that block this step's scopes besides the Hub's own (the
         # Programs step adds the snapshot's cluster names, A-2).
         self.reserved_names: dict[str, str] = {}
@@ -376,9 +438,36 @@ class _ScopeStep:
             self.log("linked", airtable_record_id=rid, hub_id=hs.id, subject=name, old_value=hs.name, new_value=rid)
         self.counts["airtable_writes_confirmed"] += 1
         self.log("airtable_write_confirmed", airtable_record_id=rid, hub_id=hs.id, subject=name, field=ROW, old_value=rec.api_id, new_value=rid)
+        self._carry_links(rid, (record.hub_sent or {}).get(ROW) or {})
         self._drop_sent(record)
         self.commit()
         return "linked"
+
+    def _carry_links(self, rid: str, entry: dict) -> None:
+        """D29 (2W-6): a program created with its linked clusters' ids in the
+        bridge. Once linked, those links are pending adds like any Accept
+        Hub's (confirmed by "Cluster Record Id", never re-asked as
+        `cluster_edge_hub_added`): `_edges` puts them on the program's
+        record."""
+        clusters = [c for c in entry.get("clusters") or [] if isinstance(c, str)]
+        if not clusters:
+            return
+        common = {
+            "op": ADD,
+            "list": clusters,
+            "text": entry.get("bridge_text"),
+            "simulated": bool(entry.get("simulated")),
+            "at": entry.get("at"),
+            "by": entry.get("by"),
+            "item_id": entry.get("item_id"),
+            "from_create": True,
+        }
+        self.carried[rid] = {c: dict(common) for c in clusters}
+        if entry.get("bridge_text"):
+            self.carried_bridge[rid] = {
+                "text": entry["bridge_text"], "ids": clusters, "simulated": common["simulated"], "at": common["at"],
+                "by": common["by"], "item_id": common["item_id"],
+            }
 
     # ── transactions ────────────────────────────────────────────────────
 
@@ -964,6 +1053,7 @@ class _ProgramsStep(_ScopeStep):
             if hs is not None:
                 self._edges(rec, rid, name, hs, air)
         self.commit()
+        self._count_unlinked_program_edges()
         # A program row that became a cluster alias no longer owns a program
         # scope: if one is still linked to its Record ID, that's S4 too.
         self.detect_deleted(seen - aliases, item_kinds_for_gone=SCOPE_KINDS + EDGE_KINDS)
@@ -972,6 +1062,21 @@ class _ProgramsStep(_ScopeStep):
         if self.ctx.dry_run:
             self.ctx.state[VIRTUAL_SCOPES] = [replace(hs) for hs in self.index.scopes if hs.virtual]
         return self.summary()
+
+    def _count_unlinked_program_edges(self) -> None:
+        """Hand-made edges into a program not linked to Airtable yet (a
+        Hub-made program, §5.6.3): counted, never listed; they are sent once
+        both scopes are linked (§5.6.4)."""
+        ids = [hs.id for hs in self.index.scopes if hs.id is not None and hs.type == "program" and not hs.record_id]
+        if not ids:
+            return
+        n = (
+            self.db.query(func.count(ScopeEdgeV2.id))
+            .filter(ScopeEdgeV2.child_scope_id.in_(ids), ScopeEdgeV2.source != SYNC_EDGE)
+            .scalar()
+        )
+        if n:
+            self.counts["cluster_edges_not_listed"] += n
 
     # ── C2 ──────────────────────────────────────────────────────────────
 
@@ -1042,10 +1147,27 @@ class _ProgramsStep(_ScopeStep):
           Airtable drops, sync
           edge still there       → `cluster_edge_removed` item (field = the
                                    cluster); the edge stays, base keeps it
-          Hub dropped it only    → `hub_differs`, nothing re-added
+          Hub dropped it only    → `hub_differs`, nothing re-added; in 2-way
+                                   also `cluster_edge_hub_removed`
+          Hub-made (manual) edge
+          Airtable doesn't list  → 2-way: `cluster_edge_hub_added` (a linked
+                                   cluster only); otherwise nothing
           cluster scope missing  → waits (`scope_not_synced`), retried next run
         An id matching no cluster → `unknown_cluster`, which holds every edge
-        of this program (its other items are carried, not re-checked)."""
+        of this program (its other items are carried, not re-checked).
+
+        2-way (plan §5.6.4, 2W-6): the two `_hub_` kinds hold nothing; field
+        = the cluster's Record Id; Accept Hub first + Keep in Hub only. Only
+        a cluster → program edge between two LINKED scopes is listed; a
+        manual edge from anything else (a plain Scope, Hub / All Scopes, a
+        program, an unlinked cluster) is counted (`cluster_edges_not_listed`).
+        Rule 2 (`hub_sent["cluster:<id>"]`, `_link_sent`): a sent add / remove
+        is confirmed once "Cluster Record Id" shows it, pending (counted, not
+        re-asked) while the Hub still holds it, dropped once the Hub changed
+        again; a `kept` entry (Keep on `cluster_edge_removed` in 2-way) stops
+        `cluster_edge_hub_added` for that same decision. A remembered Accept
+        Hub is never repeated (`spent`: the item opens again, no Airtable
+        call). A run never calls Airtable."""
         book = self.book
         book.evaluate(rid, ("unknown_cluster",))
         unknown = [c for c in air if c not in self.clusters]
@@ -1061,44 +1183,79 @@ class _ProgramsStep(_ScopeStep):
             )
             self.commit()
             return
-        book.evaluate(rid, ("cluster_edge_removed",))
+        book.evaluate(rid, LINK_KINDS)
+        two_way = self.ctx.sync_mode == TWO_WAY
 
         base = self.base_of(rid, hs)
         agreed = base.get("clusters") if base else None
-        sync_parents: set[int] = set()
-        manual_parents: set[int] = set()
+        # parent scope id → edge id
+        sync_parents: dict[int, int] = {}
+        manual_parents: dict[int, int] = {}
         if hs.id is not None:
-            for parent_id, source in self.db.query(ScopeEdgeV2.parent_scope_id, ScopeEdgeV2.source).filter(
-                ScopeEdgeV2.child_scope_id == hs.id
-            ):
-                (sync_parents if source == SYNC_EDGE else manual_parents).add(parent_id)
+            for edge_id, parent_id, source in self.db.query(
+                ScopeEdgeV2.id, ScopeEdgeV2.parent_scope_id, ScopeEdgeV2.source
+            ).filter(ScopeEdgeV2.child_scope_id == hs.id):
+                (sync_parents if source == SYNC_EDGE else manual_parents)[parent_id] = edge_id
 
-        def rids_of(parent_ids: set[int]) -> set[str]:
+        def rids_of(parent_ids: dict[int, int]) -> dict[str, int]:
             # Only edges to a scope still linked to a cluster take part; a
-            # sync edge to anything else is left alone.
-            out = set()
-            for pid in parent_ids:
+            # sync edge to anything else is left alone. Record Id → edge id.
+            out: dict[str, int] = {}
+            for pid, edge_id in parent_ids.items():
                 p = self.index.by_id.get(pid)
                 if p is not None and p.record_id and p.type in (None, "cluster"):
-                    out.add(p.record_id)
+                    out[p.record_id] = edge_id
             return out
 
+        h_map, m_map = rids_of(sync_parents), rids_of(manual_parents)
+
+        def listable(crid: str) -> bool:
+            # Only a cluster → program edge between two LINKED scopes is an
+            # item (§5.6.4): the parent a linked Cluster scope that Airtable's
+            # Cluster table has. The program is linked (it has this record).
+            p = self.index.by_record_id.get(crid)
+            return p is not None and p.type == "cluster" and crid in self.clusters
+
+        # Hand-made edges Airtable has nowhere to hold: counted, never listed.
+        not_listed = len(manual_parents) - sum(1 for c in m_map if listable(c))
+        if not_listed:
+            self.counts["cluster_edges_not_listed"] += not_listed
+
+        record = self.records.get(rid)
+        if record is not None and record.hub_id != hs.id:
+            record = None
+        entries = link_entries(record.hub_sent if record is not None else None)
+        before_entries = {k: dict(v) for k, v in entries.items()}
+        for crid, entry in self.carried.pop(rid, {}).items():  # D29: a create's links
+            entries.setdefault(crid, entry)
+        bridge_sent = (record.hub_sent or {}).get(BRIDGE_SENT) if record is not None else None
+        carried_bridge = self.carried_bridge.pop(rid, None)
+        if carried_bridge is not None and bridge_sent is None:
+            bridge_sent = carried_bridge
+
         a_set, b_set = set(air), set(agreed or [])
-        h_set, m_set = rids_of(sync_parents), rids_of(manual_parents)
+        h_set, m_set = set(h_map), set(m_map)
         new_base: set[str] = set()
         removed: list[str] = []
-        for crid in sorted(a_set | b_set | h_set):
+        hub_added: list[str] = []
+        hub_removed: list[str] = []
+        for crid in sorted(a_set | b_set | h_set | m_set | set(entries)):
             in_a, in_b, in_h, in_m = crid in a_set, crid in b_set, crid in h_set, crid in m_set
+            in_hub = in_h or in_m
             cname = self.cluster_name(crid)
             edge_log = {"airtable_record_id": rid, "hub_id": hs.id, "subject": name, "field": "cluster"}
+            state = self._link_sent(crid, cname, entries, in_a=in_a, in_hub=in_hub, log=edge_log)
             if not in_a:
                 if in_h:
-                    removed.append(crid)
                     if in_b:
                         new_base.add(crid)  # still agreed until an admin answers
+                    if state != "pending":  # pending: an Accept Hub put it back
+                        removed.append(crid)
+                elif in_m and state is None and two_way and listable(crid):
+                    hub_added.append(crid)
                 # else Airtable dropped it and the Hub has no sync edge: agreed.
                 continue
-            if in_h or in_m:
+            if in_hub:
                 new_base.add(crid)
                 if in_m and not in_h and not in_b:
                     self.log("edge_is_manual", **edge_log, new_value={"cluster": crid, "name": cname})
@@ -1106,8 +1263,17 @@ class _ProgramsStep(_ScopeStep):
             if in_b:
                 # Airtable unchanged, an admin removed the edge: keep the Hub.
                 new_base.add(crid)
+                if state == "pending":  # the removal is on its way (Rule 2)
+                    continue
                 self.counts["hub_differs"] += 1
                 self.log("hub_differs", **edge_log, old_value={"cluster": crid, "name": cname}, new_value=None)
+                if two_way and listable(crid):
+                    hub_removed.append(crid)
+                continue
+            if state == "pending":
+                # A removal the Hub sent that Airtable still shows: never
+                # re-added; Airtable's set stays the agreed one.
+                new_base.add(crid)
                 continue
             parent = self.index.by_record_id.get(crid)
             if parent is None or parent.type == "program":
@@ -1125,31 +1291,95 @@ class _ProgramsStep(_ScopeStep):
             self.log("edge_added", **edge_log, new_value={"cluster": crid, "name": cname})
             self.commit()
 
-        for crid in removed:
+        def link_payload(crid: str, choices: list[str], **change: str) -> dict:
             parent = self.index.by_record_id.get(crid)
-            self.counts["edge_removals"] += 1
-            book.raise_item(
-                rid,
-                "cluster_edge_removed",
-                field=crid,
-                inputs=crid,
-                subject=name,
-                hub_id=hs.id,
-                payload={
-                    "program_scope_id": hs.id,
-                    "program_name": name,
-                    "cluster_record_id": crid,
-                    "cluster_scope_id": parent.id if parent else None,
-                    "cluster_name": parent.name if parent else self.cluster_name(crid),
-                    "cluster_record_ids": air,
-                    "choices": ["remove_edge", "keep"],
-                },
+            would_send = full_link_list(air, entries, **change)
+            names = {c: self._cluster_label(c) for c in dict.fromkeys([*air, *would_send, crid])}
+            return {
+                "program_scope_id": hs.id,
+                "program_name": name,
+                "cluster_record_id": crid,
+                "cluster_scope_id": parent.id if parent else None,
+                "cluster_name": parent.name if parent else self.cluster_name(crid),
+                "cluster_record_ids": air,  # what the click's stale check compares
+                # What Accept Hub would write to the bridge now (the full list,
+                # D27) and every listed cluster's name, for the confirmation.
+                "would_send": would_send,
+                "cluster_names": names,
+                "choices": choices,
+            }
+
+        def raise_link(kind: str, crid: str, inputs: Any, payload: dict, count: str | None) -> None:
+            outcome = book.raise_item(
+                rid, kind, field=crid, inputs=inputs, subject=name, hub_id=hs.id, payload=payload, spent=(ACCEPT_HUB,)
             )
-        if not self.ctx.dry_run:
-            record = self.records.get(rid)
-            if record is not None:
-                record.base = {**(record.base or {}), "clusters": sorted(new_base)}
+            if book.last_spent is not None:
+                # A remembered Accept Hub, explicitly (§5.4): never repeated
+                # by a run (no Airtable call); the item asks again.
+                self.log("accept_hub_spent", airtable_record_id=rid, hub_id=hs.id, subject=name, field="cluster", old_value=crid)
+            if count is not None and outcome != "remembered":
+                self.counts[count] += 1
+
+        for crid in removed:
+            self.counts["edge_removals"] += 1
+            raise_link(EDGE_REMOVED, crid, crid, link_payload(crid, ["remove_edge", "keep"], add=crid), None)
+        for crid in hub_added:
+            # Keep in Hub only remembered by the pair (owner 2026-11-23) and
+            # the Hub edge: a link removed and made again asks again.
+            inputs = {"cluster": crid, "edge": m_map.get(crid)}
+            raise_link(HUB_EDGE_ADDED, crid, inputs, link_payload(crid, ["accept_hub", "keep_hub"], add=crid), "hub_edges_added")
+        for crid in hub_removed:
+            raise_link(HUB_EDGE_REMOVED, crid, {"cluster": crid}, link_payload(crid, ["accept_hub", "keep_hub"], remove=crid), "hub_edges_removed")
+
+        if not self.ctx.dry_run and record is not None:
+            record.base = {**(record.base or {}), "clusters": sorted(new_base)}
+            if entries != before_entries or (bridge_sent is not None and (record.hub_sent or {}).get(BRIDGE_SENT) is None):
+                kept = {k: v for k, v in (record.hub_sent or {}).items() if not k.startswith(LINK_PREFIX) and k != BRIDGE_SENT}
+                kept.update({link_key(c): e for c, e in entries.items()})
+                # The bridge text last sent matters only while a sent link is
+                # still pending (the click's stale check).
+                if bridge_sent is not None and any(not e.get("kept") for e in entries.values()):
+                    kept[BRIDGE_SENT] = bridge_sent
+                record.hub_sent = kept or None
         self.commit()
+
+    def _cluster_label(self, crid: str) -> str | None:
+        p = self.index.by_record_id.get(crid)
+        return p.name if p is not None else self.cluster_name(crid)
+
+    def _link_sent(self, crid: str, cname: str | None, entries: dict[str, dict], *, in_a: bool, in_hub: bool, log: dict) -> str | None:
+        """Rule 2 for one cluster link (§5.3, §5.19): what an Accept Hub sent
+        (or a Keep kept), against this run's "Cluster Record Id" and the
+        Hub's edges. Returns "pending" (sent, the Hub still holds it,
+        Airtable doesn't show it yet), "kept" or None. Confirmed and
+        superseded entries leave `entries` (saved by the caller; a preview
+        saves nothing). Never calls Airtable."""
+        entry = entries.get(crid)
+        if entry is None:
+            return None
+        op = entry.get("op")
+        value = {"cluster": crid, "name": cname, "op": op}
+        if entry.get("kept"):
+            if in_hub and not in_a:
+                self.counts["links_kept"] += 1
+                return "kept"
+            if not in_hub:
+                self.log("hub_kept_superseded", **log, old_value=value)
+            del entries[crid]
+            return None
+        wanted = in_a if op == ADD else not in_a  # Airtable shows the change
+        hub_holds = in_hub if op == ADD else not in_hub  # the Hub still wants it
+        if wanted:
+            self.counts["airtable_writes_confirmed"] += 1
+            self.log("airtable_write_confirmed", **log, old_value=entry.get("list"), new_value=value)
+        elif hub_holds:
+            self.counts["airtable_writes_pending"] += 1
+            self.log("airtable_write_pending", **log, old_value=entry.get("list"), new_value=value)
+            return "pending"
+        else:
+            self.log("airtable_write_superseded", **log, old_value=value, new_value=None)
+        del entries[crid]
+        return None
 
 
 def programs_step(ctx: RunContext) -> dict:
