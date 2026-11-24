@@ -66,6 +66,11 @@ WRITEBACK_NOT_CONFIGURED = "writeback_not_configured"
 # Two codes the plan's list doesn't name (reported to the owner):
 AIRTABLE_FIELD_MISSING = "airtable_field_missing"  # a configured field is not in the table
 INVALID_VALUE = "invalid_value"  # a malformed record id, date, checkbox or link value
+# D30 (2W-7): a row deleted in a copy is deleted in the ORIGINAL, so rows are
+# deleted only in the Program Roles copy; any other target is refused before
+# any call.
+DELETE_NOT_ALLOWED = "delete_not_allowed"
+DELETABLE_TARGETS = frozenset({"program_roles"})
 
 # A GENERAL failure stops every write of a click or run (§5.17); any other
 # code is a failure of that one item.
@@ -979,9 +984,27 @@ class AirtableWriter:
         return WriteResult("create", target.name, row_id, None, MappingProxyType(cells),
                            WRITTEN if target.live else SIMULATED)
 
+    @staticmethod
+    def _refuse_delete(target: WriteTarget) -> None:
+        """D30: deletes only in the Program Roles copy, refused before any call."""
+        if target.name not in DELETABLE_TARGETS:
+            raise AirtableSyncError(
+                DELETE_NOT_ALLOWED,
+                f"Rows are never deleted in the Airtable {target.label} table: a row deleted in a synced copy is "
+                "deleted in the original too.",
+                target=target.name,
+            )
+
     def delete(self, target: WriteTarget, locator: Locator) -> WriteResult:
-        """Delete the ONE located row."""
-        row = self.locate(target, locator)
+        """Delete the ONE located row (Program Roles only, D30)."""
+        self._refuse_delete(target)
+        return self.delete_located(target, self.locate(target, locator))
+
+    def delete_located(self, target: WriteTarget, row: LocatedRow) -> WriteResult:
+        """`delete` on a row the caller has already located and read (an
+        Accept Hub click checks the live cells first, §5.4 step 4). `before`
+        holds the row's fields, for the log."""
+        self._refuse_delete(target)
         if target.live:
             self._call(target, "deleting a row in", lambda: self.sink.delete(target.ref, row.row_id))
         return WriteResult("delete", target.name, row.row_id, row.fields, MappingProxyType({}),

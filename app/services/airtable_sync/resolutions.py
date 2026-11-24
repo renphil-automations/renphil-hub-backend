@@ -56,7 +56,14 @@ from app.services.airtable_sync import two_way as two_way_service
 from app.services.airtable_sync.hr_fields import Plan
 from app.services.airtable_sync.items import NOT_REMEMBERED, ItemBook
 from app.services.airtable_sync.lock_sweep import release_unauthorized_locks
-from app.services.airtable_sync.program_roles_step import PairWriter, Target, retire_person_pairs, split_key
+from app.services.airtable_sync.program_roles_step import (
+    SENT_DELETE,
+    SENT_DESIGNATION,
+    PairWriter,
+    Target,
+    retire_person_pairs,
+    split_key,
+)
 from app.services.airtable_sync.bulk_jobs import refuse_if_busy
 from app.services.airtable_sync.runner import _as_text, as_utc
 from app.services.airtable_sync.runs_service import _like_pattern
@@ -103,7 +110,12 @@ CHOICES: dict[str, tuple[str, ...]] = {
     "ambiguous_match": ("link", "create_new", "skip"),
     "no_program_roles": ("assign_default", "skip"),
     "user_deleted": ("remove_synced_access", "keep", "delete_user"),
+    # 2-way adds Accept Hub at read time, LAST (2W-7: the Hub role's
+    # Designation, or the row's delete when the Hub row is gone).
     "assignment_conflict": ("accept_airtable", "keep_current"),
+    # 2-way only (2-way plan §5.7.1, §5.7.2; 2W-7): Accept Hub added at read time, first.
+    "assignment_hub_changed": ("keep_hub",),
+    "assignment_hub_removed": ("keep_hub",),
     "assignment_removed": ("remove", "keep"),
     "unmapped_designation": ("skip",),
     "field_conflict": ("accept_airtable", "keep_current"),
@@ -762,8 +774,20 @@ def _assignment_conflict(res: _Res) -> dict:
     target = Target.from_dict((record.latest_airtable or {}).get("target")) if record is not None else None
     if target is None:
         raise _stale("Airtable record")
+    if res.choice == "accept_hub":
+        # 2W-7 (§5.7.1, §5.7.2): the Designation write or the row's delete
+        # happens now, at the click. Rule 1: exactly Keep current's Hub side,
+        # the base moves to Airtable's CURRENT pair; it agrees with the Hub
+        # only once a run reads the Hub's value back.
+        airtable_part = _accept_hub_assignment(res)
+        record.base = target.as_base()
+        return {"applied": True, "airtable": airtable_part}
     if res.choice == "keep_current":
         record.base = target.as_base()  # M3: the Hub is untouched
+        if res.two_way:
+            # "Keep current is remembered" (§5.3): without it the next run
+            # would raise "Changed in the Hub" for the decision just made.
+            _remember_assignment_kept(res, record)
         return {"applied": True}
     user, waiting = _pair_person(res, record)
     if user is None:
@@ -785,6 +809,53 @@ def _assignment_conflict(res: _Res) -> dict:
         res.rid, user.id, target, record.latest_airtable, log=_pair_log(res, user), replaced=writer.managed_row(res.rid, user.id)
     )
     return {"applied": True, "assignment_id": record.managed_assignment_id}
+
+
+def _remember_assignment_kept(res: _Res, record: AirtableSyncRecordV2) -> None:
+    """A 2-way Keep current on `assignment_conflict`: a `kept` entry for the
+    Hub side as it is now (the managed row's role and scope, or "gone"), so
+    the next run doesn't ask `assignment_hub_changed` / `_hub_removed` about
+    the same decision. Dropped once the Hub changes again."""
+    employee, _program = split_key(res.rid)
+    user = res.db.query(UserV2).filter(UserV2.airtable_record_id == employee).one_or_none()
+    writer = PairWriter(res.db, res.log, dry_run=False, run_id=None)
+    row = writer.managed_row(res.rid, user.id) if user is not None else None
+    actor = res.log.actor_email
+    if row is None:
+        two_way_service.forget_sent(record, SENT_DESIGNATION)
+        two_way_service.remember_kept(record, SENT_DELETE, None, item_id=res.item.id, actor_email=actor)
+    else:
+        two_way_service.forget_sent(record, SENT_DELETE)
+        two_way_service.remember_kept(
+            record, SENT_DESIGNATION, {"role_id": row.role_id, "scope_id": row.scope_id}, item_id=res.item.id, actor_email=actor
+        )
+
+
+def _accept_hub_assignment(res: _Res) -> dict:
+    """2-way Accept Hub on an assignment (2-way plan §5.4, §5.7): the
+    Designation write or the row's delete (or its simulation) happens now.
+    Returns the outcome's `airtable` part. Nothing is marked agreed (Rule 1)."""
+    sent = two_way_service.accept_hub_assignment(
+        res.db,
+        res.item,
+        res.data,
+        settings=get_settings(),
+        log=lambda action, **kw: res.log(res.item.entity, action, **kw),
+        actor_email=res.log.actor_email,
+    )
+    res.data = sent
+    return {k: sent.get(k) for k in ("write", "row_id", "op", "sent", "table", "deleted") if k in sent}
+
+
+def _assignment_hub_changed(res: _Res) -> dict:
+    """`assignment_hub_changed` / `assignment_hub_removed` (2-way plan §5.7.1,
+    §5.7.2). Keep in Hub only is today's behaviour, remembered by the
+    fingerprint (the pair, plus the Hub role for a change). Accept Hub
+    writes the Designation or deletes the row; the base stays as it was
+    (Rule 1: nothing is agreed at the click)."""
+    if res.choice == "keep_hub":
+        return {"applied": True}
+    return {"applied": True, "airtable": _accept_hub_assignment(res)}
 
 
 def _assignment_removed(res: _Res) -> dict:
@@ -825,6 +896,8 @@ APPLIERS = {
     "no_program_roles": _no_program_roles,
     "user_deleted": _user_deleted,
     "assignment_conflict": _assignment_conflict,
+    "assignment_hub_changed": _assignment_hub_changed,
+    "assignment_hub_removed": _assignment_hub_changed,
     "assignment_removed": _assignment_removed,
     "unmapped_designation": _unmapped_designation,
     "field_conflict": _field_conflict,

@@ -79,7 +79,14 @@ CONFLICT_KINDS = frozenset({"field_conflict", "assignment_conflict", "scope_name
 # runs only): counted as "Hub changes", neither conflicts nor warnings. The
 # frontend's labels.ts HUB_CHANGE_KINDS lists these and the later phases'.
 HUB_CHANGE_KINDS = frozenset(
-    {"scope_name_hub_changed", "scope_hub_added", "cluster_edge_hub_added", "cluster_edge_hub_removed"}
+    {
+        "scope_name_hub_changed",
+        "scope_hub_added",
+        "cluster_edge_hub_added",
+        "cluster_edge_hub_removed",
+        "assignment_hub_changed",  # 2W-7
+        "assignment_hub_removed",  # 2W-7
+    }
 )
 
 # summary.steps counts that make "created" and "updated". Per step, zero

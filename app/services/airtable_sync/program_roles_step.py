@@ -47,6 +47,28 @@ Hub) pair is never touched: the mapping can't target the public role.
 Preview computes everything and writes only log rows. People and scopes are
 resolved through the earlier steps' overlays (`users_step.VIRTUAL_USERS`,
 `scopes_step.VIRTUAL_SCOPES` / `PROGRAM_ALIASES`) first, then the DB.
+
+2-way (AI Docs/plan_airtable_two_way_sync_2026-11-14.md §5.3, §5.7.1, §5.7.2,
+phase 2W-7). Where `A=B, H≠B` logs `hub_differs` (the log row stays), a 2-way
+run also raises, on the pair, holding nothing (Accept Hub + Keep in Hub
+only):
+  - `assignment_hub_changed`: the managed row is on the SAME scope with
+    another role. Payload `designations`: the Designations mapped to the Hub
+    role (role → Designation, read backwards; none → no Accept Hub, `reason`
+    `no_designation_mapped`). Keep in Hub only is remembered by the pair +
+    the Hub role (owner, 2026-11-23)
+  - `assignment_hub_removed`: the managed row is gone and the person holds
+    no row with the agreed (role, scope) again. Remembered by the pair
+A different scope (a moved assignment, D13) is 2W-8: only counted
+(`hub_assignments_moved`). Rule 2 on the pair's record: `hub_sent
+["designation"]` is confirmed when Airtable shows it, pending while the Hub
+still holds the role, superseded otherwise; `hub_sent["delete"]` is pending
+while the row is still there and the Hub row still gone, confirmed once the
+pair is gone from Program Roles (then the pair retires quietly). A `kept`
+entry (Keep current on a 2-way `assignment_conflict`) stops the next run
+asking about the same decision. A remembered Accept Hub on
+`assignment_conflict` is read as Keep current (Rule 1); on the two new kinds
+it is spent (asked again). A run never writes to Airtable.
 """
 
 from __future__ import annotations
@@ -82,14 +104,27 @@ if TYPE_CHECKING:
     from app.services.airtable_sync.runner import RunContext
 
 ENTITY = "program_role"
+CONFLICT = "assignment_conflict"
+# 2-way only (2-way plan §5.7.1, §5.7.2; 2W-7): Hub-only changes of a synced
+# pair. They hold nothing.
+HUB_CHANGED = "assignment_hub_changed"
+HUB_REMOVED = "assignment_hub_removed"
+HUB_KINDS = (HUB_CHANGED, HUB_REMOVED)
 # Pair-level kinds (v2 §3.5): each holds only its pair.
 PAIR_KINDS = (
-    "assignment_conflict",
+    CONFLICT,
     "assignment_removed",
     "unmapped_designation",
     "duplicate_program_role",
     "missing_program",
+    *HUB_KINDS,
 )
+TWO_WAY = "two_way"
+ACCEPT_HUB = "accept_hub"
+# hub_sent keys on the pair's record (Rule 2, §5.3).
+SENT_DESIGNATION = "designation"
+SENT_DELETE = "delete"
+NO_DESIGNATION = "no_designation_mapped"
 
 LogFn = Callable[..., Any]
 
@@ -261,6 +296,15 @@ class PairWriter:
 
     # ── assignments ─────────────────────────────────────────────────────
 
+    def holds(self, user_id: int | None, role_id: int | None, scope_id: int | None) -> bool:
+        """Whether the person holds this (role, scope) in a row of any source."""
+        if user_id is None or role_id is None or scope_id is None:
+            return False
+        return (
+            self.db.query(RoleAssignmentV2.id).filter_by(user_id=user_id, role_id=role_id, scope_id=scope_id).first()
+            is not None
+        )
+
     def _held(self, user_id: int | None, t: Target) -> RoleAssignmentV2 | None:
         if user_id is None or t.scope_id is None:
             return None
@@ -425,6 +469,26 @@ def load_mapping(db: Session) -> dict[str, tuple[str, int | None]]:
     }
 
 
+def designations_by_role(db: Session) -> dict[int, list[str]]:
+    """Role → Designation (2-way plan §5.7): the mapping read BACKWARDS. Per
+    role, the Designations mapped to it ("role" rows only, never "Don't
+    sync"), as stored, one per normalized spelling, sorted. A role missing
+    here (Admin, User, any unmapped role) has no Designation to send."""
+    out: dict[int, dict[str, str]] = {}
+    for designation, action, role_id in db.query(
+        AirtableDesignationMappingV2.designation, AirtableDesignationMappingV2.action, AirtableDesignationMappingV2.role_id
+    ).order_by(AirtableDesignationMappingV2.id):
+        text = (designation or "").strip()
+        if action != "role" or role_id is None or not text:
+            continue
+        out.setdefault(role_id, {}).setdefault(normalize_designation(text), text)
+    return {r: sorted(d.values(), key=str.casefold) for r, d in out.items()}
+
+
+def designations_for_role(db: Session, role_id: int | None) -> list[str]:
+    return designations_by_role(db).get(role_id, []) if role_id is not None else []
+
+
 # ---------------------------------------------------------
 # The step
 # ---------------------------------------------------------
@@ -440,6 +504,8 @@ class _ProgramRolesStep:
         self.people = People(ctx)
         self.scopes = Scopes(ctx)
         self.mapping = load_mapping(ctx.db)
+        self.designations = designations_by_role(ctx.db)
+        self.two_way = getattr(ctx, "sync_mode", None) == TWO_WAY
 
     def commit(self) -> None:
         self.ctx.commit()
@@ -462,11 +528,16 @@ class _ProgramRolesStep:
         program_name = self.scopes.programs.get(program) or program
         return f"{person} · {program_name}"
 
-    def _raise(self, key: str, kind: str, *, inputs: Any, payload: dict, subject: str, user_id: int | None) -> tuple[str, Any] | None:
+    def _raise(
+        self, key: str, kind: str, *, inputs: Any, payload: dict, subject: str, user_id: int | None, spent: tuple[str, ...] = ()
+    ) -> tuple[str, Any] | None:
         """Raise one pair item. Returns the remembered answer to apply, or
         None when the item holds the pair (opened, refreshed, superseded, or
-        a remembered Skip)."""
-        outcome = self.book.raise_item(key, kind, inputs=inputs, payload=payload, subject=subject, hub_id=user_id)
+        a remembered Skip). `spent`: answers that ask again (2W-7: a
+        remembered Accept Hub on a Hub-only kind, logged `accept_hub_spent`)."""
+        outcome = self.book.raise_item(key, kind, inputs=inputs, payload=payload, subject=subject, hub_id=user_id, spent=spent)
+        if self.book.last_spent is not None:
+            self.writer.log("accept_hub_spent", airtable_record_id=key, hub_id=user_id, subject=subject, field=kind, old_value=self.book.last_spent[0])
         answer = self.book.answer(key, kind) if outcome == "remembered" else None
         return None if answer is None or answer[0] == "skip" else answer
 
@@ -587,7 +658,7 @@ class _ProgramRolesStep:
 
         target = Target(role_id=role_id, scope_id=scope[0], designation=designation, scope_name=scope[1])
         latest["target"] = target.as_base()
-        book.evaluate(key, ("assignment_conflict",))
+        book.evaluate(key, (CONFLICT, *HUB_KINDS))
         try:
             self._three_way(key, uid, target, latest, subject)
         except (IntegrityError, RbacGraphError) as exc:
@@ -603,6 +674,7 @@ class _ProgramRolesStep:
         if base is None:  # first link (A4: adopt or insert)
             writer.apply_target(key, uid, target, latest, log=log, replaced=None)
             return
+        sent = self._pair_sent(key, uid, target, base, row, subject)
         hub = (row.role_id, row.scope_id) if row is not None else None
         a_changed, h_changed = target.pair != base.pair, hub != base.pair
         if not a_changed and not h_changed:
@@ -613,40 +685,168 @@ class _ProgramRolesStep:
             writer.apply_target(key, uid, target, latest, log=log, replaced=row)
             return
         if not a_changed:  # the Hub changed: keep it (M1)
-            self.counts["hub_differs"] += 1
-            writer.log("hub_differs", **log, field="assignment", old_value=writer.describe_target(base), new_value=writer.describe_row(row))
+            self._hub_only(key, uid, target, base, row, latest, subject, sent)
             writer.save_record(key, latest, hub_id=uid)
             return
         if hub == target.pair:  # both changed, to the same pair
             self.counts["unchanged"] += 1
             writer.save_record(key, latest, hub_id=uid, base=target.as_base())
             return
+        payload = {**self._pair_payload(latest, uid, base, target, row), "choices": ["accept_airtable", "keep_current"]}
+        if row is not None and row.scope_id == target.scope_id:
+            # 2-way (§5.7.1): Accept Hub sends the Designation of the Hub's
+            # role. A Hub row on another scope is a moved assignment (2W-8).
+            self._add_designations(payload, row.role_id)
         answer = self._raise(
             key,
-            "assignment_conflict",
+            CONFLICT,
             inputs={"designation": normalize_designation(target.designation), "role_id": target.role_id, "scope_id": target.scope_id},
-            payload={
-                "employee_record_id": latest["employee_record_id"],
-                "program_record_id": latest["program_record_id"],
-                "user_id": uid,
-                "base": writer.describe_target(base),
-                "airtable": writer.describe_target(target),
-                "hub": writer.describe_row(row),
-                "choices": ["accept_airtable", "keep_current"],
-            },
+            payload=payload,
             subject=subject,
             user_id=uid,
         )
         if answer is None:
             self.counts["held"] += 1
-            writer.log("held", **log, new_value=["assignment_conflict"])
+            writer.log("held", **log, new_value=[CONFLICT])
             writer.save_record(key, latest, hub_id=uid)
         elif answer[0] == "accept_airtable":
             writer.apply_target(key, uid, target, latest, log=log, replaced=row)
-        else:  # keep_current: the base moves forward (M3)
+        elif answer[0] in ("keep_current", ACCEPT_HUB):
+            # keep_current: the base moves forward (M3). A remembered Accept
+            # Hub, explicitly (2-way plan §5.4, §9 "Remembered answers"): its
+            # Hub side is Keep current's (Rule 1); a run never calls Airtable.
+            if answer[0] == ACCEPT_HUB:
+                writer.log("accept_hub_not_repeated", **log, field="assignment", old_value=writer.describe_target(target), new_value=writer.describe_row(row))
             self.counts["hub_differs"] += 1
             writer.log("hub_differs", **log, field="assignment", old_value=writer.describe_target(target), new_value=writer.describe_row(row))
             writer.save_record(key, latest, hub_id=uid, base=target.as_base())
+        else:  # an answer this kind never offered: hold, never guess
+            self.counts["held"] += 1
+            writer.log("held", **log, new_value=[CONFLICT])
+            writer.save_record(key, latest, hub_id=uid)
+
+    # ── 2-way: Hub-only changes (2-way plan §5.3, §5.7.1, §5.7.2; 2W-7) ──
+
+    def _pair_payload(self, latest: dict, uid: int | None, base: Target, target: Target, row: RoleAssignmentV2 | None) -> dict:
+        writer = self.writer
+        employee, program = latest["employee_record_id"], latest["program_record_id"]
+        return {
+            "employee_record_id": employee,
+            "program_record_id": program,
+            "user_id": uid,
+            "person_name": self.people.name(employee),
+            "program_name": self.scopes.programs.get(program),
+            "base": writer.describe_target(base),
+            "airtable": writer.describe_target(target),
+            "hub": writer.describe_row(row),
+        }
+
+    def _add_designations(self, payload: dict, role_id: int) -> list[str]:
+        """Role → Designation (§5.7): what Accept Hub may send for the Hub's
+        role. None mapped → no Accept Hub, and the item says why."""
+        designations = list(self.designations.get(role_id, []))
+        payload["designations"] = designations
+        if not designations:
+            payload["reason"] = NO_DESIGNATION
+        return designations
+
+    def _pair_sent(self, key: str, uid: int | None, target: Target, base: Target, row: RoleAssignmentV2 | None, subject: str) -> dict[str, str]:
+        """Rule 2 for this pair (§5.3): what an Accept Hub sent (or a 2-way
+        Keep current kept), against this run's Airtable Designation and the
+        Hub's row. Per key, "pending" (sent, the Hub still holds it, Airtable
+        doesn't show it yet) or "kept" (the same decision still stands).
+        Confirmed, superseded entries are cleared (real runs only: a preview
+        changes nothing). Never calls Airtable."""
+        record = self.writer.records.get(key)
+        sent = record.hub_sent if record is not None and isinstance(record.hub_sent, dict) else {}
+        out: dict[str, str] = {}
+        drop: list[str] = []
+        log = {"airtable_record_id": key, "hub_id": uid, "subject": subject}
+        hub_pair = (row.role_id, row.scope_id) if row is not None else None
+
+        entry = sent.get(SENT_DESIGNATION)
+        if isinstance(entry, dict):
+            if entry.get("kept"):
+                kept = entry.get("value") if isinstance(entry.get("value"), dict) else {}
+                kept_pair = (kept.get("role_id"), kept.get("scope_id"))
+                if hub_pair == kept_pair and target.pair != hub_pair:
+                    out[SENT_DESIGNATION] = "kept"
+                else:
+                    if hub_pair != kept_pair:  # asked again: the Hub changed since
+                        self.writer.log("hub_kept_superseded", **log, field="designation", old_value=kept, new_value=self.writer.describe_row(row))
+                    drop.append(SENT_DESIGNATION)
+            elif normalize_designation(target.designation) == normalize_designation(entry.get("value") or ""):
+                self.counts["airtable_writes_confirmed"] += 1
+                self.writer.log("airtable_write_confirmed", **log, field="designation", old_value=entry.get("airtable_before"), new_value=entry.get("value"))
+                drop.append(SENT_DESIGNATION)
+            elif hub_pair is not None and hub_pair == (entry.get("role_id"), entry.get("scope_id")):
+                out[SENT_DESIGNATION] = "pending"
+            else:
+                self.writer.log("airtable_write_superseded", **log, field="designation", old_value=entry.get("value"), new_value=target.designation)
+                drop.append(SENT_DESIGNATION)
+
+        entry = sent.get(SENT_DELETE)
+        if isinstance(entry, dict):
+            # The pair is in this run, so the row is still in Airtable.
+            gone = row is None and not self.writer.holds(uid, base.role_id, base.scope_id)
+            if gone:
+                out[SENT_DELETE] = "kept" if entry.get("kept") else "pending"
+            else:
+                action = "hub_kept_superseded" if entry.get("kept") else "airtable_write_superseded"
+                self.writer.log(action, **log, field="row", old_value=entry.get("designation"), new_value=self.writer.describe_row(row))
+                drop.append(SENT_DELETE)
+
+        if drop and not self.ctx.dry_run and record is not None:
+            remaining = {k: v for k, v in sent.items() if k not in drop}
+            record.hub_sent = remaining or None
+        return out
+
+    def _hub_only(
+        self, key: str, uid: int | None, target: Target, base: Target, row: RoleAssignmentV2 | None, latest: dict, subject: str, sent: dict[str, str]
+    ) -> None:
+        """`A=B, H≠B`: only the Hub changed. Always the `hub_differs` log row
+        (unless an Accept Hub is still on its way: `airtable_write_pending`);
+        in a 2-way run, also `assignment_hub_changed` (same scope, another
+        role) or `assignment_hub_removed` (the row gone). A different scope
+        (moved, D13) is 2W-8's: counted, never raised here."""
+        writer = self.writer
+        log = {"airtable_record_id": key, "hub_id": uid, "subject": subject}
+        moved = row is not None and row.scope_id != base.scope_id
+        which = None if moved else (SENT_DELETE if row is None else SENT_DESIGNATION)
+        state = sent.get(which) if which else None
+        if state == "pending":
+            self.counts["airtable_writes_pending"] += 1
+            writer.log("airtable_write_pending", **log, field="row" if row is None else "designation", old_value=writer.describe_target(base), new_value=writer.describe_row(row))
+            return
+        self.counts["hub_differs"] += 1
+        writer.log("hub_differs", **log, field="assignment", old_value=writer.describe_target(base), new_value=writer.describe_row(row))
+        if moved:
+            self.counts["hub_assignments_moved"] += 1
+            return
+        if state == "kept":
+            self.counts["assignments_kept"] += 1
+            return
+        if not self.two_way or uid is None:
+            return
+        payload = {**self._pair_payload(latest, uid, base, target, row), "choices": [ACCEPT_HUB, "keep_hub"]}
+        norm = normalize_designation(target.designation)
+        if row is None:
+            if writer.holds(uid, base.role_id, base.scope_id):
+                # Given back by hand (another row): not a removal to send.
+                self.counts["hub_removed_still_held"] += 1
+                return
+            payload["designation"] = target.designation
+            self.counts["hub_assignments_removed"] += 1
+            # Keep in Hub only: remembered by the pair (and Airtable's input).
+            self._raise(key, HUB_REMOVED, inputs={"designation": norm}, payload=payload, subject=subject, user_id=uid, spent=(ACCEPT_HUB,))
+            return
+        self._add_designations(payload, row.role_id)
+        self.counts["hub_assignments_changed"] += 1
+        # Keep in Hub only: remembered by the pair + the Hub role (owner,
+        # 2026-11-23), so a later role change asks again.
+        self._raise(
+            key, HUB_CHANGED, inputs={"designation": norm, "hub_role_id": row.role_id}, payload=payload, subject=subject, user_id=uid, spent=(ACCEPT_HUB,)
+        )
 
     # ── removals ────────────────────────────────────────────────────────
 
@@ -680,6 +880,27 @@ class _ProgramRolesStep:
         else:
             writer.keep_as_manual(key, row, log=log)
 
+    def _gone_sent(self, key: str, record: AirtableSyncRecordV2, uid: int, subject: str) -> None:
+        """Rule 2 for a pair gone from Program Roles: a sent delete is
+        confirmed (`airtable_write_confirmed`; the pair then retires quietly,
+        its Hub row being gone already); anything else sent or kept for the
+        pair is over. Real runs only clear it."""
+        sent = record.hub_sent if isinstance(record.hub_sent, dict) else {}
+        keys = [k for k in (SENT_DESIGNATION, SENT_DELETE) if isinstance(sent.get(k), dict)]
+        if not keys:
+            return
+        log = {"airtable_record_id": key, "hub_id": uid, "subject": subject}
+        entry = sent.get(SENT_DELETE)
+        if isinstance(entry, dict) and not entry.get("kept"):
+            self.counts["airtable_writes_confirmed"] += 1
+            self.writer.log("airtable_write_confirmed", **log, field="row", old_value=entry.get("designation"), new_value="deleted")
+        entry = sent.get(SENT_DESIGNATION)
+        if isinstance(entry, dict) and not entry.get("kept"):
+            self.writer.log("airtable_write_superseded", **log, field="designation", old_value=entry.get("value"), new_value=None)
+        if not self.ctx.dry_run:
+            remaining = {k: v for k, v in sent.items() if k not in keys}
+            record.hub_sent = remaining or None
+
     def detect_removed(self, seen: set[str]) -> None:
         """Recorded pairs (and pairs with open items) gone from Program
         Roles. People out of Users (`user_deleted`), soft-deleted or
@@ -694,9 +915,10 @@ class _ProgramRolesStep:
             record = writer.records.get(key)
             if person.status != "ok" or record is None or record.hub_id is None or record.hub_id != person.user_id:
                 continue
+            uid, subject = person.user_id, self.subject(employee, program)
+            self._gone_sent(key, record, uid, subject)
             if record.base is None and record.managed_assignment_id is None:
                 continue  # retired
-            uid, subject = person.user_id, self.subject(employee, program)
             row = writer.managed_row(key, uid)
             try:
                 if row is None or row.source != SYNC_SOURCE:

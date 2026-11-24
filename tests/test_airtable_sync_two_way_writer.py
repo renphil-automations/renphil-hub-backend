@@ -435,13 +435,15 @@ class LocateTests(WriterTestBase):
     def test_zero_and_two_matches_for_update_and_delete(self):
         writer = self.writer()
         clusters = TableRef(HUB, "tblISsCcfN04d0Z0N")
+        roles = TableRef(HUB, "tblHubRoles000000")
+        # 2W-7 (D30): rows are deleted in the Program Roles copy only.
         for op in ("update", "delete"):
             call = (lambda: writer.update(self.config.clusters, Locator.record_id(REC1), {"name": "x"})) \
-                if op == "update" else (lambda: writer.delete(self.config.clusters, Locator.record_id(REC1)))
+                if op == "update" else (lambda: writer.delete(self.config.program_roles, Locator.pair(REC1, REC2)))
             with self.assertRaises(AirtableSyncError) as ctx:
                 call()
             self.assertEqual(ctx.exception.code, w.AIRTABLE_RECORD_NOT_FOUND)
-            self.sink.answer(clusters, row(ROW1), row(ROW2))
+            self.sink.answer(clusters if op == "update" else roles, row(ROW1), row(ROW2))
             with self.assertRaises(AirtableSyncError) as ctx:
                 call()
             self.assertEqual(ctx.exception.code, w.AIRTABLE_RECORD_AMBIGUOUS)
