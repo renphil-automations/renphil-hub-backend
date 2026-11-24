@@ -632,12 +632,12 @@ class OfferTests(phase6.unittest.TestCase):
 
     def test_hub_change_kinds(self) -> None:
         # 2W-5 adds scope_hub_added, 2W-6 the two cluster-link kinds, 2W-7
-        # the two assignment kinds (one list, notifications.HUB_CHANGE_KINDS).
+        # two assignment kinds, 2W-8 two more (one list, notifications.HUB_CHANGE_KINDS).
         self.assertEqual(
             two_way.HUB_CHANGE_KINDS,
             frozenset({
                 HUB_CHANGED, "scope_hub_added", "cluster_edge_hub_added", "cluster_edge_hub_removed",
-                "assignment_hub_changed", "assignment_hub_removed",
+                "assignment_hub_changed", "assignment_hub_removed", "assignment_hub_added", "assignment_hub_moved",
             }),
         )
 

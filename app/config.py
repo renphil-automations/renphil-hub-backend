@@ -461,6 +461,15 @@ class Settings(BaseSettings):
     AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_EMPLOYEE_RECORD_ID_FIELD: str | None = None
     AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_PROGRAM_RECORD_ID_FIELD: str | None = None
     AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_DESIGNATION_FIELD: str | None = None
+    # Program Roles rows (2-way plan §5.7.5, §5.8 "The bridge", D18; 2W-8). A
+    # new row gets the ORIGINAL person and program ids in these two text
+    # fields (plus Designation) and never the pair key, which the colleague's
+    # automation fills through the link. A moved assignment updates the
+    # program bridge of the existing row (default on); off: a new row, then
+    # the old one is deleted (§5.7.1).
+    AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_EMPLOYEE_BRIDGE_FIELD: str = "Bridge Field to Original Employee Record ID"
+    AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_PROGRAM_BRIDGE_FIELD: str = "Bridge Field to Original Program Record ID"
+    AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_MOVE_BY_UPDATE: bool = True
 
     # ══════════════════════════════════════════════════════════════════
     # Cloudflare R2: headshots copied by the Airtable sync (plan v2 §7)

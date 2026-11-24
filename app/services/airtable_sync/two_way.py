@@ -62,6 +62,7 @@ from app.services.airtable_sync.airtable_writer import (
     LocatedRow,
     Locator,
     WriteConfig,
+    WriteResult,
     WriteTarget,
     build_write_config,
 )
@@ -84,14 +85,23 @@ from app.services.airtable_sync.scopes_step import (
     name_key,
 )
 from app.services.airtable_sync.program_roles_step import (
+    ASSIGNMENT_HUB,
     CONFLICT as ASSIGNMENT_CONFLICT,
     ENTITY as PAIR_ENTITY,
+    HUB_ADDED as ASSIGNMENT_HUB_ADDED,
     HUB_CHANGED as ASSIGNMENT_HUB_CHANGED,
+    HUB_MOVED as ASSIGNMENT_HUB_MOVED,
     HUB_REMOVED as ASSIGNMENT_HUB_REMOVED,
     NO_DESIGNATION,
+    REMOVED as ASSIGNMENT_REMOVED,
+    SENT_BRIDGE,
     SENT_DELETE,
     SENT_DESIGNATION,
+    SENT_MOVE,
+    SENT_ROW,
     designations_for_role,
+    load_sent_rows,
+    pair_key,
     split_key,
 )
 from app.services.airtable_sync.settings_service import SETTINGS_ROW_ID, AirtableSyncError, normalize_designation
@@ -113,9 +123,12 @@ HUB_CHANGE_KINDS = notifications.HUB_CHANGE_KINDS  # one list (notes count them 
 SCOPE_ENTITIES = ("cluster", "program")
 # Assignments (2W-7, §5.7.1, §5.7.2): on the pair. Accept Hub writes the
 # row's Designation, or deletes the row when the Hub row is gone.
-ASSIGNMENT_KINDS = frozenset({ASSIGNMENT_CONFLICT, ASSIGNMENT_HUB_CHANGED, ASSIGNMENT_HUB_REMOVED})
+# 2W-8: or moves it, when the Hub row is on another program.
+ASSIGNMENT_KINDS = frozenset({ASSIGNMENT_CONFLICT, ASSIGNMENT_HUB_CHANGED, ASSIGNMENT_HUB_REMOVED, ASSIGNMENT_HUB_MOVED})
 OP_DESIGNATION = "designation"
 OP_DELETE = "delete"
+OP_CREATE = "create"  # 2W-8
+OP_MOVE = "move"  # 2W-8
 
 # HR fields Accept Hub never sends (§5.5): the headshot is compared by
 # attachment id (an upload makes a new one), `is_fellow` is derived and has no
@@ -175,6 +188,11 @@ def offers_accept_hub(item: AirtableSyncItemV2) -> bool:
     if item.kind in LINK_KINDS:  # 2W-6, §5.6.4: on the program, field = the cluster
         payload = item.payload or {}
         return item.entity == "program" and bool(item.field) and payload.get("program_scope_id") is not None
+    if item.kind == ASSIGNMENT_HUB_ADDED:  # 2W-8, §5.7.3: on the pair
+        return item.entity == PAIR_ENTITY and bool((item.payload or {}).get("assignments"))
+    if item.kind == ASSIGNMENT_REMOVED:  # 2W-8, §5.7.4: "put it back", never for Don't sync
+        payload = item.payload or {}
+        return item.entity == PAIR_ENTITY and payload.get("reason") == "gone" and bool(payload.get("designations"))
     if item.kind in ASSIGNMENT_KINDS:  # 2W-7, §5.7: on the pair
         return item.entity == PAIR_ENTITY and assignment_op(item) is not None
     field = hr_field_of(item)
@@ -190,8 +208,10 @@ def assignment_op(item: AirtableSyncItemV2) -> str | None:
     isn't offered: `delete` the Airtable row when the Hub row is gone
     (`assignment_hub_removed`, an `assignment_conflict` with no Hub row);
     `designation` (write the Hub role's Designation) when the Hub row is on
-    the pair's scope and at least one Designation is mapped to its role. A
-    Hub row on another scope is a moved assignment (2W-8): not offered."""
+    the pair's scope and at least one Designation is mapped to its role;
+    `move` (2W-8, D13) when the step found the Hub row on another program
+    the row can be moved to (`payload.move`). Any other Hub row on another
+    scope: not offered."""
     payload = item.payload or {}
     airtable = payload.get("airtable")
     if item.kind not in ASSIGNMENT_KINDS or not isinstance(airtable, dict):
@@ -199,8 +219,10 @@ def assignment_op(item: AirtableSyncItemV2) -> str | None:
     hub = payload.get("hub")
     if item.kind == ASSIGNMENT_HUB_REMOVED or (item.kind == ASSIGNMENT_CONFLICT and hub is None):
         return OP_DELETE
-    if not isinstance(hub, dict) or hub.get("scope_id") is None or hub.get("scope_id") != airtable.get("scope_id"):
+    if not isinstance(hub, dict) or hub.get("scope_id") is None:
         return None
+    if hub["scope_id"] != airtable.get("scope_id"):
+        return OP_MOVE if isinstance(payload.get("move"), dict) and payload.get("designations") else None
     return OP_DESIGNATION if payload.get("designations") else None
 
 
@@ -995,6 +1017,8 @@ def accept_hub_assignment(
     if item.kind not in ASSIGNMENT_KINDS or not offers_accept_hub(item):
         raise AirtableSyncError("invalid_choice", "Accept Hub is not offered for this item.")
     op = assignment_op(item)
+    if op == OP_MOVE:
+        return accept_hub_assignment_move(db, item, data, settings=settings, log=log, actor_email=actor_email)
     payload = item.payload or {}
     rid = item.airtable_record_id
     employee, program = split_key(rid)
@@ -1097,9 +1121,438 @@ def accept_hub_assignment(
     return out
 
 
+# ---------------------------------------------------------
+# New Program Roles rows (2W-8, §5.7.3, §5.7.5, §5.19)
+# ---------------------------------------------------------
+
+
+def program_scope_id(db: Session, program_rid: str) -> int | None:
+    """The scope a program Record ID stands for now: its C2 alias's cluster
+    scope, else the scope linked to it (program_roles_step.Scopes.resolve,
+    read from the database)."""
+    record = db.query(AirtableSyncRecordV2).filter_by(entity="program", airtable_record_id=program_rid).one_or_none()
+    base = record.base if record is not None and isinstance(record.base, dict) else {}
+    rid = (base.get("cluster_record_id") if base.get("is_cluster") else None) or program_rid
+    found = db.query(ScopeV2.id).filter(ScopeV2.airtable_record_id == rid).one_or_none()
+    return found[0] if found is not None else None
+
+
+def _pair_user(db: Session, employee: str, item: AirtableSyncItemV2) -> UserV2:
+    """The pair's person: linked, live, the item's own; else `item_stale`."""
+    user = db.query(UserV2).filter(UserV2.airtable_record_id == employee).one_or_none()
+    if user is None or user.is_deleted or (item.hub_id is not None and item.hub_id != user.id):
+        raise _stale("Hub user", side="hub")
+    return user
+
+
+def _refuse_if_sent(db: Session, key: str, assignment_id: int | None) -> None:
+    """A row for the pair, or for this assignment, was already sent and is
+    still on its way: `item_stale` (the next run reads it as pending)."""
+    for t in load_sent_rows(db):
+        if t.key == key or (assignment_id is not None and t.assignment_id == assignment_id):
+            raise _stale("Hub assignment", side="hub", field="assignment", reason="already_sent")
+
+
+def pick_assignment(assignments: list[dict], data: dict) -> dict:
+    """The hand-made assignment to send: the only one, else
+    `data.assignment_id` (409 `pick_needed` without it, `invalid_data` for
+    any other value)."""
+    asked = data.get("assignment_id")
+    if asked is not None:
+        for a in assignments:
+            if not isinstance(asked, bool) and a.get("assignment_id") == asked:
+                return a
+        raise AirtableSyncError(
+            "invalid_data", "Pick one of the listed assignments (data.assignment_id).",
+            assignments=[a.get("assignment_id") for a in assignments],
+        )
+    if len(assignments) == 1:
+        return assignments[0]
+    raise AirtableSyncError(
+        "pick_needed",
+        "The person holds several hand-made roles on this program, and Airtable holds one Designation per person and "
+        "program: pick the one to send (data.assignment_id).",
+        assignments=[a.get("assignment_id") for a in assignments],
+    )
+
+
+def _row_entry(result: Any, writer: AirtableWriter, *, key: str, user_id: int, assignment: RoleAssignmentV2, designation: str,
+               item: AirtableSyncItemV2, actor_email: str | None) -> dict:
+    """The `hub_sent["row"]` entry of a created (or simulated) row."""
+    target = writer.config.program_roles
+    return {
+        "key": key,
+        "user_id": user_id,
+        "assignment_id": assignment.id,
+        "role_id": assignment.role_id,
+        "scope_id": assignment.scope_id,
+        "designation": designation,
+        "program_bridge": split_key(key)[1],
+        "sent": dict(result.sent),
+        "simulated": result.simulated,
+        "at": _utc_now().isoformat(),
+        "by": actor_email,
+        "item_id": item.id,
+        "table": target.name,
+        "row_id": result.row_id,
+    }
+
+
+def _log_created(log: LogFn, writer: AirtableWriter, result: Any, common: dict) -> None:
+    log(
+        "airtable_written" if result.written else "airtable_write_simulated",
+        **common,
+        old_value=None,
+        new_value={"table": writer.config.program_roles.label, "row_id": result.row_id, "sent": dict(result.sent), "created": True},
+    )
+
+
+def accept_hub_assignment_added(
+    db: Session,
+    item: AirtableSyncItemV2,
+    data: dict,
+    *,
+    settings: Any,
+    log: LogFn,
+    actor_email: str | None,
+) -> dict:
+    """Accept Hub on `assignment_hub_added` (§5.7.3, §5.7.5): create the
+    pair's Program Roles row in the copy. Raises AirtableSyncError (409, the
+    router rolls back) for every refusal and writer error.
+
+      1. the picks, before any Airtable call: the assignment
+         (`pick_assignment`), then the Designation (`pick_designation`)
+      2. fresh Hub state: the person linked and live; the assignment still
+         theirs, hand-made, with the item's role and scope; its scope still
+         the program's; nothing on its way for it, else `item_stale`
+      3. `create_program_role` (the two bridges and the Designation; refused
+         when a row has the pair, in the pair key or in the bridges)
+      4. `hub_sent["row"]` with the copy row id on the assignment's `hub:`
+         record, the log row
+    The assignment stays hand-made (Rule 1): a run adopts it once the row's
+    pair key is there."""
+    if item.kind != ASSIGNMENT_HUB_ADDED or not offers_accept_hub(item):
+        raise AirtableSyncError("invalid_choice", "Accept Hub is not offered for this item.")
+    rid = item.airtable_record_id
+    employee, program = split_key(rid)
+    shown = pick_assignment((item.payload or {})["assignments"], data)
+
+    user = _pair_user(db, employee, item)
+    row = db.get(RoleAssignmentV2, shown.get("assignment_id"))
+    if (
+        row is None
+        or row.user_id != user.id
+        or row.source != "manual"
+        or (row.role_id, row.scope_id) != (shown.get("role_id"), shown.get("scope_id"))
+    ):
+        raise _stale("Hub assignment", side="hub", field="assignment")
+    if program_scope_id(db, program) != row.scope_id:
+        raise _stale("program", side="hub")
+    _refuse_if_sent(db, rid, row.id)
+    designation = pick_designation(designations_for_role(db, row.role_id), data)
+
+    writer = make_writer(settings)
+    result = writer.create_program_role(employee, program, designation)
+
+    record = hub_record(db, ASSIGNMENT_HUB, row.id, create=True)
+    remember_sent(
+        record, SENT_ROW,
+        _row_entry(result, writer, key=rid, user_id=user.id, assignment=row, designation=designation, item=item, actor_email=actor_email),
+    )
+    _log_created(log, writer, result, {"airtable_record_id": rid, "hub_id": user.id, "subject": item.subject, "field": SENT_ROW})
+    return {
+        "field": SENT_ROW, "op": OP_CREATE, "sent": designation, "write": result.status, "row_id": result.row_id,
+        "created": True, "assignment_id": row.id, "table": writer.config.program_roles.label, "fields": dict(result.sent),
+    }
+
+
+def _pair_record(db: Session, key: str, user: UserV2) -> AirtableSyncRecordV2:
+    """The pair's own record, still the person's and still agreed."""
+    record = db.query(AirtableSyncRecordV2).filter_by(entity=PAIR_ENTITY, airtable_record_id=key).one_or_none()
+    if record is None or record.hub_id != user.id or not isinstance(record.base, dict):
+        raise _stale("sync record", side="hub")
+    return record
+
+
+def _managed(db: Session, record: AirtableSyncRecordV2, shown: Any) -> RoleAssignmentV2:
+    """The pair's managed row, still the sync's and still what the item
+    showed (id, role, scope)."""
+    row = db.get(RoleAssignmentV2, record.managed_assignment_id) if record.managed_assignment_id is not None else None
+    shown = shown if isinstance(shown, dict) else {}
+    if row is None or row.user_id != record.hub_id or (row.id, row.role_id, row.scope_id) != (
+        shown.get("assignment_id"), shown.get("role_id"), shown.get("scope_id")
+    ):
+        raise _stale("Hub assignment", side="hub", field="assignment")
+    return row
+
+
+def accept_hub_put_back(
+    db: Session,
+    item: AirtableSyncItemV2,
+    data: dict,
+    *,
+    settings: Any,
+    log: LogFn,
+    actor_email: str | None,
+) -> dict:
+    """Accept Hub on `assignment_removed`, reason `gone` (§5.7.4): the row is
+    created again, with the Designation the pair had, or the one for the
+    row's current role when an admin changed it (`pick_designation`).
+
+    Fresh Hub state: the person linked and live, the pair's record theirs
+    and agreed, the managed row still the sync's and the item's, still on the
+    program, nothing on its way, else `item_stale`. The picks come before any
+    Airtable call. Hub-side nothing changes: the record is kept with
+    `hub_sent["row"]`, so the pair waits (step `_put_back_pending`) and reads
+    as unchanged once the row is there."""
+    if item.kind != ASSIGNMENT_REMOVED or not offers_accept_hub(item):
+        raise AirtableSyncError("invalid_choice", "Accept Hub is not offered for this item.")
+    rid = item.airtable_record_id
+    employee, program = split_key(rid)
+    user = _pair_user(db, employee, item)
+    record = _pair_record(db, rid, user)
+    row = _managed(db, record, (item.payload or {}).get("assignment"))
+    if row.source != "airtable_sync" or row.scope_id != record.base.get("scope_id") or program_scope_id(db, program) != row.scope_id:
+        raise _stale("Hub assignment", side="hub", field="assignment")
+    _refuse_if_sent(db, rid, row.id)
+    if row.role_id == record.base.get("role_id") and record.base.get("designation"):
+        designations = [record.base["designation"]]
+    else:
+        designations = designations_for_role(db, row.role_id)
+    designation = pick_designation(designations, data)
+
+    writer = make_writer(settings)
+    result = writer.create_program_role(employee, program, designation)
+
+    forget_sent(record, SENT_DESIGNATION, SENT_DELETE)
+    remember_sent(
+        record, SENT_ROW,
+        _row_entry(result, writer, key=rid, user_id=user.id, assignment=row, designation=designation, item=item, actor_email=actor_email),
+    )
+    _log_created(log, writer, result, {"airtable_record_id": rid, "hub_id": user.id, "subject": item.subject, "field": SENT_ROW})
+    return {
+        "field": SENT_ROW, "op": OP_CREATE, "sent": designation, "write": result.status, "row_id": result.row_id,
+        "created": True, "put_back": True, "assignment_id": row.id, "table": writer.config.program_roles.label,
+        "fields": dict(result.sent),
+    }
+
+
+# ---------------------------------------------------------
+# A moved assignment (2W-8, §5.7.1, D13)
+# ---------------------------------------------------------
+
+
+def _bridge_refusal(now: Any) -> AirtableSyncError:
+    return AirtableSyncError(
+        "item_stale",
+        "The row's program bridge in Airtable holds something the Hub did not send last: an earlier move is still on "
+        "its way, or someone else wrote it. The next run re-checks.",
+        side="airtable", reason="bridge_in_use", field="program", now=now,
+    )
+
+
+def accept_hub_assignment_move(
+    db: Session,
+    item: AirtableSyncItemV2,
+    data: dict,
+    *,
+    settings: Any,
+    log: LogFn,
+    actor_email: str | None,
+) -> dict:
+    """Accept Hub on a moved assignment (`assignment_hub_moved`, or an
+    `assignment_conflict` whose Hub row is on another program): one confirmed
+    click (`data.confirm_move`, else 409 `confirm_needed` naming both
+    programs).
+
+      1. the Designation pick (only when the role changed too) and the
+         confirmation, before any Airtable call
+      2. fresh Hub state: person, record, the managed row (id, role, scope),
+         its scope still the new program's, nothing on its way, else
+         `item_stale` (`side: "hub"`)
+      3. path A, `…_MOVE_BY_UPDATE` on (the default): the old pair's ONE row;
+         its program bridge empty (or exactly what the Hub last sent, or is
+         about to send), its Designation the item's, no row for the new pair
+         (pair key or bridges). ONE update: the program bridge, plus the
+         Designation when the role changed
+         path B, off: create the new pair's row (or find it, after an
+         earlier click whose delete failed: by the pair, by the bridges, or
+         by the row id it recorded), THEN delete the old row. A failed delete
+         rolls the answer back but keeps the created row's id
+         (`after_rollback`), so a retry never makes a second one
+      4. Hub side: the row becomes manual (Rule 1) until a run adopts it
+         from the new pair (`hub_sent["row"]` on its `hub:` record, with
+         `from_key`); the OLD pair's record keeps its base and gets
+         `hub_sent["move"]`, so a run that still shows the old row doesn't
+         give the old assignment back"""
+    if assignment_op(item) != OP_MOVE or not offers_accept_hub(item):
+        raise AirtableSyncError("invalid_choice", "Accept Hub is not offered for this item.")
+    payload = item.payload or {}
+    old_key = item.airtable_record_id
+    employee, old_program = split_key(old_key)
+    shown = payload["airtable"]
+    shown_designation = shown.get("designation") or ""
+    new_program = payload["move"].get("program_record_id") or ""
+    new_key = pair_key(employee, new_program)
+
+    # ── 2. fresh Hub state ───────────────────────────────────────────────
+    user = _pair_user(db, employee, item)
+    record = _pair_record(db, old_key, user)
+    row = _managed(db, record, payload.get("hub"))
+    if row.source != "airtable_sync" or program_scope_id(db, new_program) != row.scope_id:
+        raise _stale("Hub assignment", side="hub", field="assignment")
+    half_done = None
+    for t in load_sent_rows(db):
+        if t.assignment_id == row.id and t.entry.get("partial") and t.key == new_key:
+            half_done = t.entry
+        elif t.assignment_id == row.id or t.key == new_key:
+            raise _stale("Hub assignment", side="hub", field="assignment", reason="already_sent")
+
+    # ── 1. the pick and the confirmation ─────────────────────────────────
+    mapped = designations_for_role(db, row.role_id)
+    role_changed = row.role_id != shown.get("role_id")
+    designation = pick_designation(mapped if role_changed or not mapped else [shown_designation], data)
+    if not data.get("confirm_move"):
+        raise AirtableSyncError(
+            "confirm_needed",
+            "Accept Hub moves this row to another program in Airtable's Program Roles table. Confirm to move it.",
+            op=OP_MOVE,
+            from_program=payload.get("program_name"),
+            to_program=payload["move"].get("program_name"),
+        )
+
+    # ── 3. Airtable ──────────────────────────────────────────────────────
+    writer = make_writer(settings)
+    target = writer.config.program_roles
+    target.require("employee_record_id", "program_record_id", "designation", "employee_bridge", "program_bridge")
+    common = {"airtable_record_id": old_key, "hub_id": user.id, "subject": item.subject, "field": SENT_MOVE}
+
+    def entry_of(result: Any, **extra: Any) -> dict:
+        return {
+            **_row_entry(result, writer, key=new_key, user_id=user.id, assignment=row, designation=designation, item=item, actor_email=actor_email),
+            "op": OP_MOVE, "from_key": old_key, **extra,
+        }
+
+    def check_designation(old_row: LocatedRow) -> str:
+        live = _designation_text(old_row.value(target, "designation"))
+        if normalize_designation(live) != normalize_designation(shown_designation):
+            raise _stale("Airtable Designation", field="designation", shown=shown_designation, now=live, side="airtable")
+        return live
+
+    old_row_id: str | None
+    if writer.config.move_by_update and half_done is None:
+        old_row = writer.locate(target, Locator.pair(employee, old_program))
+        check_designation(old_row)
+        bridge_now = normalize.text(old_row.value(target, "program_bridge"))
+        last_sent = ((record.hub_sent or {}).get(SENT_BRIDGE) or {}).get("text")
+        _name, bridge_text = writer.bridge_cell(target, "program_bridge", [new_program])
+        if bridge_now is not None and bridge_now not in (last_sent, bridge_text):
+            raise _bridge_refusal(bridge_now)
+        for locator in (Locator.pair(employee, new_program), Locator.bridge_pair(employee, new_program)):
+            writer.require_absent(target, locator)
+        values: dict[str, Any] = {"program_bridge": bridge_text}
+        if role_changed:
+            values["designation"] = designation
+        result = writer.update_located(target, old_row, values)
+        entry = entry_of(result)
+        old_row_id = old_row.row_id
+        created = deleted = False
+        log(
+            "airtable_written" if result.written else "airtable_write_simulated",
+            **common,
+            old_value=dict(old_row.fields),
+            new_value={"table": target.label, "row_id": old_row.row_id, "sent": dict(result.sent), "to": new_key},
+        )
+        remember_sent(record, SENT_BRIDGE, {"text": bridge_text, "at": entry["at"], "simulated": result.simulated})
+        write = result.status
+    else:
+        # Path B: every check first, then create, then delete.
+        old_rows = writer.find(target, Locator.pair(employee, old_program))
+        if len(old_rows) > 1:
+            writer.locate(target, Locator.pair(employee, old_program))  # raises airtable_record_ambiguous
+        old_row = old_rows[0] if old_rows else None
+        if old_row is not None:
+            check_designation(old_row)
+        there = {
+            r.row_id
+            for locator in (Locator.pair(employee, new_program), Locator.bridge_pair(employee, new_program))
+            for r in writer.find(target, locator)
+        }
+        if half_done is not None and half_done.get("row_id"):
+            there.add(half_done["row_id"])
+        if len(there) > 1:
+            raise AirtableSyncError(
+                "airtable_record_ambiguous",
+                f"{len(there)} rows in the Airtable {target.label} table are this person on the new program.",
+                target=target.name, row_ids=sorted(there),
+            )
+        if old_row is None and not there:
+            writer.locate(target, Locator.pair(employee, old_program))  # raises airtable_record_not_found
+        created = not there
+        if created:
+            result = writer.create_program_role(employee, new_program, designation)
+            entry = entry_of(result)
+            _log_created(log, writer, result, common)
+        else:
+            entry = entry_of(
+                WriteResult("create", target.name, next(iter(there)), None, {}, WRITTEN if target.live else SIMULATED), found=True
+            )
+        deleted = old_row is not None
+        old_row_id = old_row.row_id if old_row is not None else None
+        if old_row is not None:
+            try:
+                gone = writer.delete_located(target, old_row)
+            except AirtableSyncError as exc:
+                if entry["row_id"] and not entry["simulated"]:
+                    half = {**entry, "partial": True}
+                    assignment_id = row.id
+
+                    def keep_row_id(session: Session) -> None:
+                        remember_sent(hub_record(session, ASSIGNMENT_HUB, assignment_id, create=True), SENT_ROW, half)
+
+                    failed = AirtableSyncError(
+                        "move_delete_failed",
+                        f"The new row is in Airtable, but deleting the old one failed: {exc.message} Answer again to "
+                        "retry: the new row is not created again.",
+                        cause=exc.code, row_id=entry["row_id"],
+                        **{k: v for k, v in exc.details.items() if k == "status"},
+                    )
+                    failed.after_rollback = keep_row_id
+                    raise failed from exc
+                raise
+            log(
+                "airtable_written" if gone.written else "airtable_write_simulated",
+                **common,
+                old_value=dict(old_row.fields),
+                new_value={"table": target.label, "row_id": old_row.row_id, "sent": {}, "deleted": True},
+            )
+        write = WRITTEN if target.live else SIMULATED
+
+    # ── 4. Hub side (Rule 1) and Rule 2 ──────────────────────────────────
+    row.source = "manual"
+    record.managed_assignment_id = None
+    forget_sent(record, SENT_DESIGNATION, SENT_DELETE)
+    remember_sent(record, SENT_MOVE, {
+        "to_key": new_key, "assignment_id": row.id, "role_id": row.role_id, "scope_id": row.scope_id,
+        "row_id": old_row_id, "simulated": bool(entry["simulated"]), "by_update": not (created or deleted or entry.get("found")),
+        "at": entry["at"], "by": actor_email, "item_id": item.id,
+    })
+    remember_sent(hub_record(db, ASSIGNMENT_HUB, row.id, create=True), SENT_ROW, entry)
+    return {
+        "field": SENT_MOVE, "op": OP_MOVE, "sent": designation if (role_changed or created) else None, "write": write,
+        "row_id": entry["row_id"], "table": target.label, "created": created, "deleted": deleted,
+        "to_program": payload["move"].get("program_name"), "assignment_id": row.id, "confirm_move": True,
+    }
+
+
 __all__ = [
     "ACCEPT_HUB",
     "ASSIGNMENT_KINDS",
+    "accept_hub_assignment_added",
+    "accept_hub_assignment_move",
+    "accept_hub_put_back",
+    "pick_assignment",
+    "program_scope_id",
     "accept_hub_assignment",
     "assignment_op",
     "pick_designation",

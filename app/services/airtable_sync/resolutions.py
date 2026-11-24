@@ -116,6 +116,10 @@ CHOICES: dict[str, tuple[str, ...]] = {
     # 2-way only (2-way plan §5.7.1, §5.7.2; 2W-7): Accept Hub added at read time, first.
     "assignment_hub_changed": ("keep_hub",),
     "assignment_hub_removed": ("keep_hub",),
+    "assignment_hub_added": ("keep_hub",),  # §5.7.3 (2W-8), the same
+    "assignment_hub_moved": ("keep_hub",),  # §5.7.1, D13 (2W-8), the same
+    # 2-way adds Accept Hub at read time, LAST ("put it back", reason `gone`
+    # only, 2W-8).
     "assignment_removed": ("remove", "keep"),
     "unmapped_designation": ("skip",),
     "field_conflict": ("accept_airtable", "keep_current"),
@@ -843,23 +847,60 @@ def _accept_hub_assignment(res: _Res) -> dict:
         log=lambda action, **kw: res.log(res.item.entity, action, **kw),
         actor_email=res.log.actor_email,
     )
-    res.data = sent
-    return {k: sent.get(k) for k in ("write", "row_id", "op", "sent", "table", "deleted") if k in sent}
+    return _sent_row_outcome(res, sent)
 
 
 def _assignment_hub_changed(res: _Res) -> dict:
-    """`assignment_hub_changed` / `assignment_hub_removed` (2-way plan §5.7.1,
-    §5.7.2). Keep in Hub only is today's behaviour, remembered by the
-    fingerprint (the pair, plus the Hub role for a change). Accept Hub
-    writes the Designation or deletes the row; the base stays as it was
-    (Rule 1: nothing is agreed at the click)."""
+    """`assignment_hub_changed` / `assignment_hub_removed` /
+    `assignment_hub_moved` (2-way plan §5.7.1, §5.7.2). Keep in Hub only is
+    today's behaviour, remembered by the fingerprint. Accept Hub writes the
+    Designation, deletes the row or moves it; the base stays as it was (Rule
+    1: nothing is agreed at the click)."""
     if res.choice == "keep_hub":
         return {"applied": True}
     return {"applied": True, "airtable": _accept_hub_assignment(res)}
 
 
+def _sent_row_outcome(res: _Res, sent: dict) -> dict:
+    """The outcome's `airtable` part of a click that created (or moved) a row."""
+    res.data = sent
+    keys = ("write", "row_id", "op", "sent", "table", "created", "deleted", "put_back", "to_program")
+    return {k: sent.get(k) for k in keys if k in sent}
+
+
+def _assignment_hub_added(res: _Res) -> dict:
+    """An assignment made by hand in the Hub (2-way plan §5.7.3, 2W-8). Keep
+    in Hub only is remembered by the fingerprint (the assignments' ids and
+    roles). Accept Hub creates the Program Roles row now; the assignment
+    stays hand-made (Rule 1) until a run reads the row's pair key."""
+    if res.choice == "keep_hub":
+        return {"applied": True}
+    sent = two_way_service.accept_hub_assignment_added(
+        res.db,
+        res.item,
+        res.data,
+        settings=get_settings(),
+        log=lambda action, **kw: res.log(res.item.entity, action, **kw),
+        actor_email=res.log.actor_email,
+    )
+    return {"applied": True, "airtable": _sent_row_outcome(res, sent)}
+
+
 def _assignment_removed(res: _Res) -> dict:
     record = res.record()
+    if res.choice == two_way_service.ACCEPT_HUB:
+        # 2W-8 ("put it back", §5.7.4): the row is created again now, at the
+        # click. Hub-side nothing changes (the record and the managed row
+        # stay); the pair waits for the row.
+        sent = two_way_service.accept_hub_put_back(
+            res.db,
+            res.item,
+            res.data,
+            settings=get_settings(),
+            log=lambda action, **kw: res.log(res.item.entity, action, **kw),
+            actor_email=res.log.actor_email,
+        )
+        return {"applied": True, "airtable": _sent_row_outcome(res, sent)}
     user, waiting = _pair_person(res, record)
     if user is None:
         return {"applied": False, "waiting_on": waiting}
@@ -873,6 +914,9 @@ def _assignment_removed(res: _Res) -> dict:
         writer.remove(res.rid, row, log=log)  # last-admin guard → 409
     else:
         writer.keep_as_manual(res.rid, row, log=log)
+        if res.two_way and (res.item.payload or {}).get("reason") == "gone":
+            # Not an addition (§5.7.3): the 2-way scan skips the pair.
+            writer.mark_kept(res.rid, by=res.log.actor_email)
     return {"applied": True, "assignment_id": row.id}
 
 
@@ -898,6 +942,8 @@ APPLIERS = {
     "assignment_conflict": _assignment_conflict,
     "assignment_hub_changed": _assignment_hub_changed,
     "assignment_hub_removed": _assignment_hub_changed,
+    "assignment_hub_added": _assignment_hub_added,
+    "assignment_hub_moved": _assignment_hub_changed,
     "assignment_removed": _assignment_removed,
     "unmapped_designation": _unmapped_designation,
     "field_conflict": _field_conflict,

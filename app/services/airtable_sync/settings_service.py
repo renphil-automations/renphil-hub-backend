@@ -11,7 +11,7 @@ Flushes, never commits; the router owns the transaction.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, time, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -43,6 +43,10 @@ class AirtableSyncError(Exception):
         self.code = code
         self.message = message
         self.details = details
+        # What must be kept although the answer is rolled back: a fact about
+        # Airtable (2W-8: the row a move created before its delete failed).
+        # The router calls it after its rollback and commits.
+        self.after_rollback: Callable[[Session], None] | None = None
 
 
 def _utc_now() -> datetime:

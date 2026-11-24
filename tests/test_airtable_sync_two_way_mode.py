@@ -518,6 +518,12 @@ class SameRunInBothModesTests(unittest.TestCase):
         modes), and that run's note counts it as "1 Hub changes"."""
         one = self._run_in("one_way")
         two = self._run_in("two_way")
+        # 2W-8 (§5.7.3): a 2-way run also counts the hand-made assignments it
+        # can't list (here the admin's own, on All Scopes). Only a count.
+        for _t, _s, summary, _log_rows in two["runs"]:
+            self.assertEqual(summary["steps"]["program_roles"].pop("hub_assignments_not_listable"), 1)
+        for _t, _s, summary, _log_rows in one["runs"]:
+            self.assertNotIn("hub_assignments_not_listable", summary["steps"]["program_roles"])
         self.assertTrue(one["runs"][1][3], "the first real run should log changes")
         self.assertEqual(two["runs"][:2], one["runs"][:2])
         (t1, s1, sum1, log1), (t2, s2, sum2, log2) = one["runs"][2], two["runs"][2]

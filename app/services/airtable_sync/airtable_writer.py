@@ -259,6 +259,15 @@ BRIDGE_SEPARATOR_SETTING = "AIRTABLE_SYNC_WRITE_BRIDGE_SEPARATOR"
 DEFAULT_BRIDGE_SEPARATOR = ","  # until F16 says "," or ", "
 BRIDGE_CLEAR_SETTING = "AIRTABLE_SYNC_WRITE_BRIDGE_CLEAR_VALUE"
 DEFAULT_BRIDGE_CLEAR_VALUE = "none"  # "empty", "none" or "null" (F17)
+# Program Roles rows (2-way plan §5.7.5, §5.8; 2W-8): the two bridges a new
+# row is written with (ONE original id each), and whether a moved assignment
+# updates the existing row's program bridge (default) or is a new row plus a
+# delete (§5.7.1).
+EMPLOYEE_BRIDGE_SETTING = "AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_EMPLOYEE_BRIDGE_FIELD"
+DEFAULT_EMPLOYEE_BRIDGE_FIELD = "Bridge Field to Original Employee Record ID"
+PROGRAM_BRIDGE_SETTING = "AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_PROGRAM_BRIDGE_FIELD"
+DEFAULT_PROGRAM_BRIDGE_FIELD = "Bridge Field to Original Program Record ID"
+MOVE_BY_UPDATE_SETTING = "AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_MOVE_BY_UPDATE"
 # A bridge cell must be plain text (the automation reads text).
 BRIDGE_TEXT_TYPES = frozenset({"singleLineText", "multilineText"})
 
@@ -330,6 +339,8 @@ class WriteConfig:
     # (2W-6, §5.8 "The bridge", D27).
     bridge_separator: str = DEFAULT_BRIDGE_SEPARATOR
     bridge_clear_value: str = DEFAULT_BRIDGE_CLEAR_VALUE
+    # A moved assignment: one update of the program bridge, else create + delete (2W-8).
+    move_by_update: bool = True
 
     def targets(self) -> tuple[WriteTarget, ...]:
         return (self.clusters, self.programs, self.users, self.program_roles)
@@ -381,6 +392,15 @@ def bridge_separator(settings: Any) -> str:
     if value is None or not str(value).strip():
         return DEFAULT_BRIDGE_SEPARATOR
     return str(value)
+
+
+def move_by_update(settings: Any) -> bool:
+    """Whether a moved assignment updates the row's program bridge (the
+    default, unset or blank included) or is a new row plus a delete."""
+    value = getattr(settings, MOVE_BY_UPDATE_SETTING, None)
+    if value is None or not str(value).strip():
+        return True
+    return _switch(settings, MOVE_BY_UPDATE_SETTING)
 
 
 def write_modes(settings: Any) -> dict[str, str]:
@@ -556,7 +576,11 @@ def build_write_config(settings: Any) -> WriteConfig:
                 "AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_DESIGNATION_FIELD",
                 "AIRTABLE_SYNC_PROGRAM_ROLES_DESIGNATION_FIELD",
             ),
+            # 2W-8 (§5.7.5): what a new row (or a move) writes instead of the pair key.
+            "employee_bridge": (EMPLOYEE_BRIDGE_SETTING,),
+            "program_bridge": (PROGRAM_BRIDGE_SETTING,),
         },
+        defaults={"employee_bridge": DEFAULT_EMPLOYEE_BRIDGE_FIELD, "program_bridge": DEFAULT_PROGRAM_BRIDGE_FIELD},
     )
     api_key, _ = _first(settings, "AIRTABLE_SYNC_WRITE_API_KEY", "AIRTABLE_API_KEY")
     return WriteConfig(
@@ -568,6 +592,7 @@ def build_write_config(settings: Any) -> WriteConfig:
         origin_hub_value=origin_hub_value(settings),
         bridge_separator=bridge_separator(settings),
         bridge_clear_value=bridge_clear_value(settings),
+        move_by_update=move_by_update(settings),
     )
 
 
@@ -611,7 +636,7 @@ class Locator:
     """How a row is found. Build with the class methods; `formula(target)`
     is the filterByFormula text for that target's field names."""
 
-    kind: str  # record_id / pair / email / name
+    kind: str  # record_id / pair / bridge_pair / email / name
     values: tuple[str, ...]
 
     @classmethod
@@ -623,6 +648,13 @@ class Locator:
     def pair(cls, employee_record_id: str, program_record_id: str) -> Locator:
         """The Program Roles row of one (employee, program) pair."""
         return cls("pair", (check_record_id(employee_record_id), check_record_id(program_record_id)))
+
+    @classmethod
+    def bridge_pair(cls, employee_record_id: str, program_record_id: str) -> Locator:
+        """Program Roles rows whose two BRIDGE fields still hold the pair: a
+        row created earlier whose pair key the automation hasn't filled yet
+        (§5.7.5). Trimmed."""
+        return cls("bridge_pair", (check_record_id(employee_record_id), check_record_id(program_record_id)))
 
     @classmethod
     def email(cls, address: str) -> Locator:
@@ -652,6 +684,13 @@ class Locator:
                 f"AND({employee} = {formula_string(self.values[0])}, "
                 f"{program} = {formula_string(self.values[1])})"
             )
+        if self.kind == "bridge_pair":
+            employee = formula_field(target.field_name("employee_bridge"))
+            program = formula_field(target.field_name("program_bridge"))
+            return (
+                f"AND(TRIM({employee} & '') = {formula_string(self.values[0])}, "
+                f"TRIM({program} & '') = {formula_string(self.values[1])})"
+            )
         if self.kind == "email":
             value = formula_string(self.values[0])
             work = formula_field(target.field_name("work_email"))
@@ -665,6 +704,8 @@ class Locator:
     def describe(self) -> str:
         if self.kind == "pair":
             return f"employee {self.values[0]} on program {self.values[1]}"
+        if self.kind == "bridge_pair":
+            return f"employee {self.values[0]} on program {self.values[1]} (in the bridge fields)"
         return f"{self.kind.replace('_', ' ')} {self.values[0]}"
 
 
@@ -983,6 +1024,27 @@ class AirtableWriter:
             row_id = (created or {}).get("id")
         return WriteResult("create", target.name, row_id, None, MappingProxyType(cells),
                            WRITTEN if target.live else SIMULATED)
+
+    def create_program_role(self, employee_record_id: str, program_record_id: str, designation: str) -> WriteResult:
+        """A new Program Roles row (§5.7.5, D18, D29): the two bridges (the
+        ORIGINAL person and program ids) and the Designation. The pair key
+        ("Employee Record ID" / "Original Program Record ID") comes from the
+        link the automation sets and is NEVER written. Refused
+        (airtable_record_exists) when a row has the pair key, or when one's
+        bridges still hold the pair (an earlier create in transit)."""
+        employee, program = check_record_id(employee_record_id), check_record_id(program_record_id)
+        target = self.config.program_roles
+        target.require("employee_record_id", "program_record_id", "designation", "employee_bridge", "program_bridge")
+        bridges = dict(
+            self.bridge_cell(target, field, [rid])
+            for field, rid in (("employee_bridge", employee), ("program_bridge", program))
+        )
+        return self.create(
+            target,
+            {"designation": designation},
+            absent=[Locator.pair(employee, program), Locator.bridge_pair(employee, program)],
+            extra_fields=bridges,
+        )
 
     @staticmethod
     def _refuse_delete(target: WriteTarget) -> None:

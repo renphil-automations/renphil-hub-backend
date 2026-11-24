@@ -413,6 +413,9 @@ def resolve_item(
         data = resolutions.resolve_item(db, item_id, choice=request.choice, data=request.data, current=current, post_commit=post)
     except AirtableSyncError as e:
         db.rollback()
+        if e.after_rollback is not None:  # a fact about Airtable, kept though the answer isn't
+            e.after_rollback(db)
+            db.commit()
         raise _conflict(e)
     if data is None:
         db.rollback()
