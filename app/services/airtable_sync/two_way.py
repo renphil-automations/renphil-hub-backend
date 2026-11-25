@@ -100,7 +100,9 @@ from app.services.airtable_sync.program_roles_step import (
     SENT_MOVE,
     SENT_ROW,
     designations_for_role,
+    claims_on,
     load_sent_rows,
+    taken_over,
     pair_key,
     split_key,
 )
@@ -1038,7 +1040,7 @@ def accept_hub_assignment(
     ):
         raise _stale("Hub user", side="hub")
     managed = db.get(RoleAssignmentV2, record.managed_assignment_id) if record.managed_assignment_id is not None else None
-    if managed is not None and managed.user_id != user.id:
+    if managed is not None and (managed.user_id != user.id or taken_over(claims_on(db, managed), rid, managed)):
         managed = None
     now_hub = (
         {"assignment_id": managed.id, "role_id": managed.role_id, "scope_id": managed.scope_id} if managed is not None else None
@@ -1282,6 +1284,8 @@ def _managed(db: Session, record: AirtableSyncRecordV2, shown: Any) -> RoleAssig
     if row is None or row.user_id != record.hub_id or (row.id, row.role_id, row.scope_id) != (
         shown.get("assignment_id"), shown.get("role_id"), shown.get("scope_id")
     ):
+        raise _stale("Hub assignment", side="hub", field="assignment")
+    if taken_over(claims_on(db, row), record.airtable_record_id, row):  # another pair adopted it
         raise _stale("Hub assignment", side="hub", field="assignment")
     return row
 

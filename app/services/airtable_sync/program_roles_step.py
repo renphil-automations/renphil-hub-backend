@@ -36,7 +36,12 @@ Afterwards, every recorded pair not in this run whose sync row still exists,
 for a person in Users who is linked, live and not held → `assignment_removed`
 (Remove, through `delete_assignment` so the last-admin guard applies / Keep:
 the row becomes `manual`). A pair whose row an admin already removed is
-retired quietly (`pair_retired`).
+retired quietly (`pair_retired`), and so is one whose row another pair of the
+person manages (`field` = `managed_by`): an admin moved the assignment to
+another program and Airtable moved too, so the new pair adopted it. Such a
+row is never the old pair's to replace, remove or keep (`taken_over`,
+`other_manager`); while the old pair is still in Airtable it reads as removed
+in the Hub.
 
 Pair-level items hold only their pair (v2 §3.5). A remembered Skip holds; a
 remembered Accept Airtable / Keep current / Remove / Keep is applied here.
@@ -253,6 +258,59 @@ class Person:
     name: str | None = None
 
 
+# ---------------------------------------------------------
+# One assignment, several pairs
+# ---------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Claim:
+    """One pair's hold on an assignment: its record, or (preview) what this
+    run would have saved."""
+
+    key: str
+    hub_id: int | None
+    managed: int | None
+    base: dict | None
+
+    def manages(self, row: RoleAssignmentV2) -> bool:
+        return self.managed == row.id and self.hub_id == row.user_id
+
+    def agrees(self, row: RoleAssignmentV2) -> bool:
+        """The row is what this pair agreed on with Airtable."""
+        base = Target.from_dict(self.base)
+        return base is not None and base.pair == (row.role_id, row.scope_id)
+
+
+def claims_on(db: Session, row: RoleAssignmentV2, virtual: dict[str, Claim] | None = None) -> list[Claim]:
+    """The pairs of the row's person that manage it, by key. Usually one:
+    several when a later pair adopted a row an earlier pair still points at."""
+    out = {
+        r.airtable_record_id: Claim(r.airtable_record_id, r.hub_id, r.managed_assignment_id, r.base)
+        for r in db.query(AirtableSyncRecordV2).filter(
+            AirtableSyncRecordV2.entity == ENTITY, AirtableSyncRecordV2.managed_assignment_id == row.id
+        )
+    }
+    out.update(virtual or {})
+    return [out[k] for k in sorted(out) if out[k].manages(row)]
+
+
+def other_claim(claims: list[Claim], key: str, row: RoleAssignmentV2) -> Claim | None:
+    """Another pair that manages the row, so pair `key` may not remove or
+    keep it. One that agrees on the row first; one that doesn't never takes
+    it from a pair that does."""
+    mine = any(c.agrees(row) for c in claims if c.key == key)
+    others = [c for c in claims if c.key != key and (c.agrees(row) or not mine)]
+    return next((c for c in others if c.agrees(row)), others[0] if others else None)
+
+
+def taken_over(claims: list[Claim], key: str, row: RoleAssignmentV2) -> bool:
+    """The row is another pair's, not `key`'s any more: an admin moved it and
+    the other pair adopted it (the row is what THAT pair agreed on, and not
+    what this one did). Two pairs that agree on one row share it."""
+    return not any(c.agrees(row) for c in claims if c.key == key) and any(c.agrees(row) for c in claims if c.key != key)
+
+
 class PairWriter:
     """The writes a pair makes — insert, adopt, replace, remove, keep, the
     sync record — for the step (`ctx.log`) and for resolutions (a log with
@@ -268,6 +326,7 @@ class PairWriter:
         self.counts: Counter[str] = Counter()
         self.roles = {i: n for i, n in db.query(RoleV2.id, RoleV2.name)}
         self.scope_names = {i: n for i, n in db.query(ScopeV2.id, ScopeV2.name)}
+        self._virtual: dict[str, Claim] = {}  # a preview's would-be records
         self.load_records()
 
     def load_records(self) -> None:
@@ -306,15 +365,37 @@ class PairWriter:
 
     def managed_row(self, key: str, user_id: int | None) -> RoleAssignmentV2 | None:
         """The sync's row for this pair, if it still exists and is still the
-        person's. None = "removed" on the Hub side."""
+        person's, and not taken over by another pair. None = "removed" on
+        the Hub side."""
+        row = self._pointed(key, user_id)
+        if row is None:
+            return None
+        base = Target.from_dict(self.records[key].base)
+        if base is not None and base.pair == (row.role_id, row.scope_id):
+            return row  # the usual case: nothing to look up
+        return None if taken_over(claims_on(self.db, row, self._virtual), key, row) else row
+
+    def _pointed(self, key: str, user_id: int | None) -> RoleAssignmentV2 | None:
         record = self.records.get(key)
         if record is None or user_id is None or record.hub_id != user_id or record.managed_assignment_id is None:
             return None
         row = self.db.get(RoleAssignmentV2, record.managed_assignment_id)
         return row if row is not None and row.user_id == user_id else None
 
+    def other_manager(self, key: str, user_id: int | None) -> str | None:
+        """The pair, if any, that manages this pair's row too: the row is not
+        this pair's to remove, keep or ask about."""
+        row = self._pointed(key, user_id)
+        return None if row is None else self._other_manager_of(key, row)
+
+    def _other_manager_of(self, key: str, row: RoleAssignmentV2) -> str | None:
+        claim = other_claim(claims_on(self.db, row, self._virtual), key, row)
+        return claim.key if claim is not None else None
+
     def save_record(self, key: str, latest: dict, *, hub_id: int | None, base: Any = _KEEP, managed: Any = _KEEP) -> None:
         if self.dry_run:
+            if base is not self._KEEP and managed is not self._KEEP:
+                self._virtual[key] = Claim(key, hub_id, managed, base)
             return
         record = self.records.get(key)
         if record is None:
@@ -338,7 +419,9 @@ class PairWriter:
             return
         self.counts["retired"] += 1
         self.log("pair_retired", airtable_record_id=key, old_value=record.base, **log)
-        if not self.dry_run:
+        if self.dry_run:
+            self._virtual[key] = Claim(key, record.hub_id, None, None)
+        else:
             record.base = None
             record.managed_assignment_id = None
 
@@ -365,10 +448,13 @@ class PairWriter:
     def ensure(self, key: str, user_id: int | None, t: Target, *, log: dict, replaced: RoleAssignmentV2 | None = None) -> int | None:
         """Give the person the target pair: adopt their identical row of any
         source (A4), else insert one. Then remove `replaced` (the old sync
-        row), through the service so the last-admin guard applies. Returns
-        the managed row's id (None in a preview)."""
+        row), through the service so the last-admin guard applies; a row
+        another pair manages too is left to it. Returns the managed row's id
+        (None in a preview)."""
         held = self._held(user_id, t)
         if held is not None and held is replaced:  # the old row already is the target
+            replaced = None
+        if replaced is not None and self._other_manager_of(key, replaced) is not None:
             replaced = None
         new = self.describe_target(t)
         if held is not None:
@@ -376,6 +462,7 @@ class PairWriter:
             if not self.dry_run and held.source != SYNC_SOURCE:
                 held.source = SYNC_SOURCE
             row_id = held.id
+            self._detach_others(key, held)
             if replaced is None:
                 self.counts["adopted"] += 1
                 self.log("assignment_adopted", **log, old_value=old_source, new_value={"assignment_id": held.id, **new})
@@ -430,6 +517,16 @@ class PairWriter:
         """Give `t` (replacing the old sync row if any) and agree on it."""
         row_id = self.ensure(key, user_id, t, log=log, replaced=replaced)
         self.save_record(key, latest, hub_id=user_id, base=t.as_base(), managed=row_id)
+
+    def _detach_others(self, key: str, row: RoleAssignmentV2) -> None:
+        """This pair adopts a row another pair still points at, but no
+        longer agrees on (an admin moved it): it is this pair's now, so a
+        later Hub edit of it is never read as the other pair's."""
+        if self.dry_run:
+            return
+        for c in claims_on(self.db, row):
+            if c.key != key and not c.agrees(row):
+                self.records[c.key].managed_assignment_id = None
 
 
 # ---------------------------------------------------------
@@ -742,8 +839,12 @@ class _ProgramRolesStep:
             self.counts["skipped_dont_sync"] += 1
             writer.log("skipped_dont_sync", **base_log, field="designation", new_value=designation)
             row = writer.managed_row(key, uid)
+            manager = writer.other_manager(key, uid)
             try:
-                if row is not None and row.source == SYNC_SOURCE:
+                if manager is not None:
+                    # Another pair gives the row: nobody loses access.
+                    writer.retire(key, hub_id=uid, subject=subject, field="managed_by", new_value=manager)
+                elif row is not None and row.source == SYNC_SOURCE:
                     self._removal(key, row, uid, subject, reason="dont_sync", inputs={"reason": "dont_sync", "designation": norm}, designation=designation)
                 elif writer.base_of(key, uid) is not None:
                     writer.retire(key, hub_id=uid, subject=subject)
@@ -1230,6 +1331,8 @@ class _ProgramRolesStep:
                 new_value={"assignment_id": row.id, **writer.describe(row.role_id, row.scope_id), "designation": target.designation},
             )
         if self.ctx.dry_run:
+            if row is not None:  # so the old pair's removal reads it as a real run would
+                writer.save_record(key, latest, hub_id=uid, base=target.as_base(), managed=row.id)
             return
         if row is not None:
             row.source = SYNC_SOURCE
@@ -1472,8 +1575,13 @@ class _ProgramRolesStep:
             if record.base is None and record.managed_assignment_id is None:
                 continue  # retired
             row = writer.managed_row(key, uid)
+            manager = writer.other_manager(key, uid)
             try:
-                if row is None or row.source != SYNC_SOURCE:
+                if manager is not None:
+                    # Another pair gives the row (the same move in the Hub
+                    # and in Airtable): nothing to ask, the row is its.
+                    writer.retire(key, hub_id=uid, subject=subject, field="managed_by", new_value=manager)
+                elif row is None or row.source != SYNC_SOURCE:
                     # An admin removed it already: agreed.
                     writer.retire(key, hub_id=uid, subject=subject)
                 else:

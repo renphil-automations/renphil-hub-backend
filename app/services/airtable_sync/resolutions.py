@@ -907,6 +907,10 @@ def _assignment_removed(res: _Res) -> dict:
     writer = PairWriter(res.db, res.log, dry_run=False, run_id=None)
     row = writer.managed_row(res.rid, user.id)
     log = _pair_log(res, user)
+    manager = writer.other_manager(res.rid, user.id)
+    if manager is not None:  # another pair gives the row now: not this one's to touch
+        writer.retire(res.rid, hub_id=user.id, subject=res.item.subject, field="managed_by", new_value=manager)
+        return {"applied": True, "assignment_found": False}
     if row is None or row.source != SYNC_SOURCE:  # an admin removed it meanwhile
         writer.retire(res.rid, hub_id=user.id, subject=res.item.subject)
         return {"applied": True, "assignment_found": False}
