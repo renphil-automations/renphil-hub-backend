@@ -40,7 +40,8 @@ Accept Hub sent (`hub_sent["name"]`) is confirmed when Airtable shows it
 (`airtable_write_confirmed`), pending while the Hub still holds it and
 Airtable doesn't (`airtable_write_pending`, no item), dropped once the Hub
 changed again; a `kept` entry (Keep current on a 2-way conflict) stops the
-item for that same decision. A run never calls Airtable.
+item for that same decision. Only additions are ever written by a run
+(2W-9A, additions.py); edits, deletes and put-backs wait for a click.
 
 2-way, a cluster or program made in the Hub (2-way plan §5.6.3, §5.19, phase
 2W-5): after the step's matching, `hub_added` raises `scope_hub_added` (on
@@ -95,7 +96,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
@@ -106,13 +107,14 @@ from app.db_v2.models.airtable_sync import AirtableSyncRecordV2
 from app.db_v2.models.resource_grant import ResourceGrantV2
 from app.db_v2.models.role import RoleV2
 from app.db_v2.models.role_assignment import RoleAssignmentV2
-from app.db_v2.models.scope import ORIGIN_AIRTABLE, ScopeEdgeV2, ScopeV2
+from app.db_v2.models.scope import ORIGIN_AIRTABLE, ORIGIN_HUB, ScopeEdgeV2, ScopeV2
 from app.db_v2.models.user import UserV2
 from app.services import rbac_service
 from app.services.airtable_sync.items import ItemBook
 from app.services.rbac_graph_service import RbacGraphError, create_scope_edge
 
 if TYPE_CHECKING:
+    from app.services.airtable_sync.additions import Addition
     from app.services.airtable_sync.airtable_reader import SnapshotRecord
     from app.services.airtable_sync.runner import RunContext
 
@@ -190,6 +192,25 @@ def full_link_list(
     if remove is not None:
         out = [c for c in out if c != remove]
     return out
+
+
+def real_link_entries(entries: dict[str, dict]) -> dict[str, dict]:
+    """The entries that count once the scopes switch is ON: a SIMULATED one
+    was never sent, so no list may carry it along (D23; 2W-9A)."""
+    return {c: e for c, e in entries.items() if not e.get("simulated")}
+
+
+# 2W-9A: hub_sent on the program's record, per cluster: the hand-made edge
+# Airtable once listed and then dropped. Putting back what Airtable deleted is
+# a decision, so that very edge is never sent by a run (§5.17).
+DROPPED_PREFIX = "airtable_dropped:"
+
+
+def edge_mark(edge_id: int, created_at: datetime | None) -> list:
+    if created_at is not None and created_at.tzinfo is not None:
+        created_at = created_at.astimezone(timezone.utc).replace(tzinfo=None)
+    return [edge_id, created_at.isoformat() if created_at is not None else None]
+
 
 SYNC_EDGE = "airtable_sync"
 KEY_MAX = 64  # scopes.key
@@ -358,6 +379,10 @@ class _ScopeStep:
         # Names that block this step's scopes besides the Hub's own (the
         # Programs step adds the snapshot's cluster names, A-2).
         self.reserved_names: dict[str, str] = {}
+        # 2W-9A (§5.17): what this run may send by itself (None in 1-way), and
+        # the additions found so far, sent once the step's work is committed.
+        self.additions = getattr(ctx, "additions", None)
+        self.to_send: list[Addition] = []
 
     def _load_records(self) -> None:
         self.records: dict[str, AirtableSyncRecordV2] = {
@@ -478,14 +503,27 @@ class _ScopeStep:
     def refused(self, exc: RbacGraphError, action: str, **log: Any) -> None:
         """A service refused one scope's (or edge's) write: undo just that
         transaction, log why, carry on (R3)."""
+        self.reload()
+        self.counts["errors"] += 1
+        self.log(action, old_value=exc.code, new_value=exc.message, **log)
+        self.commit()
+
+    def reload(self) -> None:
+        """Roll back to the last commit and read the Hub's side again."""
         self.db.rollback()
         self.book.rolled_back()
         self.index = ScopeIndex.load(self.db)
         self._load_records()
         self._load_sent()
-        self.counts["errors"] += 1
-        self.log(action, old_value=exc.code, new_value=exc.message, **log)
-        self.commit()
+
+    # ── 2-way: simulated entries whose switch is on now (D23, 2W-9A) ────
+
+    def _reopened(self, entry: Any) -> bool:
+        return self.additions is not None and self.additions.reopened(entry, "scopes")
+
+    def _log_reopened(self, rid: str, hub_id: int | None, subject: str | None, field: str) -> None:
+        self.counts["simulated_writes_reopened"] += 1
+        self.log("simulated_write_reopened", airtable_record_id=rid, hub_id=hub_id, subject=subject, field=field)
 
     def log(self, action: str, **kw: Any) -> None:
         self.ctx.log(self.entity, action, **kw)
@@ -769,6 +807,8 @@ class _ScopeStep:
             self.counts["airtable_writes_confirmed"] += 1
             self.log("airtable_write_confirmed", **log, old_value=entry.get("airtable_before"), new_value=value)
         elif hs.name == value:
+            if self._reopened(entry):  # D23: its item comes back, the entry stays
+                return "reopened"
             self.counts["airtable_writes_pending"] += 1
             return "pending"
         else:
@@ -800,7 +840,11 @@ class _ScopeStep:
         }
         if alias_of is not None:
             inputs["alias_of"] = payload["alias_of"] = alias_of
-        outcome = self.book.raise_item(rid, HUB_CHANGED, inputs=inputs, subject=airtable_name, hub_id=hs.id, payload=payload)
+        # A simulated send that comes back (D23): its own Accept Hub is spent.
+        spent = (ACCEPT_HUB,) if sent == "reopened" else ()
+        outcome = self.book.raise_item(rid, HUB_CHANGED, inputs=inputs, subject=airtable_name, hub_id=hs.id, payload=payload, spent=spent)
+        if sent == "reopened" and outcome == "opened":
+            self._log_reopened(rid, hs.id, airtable_name, NAME)
         answer = self.book.answer(rid, HUB_CHANGED) if outcome == "remembered" else None
         if answer is not None and answer[0] == ACCEPT_HUB:
             # A remembered Accept Hub, explicitly (§5.4): a run never calls
@@ -828,45 +872,105 @@ class _ScopeStep:
         Accept Hub is never "remembered": while its row is pending the
         `hub:` record stops the item; once the record is gone (linked, then
         kept Hub-only after "Deleted from Airtable") the scope is asked about
-        again (`accept_hub_spent`), never re-created by a run. A run never
-        calls Airtable."""
+        again (`accept_hub_spent`), never re-created by a run.
+
+        2W-9A (§5.17): one that is automatic (`_automatic_scopes`, no earlier
+        answer, no refused write) is handed to `send_additions` instead. D23:
+        a SIMULATED entry whose switch is on now is asked about again; the
+        entry stays, so it is never sent by a run."""
         two_way = self.ctx.sync_mode == TWO_WAY
         origin = self.ctx.scope_origin.get(self.type)
+        automatic = self._automatic_scopes()
         for hs in list(self.index.scopes):
             if hs.id is None or hs.record_id or hs.reserved or hs.type != self.type:
                 continue
             rid = hub_key(hs.id)
             self.book.evaluate(rid, (HUB_ADDED,))
             sent = self.sent.get(hs.id)
-            if sent is not None:
-                self._count_pending(hs.id, hs.name, ((sent.hub_sent or {}).get(ROW) or {}).get("row_id"))
+            entry = ((sent.hub_sent or {}).get(ROW) or {}) if sent is not None else None
+            reopened = entry is not None and self._reopened(entry)
+            if entry is not None and not reopened:
+                self._count_pending(hs.id, hs.name, entry.get("row_id"))
                 continue
             if not two_way or name_key(hs.name) in table_names:
                 continue
             if self.type == "program" and origin is None:
                 self.counts["hub_programs_origin_unset"] += 1
                 continue
-            outcome = self.book.raise_item(
-                rid,
-                HUB_ADDED,
-                inputs={"scope_id": hs.id, "name": hs.name},
-                subject=hs.name,
-                hub_id=hs.id,
-                payload={
-                    "scope_id": hs.id,
-                    "hub": hs.name,
-                    "type": self.type,
-                    "airtable_table": self.table,
-                    "origin": origin,  # what a create writes to Origin, or None
-                    "choices": ["accept_hub", "keep_hub"],
-                },
-                spent=(ACCEPT_HUB,),
-            )
-            if self.book.last_spent is not None:
-                self.log("accept_hub_spent", airtable_record_id=rid, hub_id=hs.id, subject=hs.name, old_value=self.book.last_spent[0])
-            if outcome != "remembered":
-                self.counts["hub_added"] += 1
+            inputs = {"scope_id": hs.id, "name": hs.name}
+            payload = {
+                "scope_id": hs.id,
+                "hub": hs.name,
+                "type": self.type,
+                "airtable_table": self.table,
+                "origin": origin,  # what a create writes to Origin, or None
+                "choices": ["accept_hub", "keep_hub"],
+            }
+
+            def ask(payload: dict, *, rid: str = rid, scope_id: int = hs.id, name: str = hs.name, inputs: dict = inputs) -> str:
+                outcome = self.book.raise_item(
+                    rid, HUB_ADDED, inputs=inputs, subject=name, hub_id=scope_id, payload=payload, spent=(ACCEPT_HUB,)
+                )
+                if self.book.last_spent is not None:
+                    self.log("accept_hub_spent", airtable_record_id=rid, hub_id=scope_id, subject=name, old_value=self.book.last_spent[0])
+                if outcome != "remembered":
+                    self.counts["hub_added"] += 1
+                return outcome
+
+            if not reopened and hs.id in automatic and not self.book.ever_answered(rid, HUB_ADDED):
+                refused = self.additions.refusal(self.book, rid, HUB_ADDED, inputs)
+                if refused is None:
+                    self._queue_scope(hs, rid, automatic[hs.id], payload, ask)
+                    continue
+                payload["refused"] = refused
+            if ask(payload) == "opened" and reopened:
+                self._log_reopened(rid, hs.id, hs.name, ROW)
         self.commit()
+
+    # ── 2-way: additions the run sends itself (§5.17, 2W-9A) ────────────
+
+    def _automatic_scopes(self) -> dict[int, datetime]:
+        """The scopes of this step's type a run may send by itself, with
+        their age: made in the Hub (Origin "Hub": one the sync made is
+        Airtable's) after 2-way was switched on, and never kept as Hub-only
+        after "Deleted from Airtable"."""
+        if self.additions is None or self.additions.since is None:
+            return {}
+        from app.services.airtable_sync.additions import kept_scopes
+
+        kept = kept_scopes(self.db)
+        return {
+            sid: created_at
+            for sid, created_at in self.db.query(ScopeV2.id, ScopeV2.created_at).filter(
+                ScopeV2.type == self.type, ScopeV2.airtable_record_id.is_(None), ScopeV2.origin == ORIGIN_HUB
+            )
+            if sid not in kept and self.additions.is_new(created_at)
+        }
+
+    def _queue_scope(self, hs: HubScope, rid: str, created_at: datetime, payload: dict, ask: Callable[[dict], Any]) -> None:
+        from app.services.airtable_sync import two_way
+        from app.services.airtable_sync.additions import Addition
+
+        scope_id, name = hs.id, hs.name
+
+        def send(get_writer, log, actor) -> dict:
+            return two_way.send_scope_added(
+                self.db, entity=self.entity, scope_id=scope_id, shown_name=name, key=rid, subject=name,
+                get_writer=get_writer, log=log, actor=actor,
+            )
+
+        self.to_send.append(
+            Addition(
+                table="clusters" if self.type == "cluster" else "programs", created_at=created_at, order=scope_id,
+                entity=self.entity, rid=rid, kind=HUB_ADDED, field="", subject=name, hub_id=scope_id,
+                payload=payload, send=send, ask=ask,
+            )
+        )
+
+    def send_additions(self) -> None:
+        """The step's last part, after its normal work is committed."""
+        if self.additions is not None and self.to_send:
+            self.additions.send_all(self, self.to_send)
 
     # ── deleted from Airtable (S4) ──────────────────────────────────────
 
@@ -981,6 +1085,7 @@ def clusters_step(ctx: RunContext) -> dict:
     step.commit()
     step.detect_deleted(seen, item_kinds_for_gone=SCOPE_KINDS)
     step.hub_added(_names(ctx.snapshot.clusters, ctx.snapshot.programs))
+    step.send_additions()
     if ctx.dry_run:
         ctx.state[VIRTUAL_SCOPES] = [replace(hs) for hs in step.index.scopes if hs.virtual]
     return step.summary()
@@ -1058,6 +1163,7 @@ class _ProgramsStep(_ScopeStep):
         # scope: if one is still linked to its Record ID, that's S4 too.
         self.detect_deleted(seen - aliases, item_kinds_for_gone=SCOPE_KINDS + EDGE_KINDS)
         self.hub_added(_names(self.ctx.snapshot.programs, self.ctx.snapshot.clusters))
+        self.send_additions()
         self.ctx.state[PROGRAM_ALIASES] = dict(self.alias_clusters)
         if self.ctx.dry_run:
             self.ctx.state[VIRTUAL_SCOPES] = [replace(hs) for hs in self.index.scopes if hs.virtual]
@@ -1167,7 +1273,8 @@ class _ProgramsStep(_ScopeStep):
         again; a `kept` entry (Keep on `cluster_edge_removed` in 2-way) stops
         `cluster_edge_hub_added` for that same decision. A remembered Accept
         Hub is never repeated (`spent`: the item opens again, no Airtable
-        call). A run never calls Airtable."""
+        call). 2W-9A (§5.17): a NEW hand-made link is handed to
+        `send_additions`; a removal or a put-back never is."""
         book = self.book
         book.evaluate(rid, ("unknown_cluster",))
         unknown = [c for c in air if c not in self.clusters]
@@ -1191,10 +1298,12 @@ class _ProgramsStep(_ScopeStep):
         # parent scope id → edge id
         sync_parents: dict[int, int] = {}
         manual_parents: dict[int, int] = {}
+        made: dict[int, datetime | None] = {}  # edge id → created_at (2W-9A)
         if hs.id is not None:
-            for edge_id, parent_id, source in self.db.query(
-                ScopeEdgeV2.id, ScopeEdgeV2.parent_scope_id, ScopeEdgeV2.source
+            for edge_id, parent_id, source, created_at in self.db.query(
+                ScopeEdgeV2.id, ScopeEdgeV2.parent_scope_id, ScopeEdgeV2.source, ScopeEdgeV2.created_at
             ).filter(ScopeEdgeV2.child_scope_id == hs.id):
+                made[edge_id] = created_at
                 (sync_parents if source == SYNC_EDGE else manual_parents)[parent_id] = edge_id
 
         def rids_of(parent_ids: dict[int, int]) -> dict[str, int]:
@@ -1229,6 +1338,11 @@ class _ProgramsStep(_ScopeStep):
         for crid, entry in self.carried.pop(rid, {}).items():  # D29: a create's links
             entries.setdefault(crid, entry)
         bridge_sent = (record.hub_sent or {}).get(BRIDGE_SENT) if record is not None else None
+        # 2W-9A: hand-made edges Airtable once listed and then dropped.
+        marks = {k: v for k, v in ((record.hub_sent or {}) if record is not None else {}).items() if k.startswith(DROPPED_PREFIX)}
+        dropped = {c: marks[DROPPED_PREFIX + c] for c in (k[len(DROPPED_PREFIX):] for k in marks)}
+        dropped = {c: m for c, m in dropped.items() if c in m_map and m == edge_mark(m_map[c], made[m_map[c]])}
+        reopened: set[str] = set()
         carried_bridge = self.carried_bridge.pop(rid, None)
         if carried_bridge is not None and bridge_sent is None:
             bridge_sent = carried_bridge
@@ -1245,13 +1359,19 @@ class _ProgramsStep(_ScopeStep):
             cname = self.cluster_name(crid)
             edge_log = {"airtable_record_id": rid, "hub_id": hs.id, "subject": name, "field": "cluster"}
             state = self._link_sent(crid, cname, entries, in_a=in_a, in_hub=in_hub, log=edge_log)
+            if state == "reopened":
+                reopened.add(crid)
+            if in_a:
+                dropped.pop(crid, None)
+            elif two_way and in_m and in_b and not in_h:
+                dropped[crid] = edge_mark(m_map[crid], made[m_map[crid]])
             if not in_a:
                 if in_h:
                     if in_b:
                         new_base.add(crid)  # still agreed until an admin answers
                     if state != "pending":  # pending: an Accept Hub put it back
                         removed.append(crid)
-                elif in_m and state is None and two_way and listable(crid):
+                elif in_m and state in (None, "reopened") and two_way and listable(crid):
                     hub_added.append(crid)
                 # else Airtable dropped it and the Hub has no sync edge: agreed.
                 continue
@@ -1275,6 +1395,11 @@ class _ProgramsStep(_ScopeStep):
                 # re-added; Airtable's set stays the agreed one.
                 new_base.add(crid)
                 continue
+            if state == "reopened":  # the same, simulated: its item comes back (D23)
+                new_base.add(crid)
+                if listable(crid):
+                    hub_removed.append(crid)
+                continue
             parent = self.index.by_record_id.get(crid)
             if parent is None or parent.type == "program":
                 self.counts["waiting"] += 1
@@ -1291,9 +1416,11 @@ class _ProgramsStep(_ScopeStep):
             self.log("edge_added", **edge_log, new_value={"cluster": crid, "name": cname})
             self.commit()
 
+        live = self.additions is not None and self.additions.live("scopes")
+
         def link_payload(crid: str, choices: list[str], **change: str) -> dict:
             parent = self.index.by_record_id.get(crid)
-            would_send = full_link_list(air, entries, **change)
+            would_send = full_link_list(air, real_link_entries(entries) if live else entries, **change)
             names = {c: self._cluster_label(c) for c in dict.fromkeys([*air, *would_send, crid])}
             return {
                 "program_scope_id": hs.id,
@@ -1319,6 +1446,8 @@ class _ProgramsStep(_ScopeStep):
                 self.log("accept_hub_spent", airtable_record_id=rid, hub_id=hs.id, subject=name, field="cluster", old_value=crid)
             if count is not None and outcome != "remembered":
                 self.counts[count] += 1
+            if crid in reopened and outcome == "opened":
+                self._log_reopened(rid, hs.id, name, "cluster")
 
         for crid in removed:
             self.counts["edge_removals"] += 1
@@ -1327,21 +1456,73 @@ class _ProgramsStep(_ScopeStep):
             # Keep in Hub only remembered by the pair (owner 2026-11-23) and
             # the Hub edge: a link removed and made again asks again.
             inputs = {"cluster": crid, "edge": m_map.get(crid)}
-            raise_link(HUB_EDGE_ADDED, crid, inputs, link_payload(crid, ["accept_hub", "keep_hub"], add=crid), "hub_edges_added")
+            payload = link_payload(crid, ["accept_hub", "keep_hub"], add=crid)
+
+            def ask(payload: dict, *, crid: str = crid, inputs: dict = inputs) -> None:
+                raise_link(HUB_EDGE_ADDED, crid, inputs, payload, "hub_edges_added")
+
+            # 2W-9A (§5.17): made after 2-way was switched on, and nothing was
+            # ever decided about it, by an admin or by Airtable.
+            created_at = made.get(m_map.get(crid))
+            if (
+                self.additions is not None
+                and crid not in reopened
+                and crid not in dropped
+                and self.additions.is_new(created_at)
+                and not book.ever_answered(rid, HUB_EDGE_ADDED, crid)
+                and not book.ever_answered(rid, EDGE_REMOVED, crid)
+            ):
+                refused = self.additions.refusal(book, rid, HUB_EDGE_ADDED, inputs, crid)
+                if refused is None:
+                    self._queue_link(hs, rid, name, crid, created_at, m_map[crid], air, payload, ask)
+                    continue
+                payload["refused"] = refused
+            ask(payload)
         for crid in hub_removed:
             raise_link(HUB_EDGE_REMOVED, crid, {"cluster": crid}, link_payload(crid, ["accept_hub", "keep_hub"], remove=crid), "hub_edges_removed")
 
         if not self.ctx.dry_run and record is not None:
             record.base = {**(record.base or {}), "clusters": sorted(new_base)}
-            if entries != before_entries or (bridge_sent is not None and (record.hub_sent or {}).get(BRIDGE_SENT) is None):
-                kept = {k: v for k, v in (record.hub_sent or {}).items() if not k.startswith(LINK_PREFIX) and k != BRIDGE_SENT}
+            now_marks = {DROPPED_PREFIX + c: m for c, m in dropped.items()}
+            if (
+                entries != before_entries
+                or now_marks != marks
+                or (bridge_sent is not None and (record.hub_sent or {}).get(BRIDGE_SENT) is None)
+            ):
+                kept = {
+                    k: v
+                    for k, v in (record.hub_sent or {}).items()
+                    if not k.startswith((LINK_PREFIX, DROPPED_PREFIX)) and k != BRIDGE_SENT
+                }
                 kept.update({link_key(c): e for c, e in entries.items()})
+                kept.update(now_marks)
                 # The bridge text last sent matters only while a sent link is
                 # still pending (the click's stale check).
                 if bridge_sent is not None and any(not e.get("kept") for e in entries.values()):
                     kept[BRIDGE_SENT] = bridge_sent
                 record.hub_sent = kept or None
         self.commit()
+
+    def _queue_link(
+        self, hs: HubScope, rid: str, name: str, crid: str, created_at: datetime, edge_id: int, air: list[str], payload: dict, ask: Callable[[dict], Any]
+    ) -> None:
+        from app.services.airtable_sync import two_way
+        from app.services.airtable_sync.additions import Addition
+
+        program_id, shown = hs.id, list(air)
+
+        def send(get_writer, log, actor) -> dict:
+            return two_way.send_cluster_link(
+                self.db, kind=HUB_EDGE_ADDED, rid=rid, crid=crid, program_id=program_id, shown_clusters=shown,
+                subject=name, get_writer=get_writer, log=log, actor=actor,
+            )
+
+        self.to_send.append(
+            Addition(
+                table="programs", created_at=created_at, order=edge_id, entity=self.entity, rid=rid, kind=HUB_EDGE_ADDED,
+                field=crid, subject=name, hub_id=program_id, payload=payload, send=send, ask=ask,
+            )
+        )
 
     def _cluster_label(self, crid: str) -> str | None:
         p = self.index.by_record_id.get(crid)
@@ -1372,6 +1553,8 @@ class _ProgramsStep(_ScopeStep):
         if wanted:
             self.counts["airtable_writes_confirmed"] += 1
             self.log("airtable_write_confirmed", **log, old_value=entry.get("list"), new_value=value)
+        elif hub_holds and self._reopened(entry):  # D23: its item comes back, the entry stays
+            return "reopened"
         elif hub_holds:
             self.counts["airtable_writes_pending"] += 1
             self.log("airtable_write_pending", **log, old_value=entry.get("list"), new_value=value)

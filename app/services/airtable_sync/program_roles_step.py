@@ -106,6 +106,12 @@ its Designation text: another Designation of the same role stays quiet.)
     old row is still seen, the old pair is only pending
     (`_move_in_transit`): not given back, not asked about. Once it is not
     seen any more it is retired quietly
+
+2W-9A (§5.17): an assignment made by hand after 2-way was switched on is
+written by the run itself, after the step's normal work (additions.py), unless
+something about it needs a decision (then it is its item, as above). Edits,
+deletes, moves and put-backs are never written by a run. D23: a simulated
+entry whose switch is on now comes back as its item.
 """
 
 from __future__ import annotations
@@ -137,6 +143,7 @@ from app.services.airtable_sync.users_step import DELETED_PEOPLE, HELD_PEOPLE, S
 from app.services.rbac_graph_service import RbacGraphError
 
 if TYPE_CHECKING:
+    from app.services.airtable_sync.additions import Addition
     from app.services.airtable_sync.airtable_reader import SnapshotRecord
     from app.services.airtable_sync.runner import RunContext
 
@@ -176,6 +183,9 @@ SENT_MOVE = "move"
 SENT_BRIDGE = "program_bridge"
 # The marker of a pair Airtable dropped and an admin kept (§5.7.3).
 KEPT_AFTER_DELETE = "kept_after_airtable_delete"
+# 2W-9A: on an assignment's `hub:` record, when what was sent for it is over
+# without having arrived: never sent by a run again, always asked about.
+SENT_ONCE = "sent_once"
 ASSIGNMENT_HUB = "assignment_hub"  # the `hub:` records' entity (HUB_RECORD_ENTITIES)
 NO_DESIGNATION = "no_designation_mapped"
 
@@ -735,6 +745,9 @@ class _ProgramRolesStep:
         self.two_way = getattr(ctx, "sync_mode", None) == TWO_WAY
         self.pair_keys: set[str] = set()  # the pairs in this run's Program Roles
         self.sent_rows = load_sent_rows(ctx.db)
+        # 2W-9A (§5.17): what this run may send by itself (None in 1-way).
+        self.additions = getattr(ctx, "additions", None)
+        self.to_send: list[Addition] = []
 
     def commit(self) -> None:
         self.ctx.commit()
@@ -743,6 +756,15 @@ class _ProgramRolesStep:
     def refused(self, exc: Exception, key: str, subject: str, user_id: int | None) -> None:
         """A write the DB or a service refused (the last-admin guard, a
         concurrent edit): undo this pair only, log, carry on (R3)."""
+        self.reload()
+        self.counts["errors"] += 1
+        code = getattr(exc, "code", type(exc).__name__)
+        message = getattr(exc, "message", None) or str(getattr(exc, "orig", exc))
+        self.writer.log("assignment_error", airtable_record_id=key, hub_id=user_id, subject=subject, old_value=code, new_value=message[:500])
+        self.commit()
+
+    def reload(self) -> None:
+        """Roll back to the last commit and read the Hub's side again."""
         self.db.rollback()
         self.book.rolled_back()
         self.writer.load_records()
@@ -750,11 +772,15 @@ class _ProgramRolesStep:
         self.sent_rows = load_sent_rows(self.db)
         for t in self.sent_rows:
             t.counted, t.in_place = flags.get(t.record.id, (False, False))
-        self.counts["errors"] += 1
-        code = getattr(exc, "code", type(exc).__name__)
-        message = getattr(exc, "message", None) or str(getattr(exc, "orig", exc))
-        self.writer.log("assignment_error", airtable_record_id=key, hub_id=user_id, subject=subject, old_value=code, new_value=message[:500])
-        self.commit()
+
+    # ── 2-way: simulated entries whose switch is on now (D23, 2W-9A) ────
+
+    def _reopened(self, entry: Any) -> bool:
+        return self.additions is not None and self.additions.reopened(entry, "program_roles")
+
+    def _log_reopened(self, key: str, uid: int | None, subject: str, field: str) -> None:
+        self.counts["simulated_writes_reopened"] += 1
+        self.writer.log("simulated_write_reopened", airtable_record_id=key, hub_id=uid, subject=subject, field=field)
 
     def subject(self, employee: str, program: str) -> str:
         person = self.people.name(employee) or employee
@@ -1045,7 +1071,11 @@ class _ProgramRolesStep:
                 # what was sent is not what Airtable shows.
                 and hub_pair != target.pair
             ):
-                out[SENT_DESIGNATION] = "pending"
+                if self._reopened(entry):  # D23: asked again, as any Hub change
+                    self._log_reopened(key, uid, subject, SENT_DESIGNATION)
+                    drop.append(SENT_DESIGNATION)
+                else:
+                    out[SENT_DESIGNATION] = "pending"
             else:
                 self.writer.log("airtable_write_superseded", **log, field="designation", old_value=entry.get("value"), new_value=target.designation)
                 drop.append(SENT_DESIGNATION)
@@ -1054,7 +1084,10 @@ class _ProgramRolesStep:
         if isinstance(entry, dict):
             # The pair is in this run, so the row is still in Airtable.
             gone = row is None and not self.writer.holds(uid, base.role_id, base.scope_id)
-            if gone:
+            if gone and self._reopened(entry):  # D23
+                self._log_reopened(key, uid, subject, SENT_DELETE)
+                drop.append(SENT_DELETE)
+            elif gone:
                 out[SENT_DELETE] = "kept" if entry.get("kept") else "pending"
             else:
                 action = "hub_kept_superseded" if entry.get("kept") else "airtable_write_superseded"
@@ -1202,6 +1235,10 @@ class _ProgramRolesStep:
                 and moved.source == "manual"
                 and (moved.role_id, moved.scope_id) == (entry.get("role_id"), entry.get("scope_id"))
             )
+            if pending and self._reopened(entry):
+                # D23: the row is the old pair's again, so its item comes back.
+                self._log_reopened(key, uid, subject, SENT_MOVE)
+                pending = False
         if pending:
             self.counts["airtable_writes_pending"] += 1
             writer.log("airtable_write_pending", **log, field=SENT_MOVE, old_value=key, new_value=(entry or {}).get("to_key"))
@@ -1240,15 +1277,20 @@ class _ProgramRolesStep:
         source = SYNC_SOURCE if sent.put_back else "manual"
         return row is not None and row.source == source and (row.role_id, row.scope_id) == (sent.entry.get("role_id"), sent.entry.get("scope_id"))
 
-    def _forget_row(self, sent: SentRow) -> None:
+    def _forget_row(self, sent: SentRow, *, asked: str | None = None) -> None:
         """The sent row is settled: its `hub:` record goes (§5.3), a put-back
         only its entry. Real runs only (a preview keeps it, and forgets it in
-        memory)."""
+        memory). `asked` (2W-9A): what was sent is over WITHOUT arriving, so
+        the `hub:` record stays as the marker that this assignment was sent
+        once: a run never sends it again by itself, it is asked about."""
         self.sent_rows = [t for t in self.sent_rows if t is not sent]
         if self.ctx.dry_run:
             return
         if sent.put_back:
             self._forget_keys(sent.record, SENT_ROW)
+            return
+        if asked is not None:
+            sent.record.hub_sent = {SENT_ONCE: {"reason": asked, "at": _utc_now().isoformat()}}
             return
         self.db.delete(sent.record)
         self.db.flush()
@@ -1290,7 +1332,7 @@ class _ProgramRolesStep:
             old_value=sent.row_id,
             new_value=key,
         )
-        self._forget_row(sent)
+        self._forget_row(sent, asked="superseded")
 
     def _arrived(self, key: str, uid: int | None, rows: list[SnapshotRecord]) -> SentRow | None:
         """The sent row of this pair, when one of the pair's rows IS it (by
@@ -1374,12 +1416,20 @@ class _ProgramRolesStep:
                     field=SENT_ROW,
                     old_value="simulated",
                 )
-                self._forget_row(t)
+                self._forget_row(t, asked="superseded")
                 continue
+            if self._reopens_row(t):
+                continue  # D23: `scan_added` asks about it again
             if t.in_place:
                 continue  # its old pair is pending
             self._count_pending(t, note="row_not_seen" if t.row_id and t.row_id not in ids else None)
         self.commit()
+
+    def _reopens_row(self, sent: SentRow) -> bool:
+        """D23: a simulated create whose switch is on now. Not a put-back
+        (`_put_back_pending`), nor a move whose old pair Airtable still has
+        (`_move_in_transit`)."""
+        return not sent.put_back and sent.from_key not in self.pair_keys and self._reopened(sent.entry)
 
     # ── 2-way: assignments made by hand (§5.7.3; 2W-8) ──────────────────
 
@@ -1388,13 +1438,20 @@ class _ProgramRolesStep:
         admin gave a role by hand and Airtable has no row (the module
         docstring has the rules). 2-way only; holds nothing. Everything else
         is only counted: `hub_assignments_not_listable`, or
-        `hub_assignments_kept` for a pair kept after Airtable dropped it."""
+        `hub_assignments_kept` for a pair kept after Airtable dropped it.
+
+        2W-9A (§5.17): one that is automatic (`_automatic`) is handed to
+        `Additions.send_all` instead. D23: a SIMULATED create whose switch is
+        on now is asked about again; its entry stays, so it is never sent by
+        a run."""
         if not self.two_way:
             return
         people, writer = self.people, self.writer
         employees = {uid: rid for rid, (uid, _name, deleted) in people.linked.items() if not deleted}
-        sent_keys = {t.key for t in self.sent_rows}
-        sent_ids = {t.assignment_id for t in self.sent_rows}
+        reopened = {t.assignment_id for t in self.sent_rows if self._reopens_row(t)}
+        sent_keys = {t.key for t in self.sent_rows if t.assignment_id not in reopened}
+        sent_ids = {t.assignment_id for t in self.sent_rows} - reopened
+        sent_once, asked = self._sent_once()
         listed: dict[str, list[RoleAssignmentV2]] = {}
         for row in self.db.query(RoleAssignmentV2).filter(RoleAssignmentV2.source != SYNC_SOURCE).order_by(RoleAssignmentV2.id):
             if row.id in sent_ids:
@@ -1439,20 +1496,82 @@ class _ProgramRolesStep:
             if len(rows) == 1:
                 payload["hub"] = writer.describe_row(rows[0])
                 payload["designations"] = assignments[0]["designations"]
-            answer = self._raise(
-                key,
-                HUB_ADDED,
-                # Keep in Hub only: until an assignment of the pair changes
-                # (its id + its role; owner, 2026-11-24).
-                inputs={"assignments": sorted([r.id, r.role_id] for r in rows)},
-                payload=payload,
-                subject=self.subject(employee, program),
-                user_id=rows[0].user_id,
-                spent=(ACCEPT_HUB,),
-            )
-            if answer is None:
-                self.counts["hub_assignments_added"] += 1
+            # Keep in Hub only: until an assignment of the pair changes
+            # (its id + its role; owner, 2026-11-24).
+            inputs = {"assignments": sorted([r.id, r.role_id] for r in rows)}
+            subject, uid = self.subject(employee, program), rows[0].user_id
+
+            def ask(payload: dict, *, key: str = key, inputs: dict = inputs, subject: str = subject, uid: int = uid) -> str:
+                answer = self._raise(
+                    key, HUB_ADDED, inputs=inputs, payload=payload, subject=subject, user_id=uid, spent=(ACCEPT_HUB,)
+                )
+                if answer is None:
+                    self.counts["hub_assignments_added"] += 1
+                return self.book.last_outcome
+
+            again = any(r.id in reopened for r in rows)
+            if not again and self._automatic(key, rows, assignments, sent_once, asked):
+                refused = self.additions.refusal(self.book, key, HUB_ADDED, inputs)
+                if refused is None:
+                    self._queue(key, rows[0], assignments[0], payload, subject, ask)
+                    continue
+                payload["refused"] = refused
+            if ask(payload) == "opened" and again:
+                self._log_reopened(key, uid, subject, SENT_ROW)
         self.commit()
+        if self.additions is not None and self.to_send:
+            self.additions.send_all(self, self.to_send)
+
+    # ── 2-way: additions the run sends itself (§5.17, 2W-9A) ────────────
+
+    def _sent_once(self) -> tuple[set[int], set[int]]:
+        """Assignments sent once without arriving (`SENT_ONCE`), and those an
+        admin ever answered about: neither is automatic again."""
+        if self.additions is None or self.additions.since is None:
+            return set(), set()
+        from app.services.airtable_sync.additions import asked_assignments
+
+        marked = {
+            r.hub_id
+            for r in self.db.query(AirtableSyncRecordV2).filter(AirtableSyncRecordV2.entity == ASSIGNMENT_HUB)
+            if SENT_ONCE in (r.hub_sent or {})
+        }
+        return marked, asked_assignments(self.db, HUB_ADDED, REMOVED)
+
+    def _automatic(self, key: str, rows: list[RoleAssignmentV2], assignments: list[dict], sent_once: set[int], asked: set[int]) -> bool:
+        """Whether a run may create the pair's row by itself: ONE hand-made
+        role with ONE Designation, given after 2-way was switched on, and
+        nothing was ever decided about it. A grant by delegation counts like
+        an admin's (owner, 2026-11-25)."""
+        row = rows[0]
+        return (
+            self.additions is not None
+            and len(rows) == 1
+            and len(assignments[0]["designations"]) == 1
+            and self.additions.is_new(row.created_at)
+            and row.id not in sent_once
+            and row.id not in asked
+            and not self.book.ever_answered(key, HUB_ADDED)
+        )
+
+    def _queue(self, key: str, row: RoleAssignmentV2, shown: dict, payload: dict, subject: str, ask: Callable[[dict], Any]) -> None:
+        from app.services.airtable_sync import two_way
+        from app.services.airtable_sync.additions import Addition
+
+        uid = row.user_id
+
+        def send(get_writer, log, actor) -> dict:
+            return two_way.send_assignment_added(
+                self.db, key=key, user_id=uid, shown=shown, data={}, subject=subject, get_writer=get_writer,
+                log=lambda action, **kw: log(ENTITY, action, **kw), actor=actor,
+            )
+
+        self.to_send.append(
+            Addition(
+                table="program_roles", created_at=row.created_at, order=row.id, entity=ENTITY, rid=key, kind=HUB_ADDED,
+                field="", subject=subject, hub_id=uid, payload=payload, send=send, ask=ask,
+            )
+        )
 
     # ── removals ────────────────────────────────────────────────────────
 
@@ -1522,6 +1641,10 @@ class _ProgramRolesStep:
                 field=SENT_ROW,
                 old_value="simulated",
             )
+            self._forget_row(sent)
+            return False
+        if self._reopened(sent.entry):  # D23: "put it back" is asked again
+            self._log_reopened(sent.key, uid, self.subject(*split_key(sent.key)), SENT_ROW)
             self._forget_row(sent)
             return False
         ids = {rec.api_id for rec in self.ctx.snapshot.program_roles}

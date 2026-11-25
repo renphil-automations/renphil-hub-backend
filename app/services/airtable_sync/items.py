@@ -115,6 +115,8 @@ class ItemBook:
         self.counts: dict[str, int] = {}
         # The answer the last `raise_item` set aside as spent, if any.
         self.last_spent: Answer | None = None
+        # The last `raise_item`'s outcome.
+        self.last_outcome = ""
 
     def committed(self) -> None:
         self._journal.clear()
@@ -138,6 +140,15 @@ class ItemBook:
 
     def open_record_ids(self) -> set[str]:
         return {rid for (rid, _k, _f) in self._open}
+
+    def open_item(self, airtable_record_id: str, kind: str, field: str = "") -> AirtableSyncItemV2 | None:
+        return self._open.get((airtable_record_id, kind, field))
+
+    def ever_answered(self, airtable_record_id: str, kind: str, field: str = "") -> bool:
+        """Whether an admin ever answered this kind for this record, whatever
+        its fingerprint was then (2W-9A: what was decided once is never
+        automatic)."""
+        return any(k[:3] == (airtable_record_id, kind, field) for k in self._answered)
 
     def answer(self, airtable_record_id: str, kind: str, field: str = "") -> tuple[str, Any] | None:
         """(resolution, resolution_data) of the remembered answer the last
@@ -191,6 +202,7 @@ class ItemBook:
         else:
             outcome = "opened"
         self._count(f"items_{outcome}")
+        self.last_outcome = outcome
 
         if ctx.dry_run:
             ctx.log(
@@ -261,18 +273,33 @@ class ItemBook:
                     old_value=item.field or None,
                 )
                 continue
-            item.status = "resolved"
-            item.resolution = AUTO_CLOSED
-            item.resolved_at = _utc_now()
-            item.last_run_id = ctx.run_id
-            ctx.log(
-                self.entity,
-                "item_auto_closed",
-                airtable_record_id=rid,
-                hub_id=item.hub_id,
-                subject=item.subject,
-                field=kind,
-                old_value=item.field or None,
-            )
-            del self._open[key]
+            self._close(key, item)
         return dict(self.counts)
+
+    def close(self, airtable_record_id: str, kind: str, field: str = "") -> None:
+        """Close one open item now, with the caller's next commit (2W-9A: the
+        addition it asks about was just sent). Nothing when there is none."""
+        key = (airtable_record_id, kind, field)
+        item = self._open.get(key)
+        if item is None or self.ctx.dry_run:
+            return
+        self._count("items_closed")
+        self._raised.discard(key)
+        self._close(key, item)
+
+    def _close(self, key: _Key, item: AirtableSyncItemV2) -> None:
+        rid, kind, _field = key
+        item.status = "resolved"
+        item.resolution = AUTO_CLOSED
+        item.resolved_at = _utc_now()
+        item.last_run_id = self.ctx.run_id
+        self.ctx.log(
+            self.entity,
+            "item_auto_closed",
+            airtable_record_id=rid,
+            hub_id=item.hub_id,
+            subject=item.subject,
+            field=kind,
+            old_value=item.field or None,
+        )
+        del self._open[key]

@@ -54,6 +54,7 @@ from app.db_v2.models.airtable_sync import (
     AirtableSyncSettingsV2,
 )
 from app.services.airtable_sync import airtable_reader, airtable_writer
+from app.services.airtable_sync.additions import Additions
 from app.services.airtable_sync.airtable_reader import (
     AirtableReadError,
     AirtableSource,
@@ -65,6 +66,7 @@ from app.services.airtable_sync.lock_sweep import ACCESS_REMOVED, release_unauth
 from app.services.airtable_sync.notifications import SyncNotifier
 from app.services.airtable_sync.settings_service import SETTINGS_ROW_ID, AirtableSyncError, RunMode, run_mode
 from app.services.airtable_sync.steps import STEP_FUNCTIONS
+from app.services.airtable_sync.two_way import TWO_WAY
 
 logger = logging.getLogger(__name__)
 
@@ -264,6 +266,9 @@ class RunContext:
     # Origin field is not set). A Hub-made program is listed only when its
     # entry is set (`hub_programs_origin_unset` otherwise).
     scope_origin: dict[str, str | None] = field(default_factory=dict)
+    # 2W-9A (§5.17, D23): what this run may send by itself, and which switches
+    # are on. Only in a 2-way run (None in 1-way); a preview's has no writer.
+    additions: Additions | None = None
 
     def log(
         self,
@@ -276,10 +281,12 @@ class RunContext:
         field: str | None = None,
         old_value: Any = None,
         new_value: Any = None,
+        actor_email: str | None = None,
     ) -> AirtableSyncLogV2:
         """Add one log row to the run (flushed with the step's next commit).
         In a preview this is the ONLY kind of write allowed. Values that are
-        not text are stored as JSON."""
+        not text are stored as JSON. `actor_email`: only the run's own writes
+        to Airtable name one ("sync run", §5.17)."""
         if entity not in ENTITIES:
             raise ValueError(f"Log entity must be one of {', '.join(ENTITIES)}; run-level messages go in the summary.")
         row = AirtableSyncLogV2(
@@ -292,6 +299,7 @@ class RunContext:
             field=field,
             old_value=_as_text(old_value),
             new_value=_as_text(new_value),
+            actor_email=actor_email,
         )
         self.db.add(row)
         return row
@@ -517,6 +525,13 @@ class SyncRunner:
                 review_scopes=started.mode.review_scopes,
                 review_assignments=started.mode.review_assignments,
                 scope_origin=_scope_origin(settings),
+                additions=(
+                    Additions(
+                        run_id=started.run_id, settings=settings, since=started.mode.two_way_since, dry_run=started.dry_run
+                    )
+                    if started.mode.sync_mode == TWO_WAY
+                    else None
+                ),
             )
             for step in started.steps:
                 summary["current_step"] = step

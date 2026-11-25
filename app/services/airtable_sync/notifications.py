@@ -164,6 +164,18 @@ def _step_total(summary: dict | None, keys: tuple[str, ...]) -> int:
     return sum(int(counts.get(k) or 0) for counts in steps.values() if isinstance(counts, dict) for k in keys)
 
 
+def _sent_part(summary: dict | None) -> str:
+    """What the run sent to Airtable by itself (2-way plan §5.11, §5.17),
+    each part only when above zero, so a 1-way note is unchanged."""
+    parts = (
+        ("additions_sent", "sent to Airtable"),
+        ("additions_simulated", "sent to Airtable (simulated)"),
+        ("additions_failed", "could not be sent"),
+    )
+    counted = [(_step_total(summary, (key,)), words) for key, words in parts]
+    return "".join(f", {n} {words}" for n, words in counted if n)
+
+
 def _open_items(db: Session, run_id: int) -> tuple[int, int, int]:
     """(conflicts, warnings, Hub changes): the open items this run raised or
     refreshed."""
@@ -220,6 +232,7 @@ def _end_note(db: Session, run: AirtableSyncRunV2) -> tuple[str, bool]:
         f"{_step_total(run.summary, CREATED_COUNTS)} created, {conflicts} conflicts, {warnings} warnings"
         # Only when above zero (§5.11), so a 1-way note is unchanged.
         + (f", {hub_changes} Hub changes" if hub_changes else "")
+        + _sent_part(run.summary)
     )
     return excerpt, False
 

@@ -177,13 +177,16 @@ class RunMode:
     sync_mode: str = DEFAULT_SYNC_MODE
     review_scopes: bool = False
     review_assignments: bool = False
+    # The line between the backlog and what a run sends by itself (§5.17);
+    # None: nothing is automatic.
+    two_way_since: datetime | None = None
 
 
 def run_mode(row: AirtableSyncSettingsV2) -> RunMode:
     mode = row.sync_mode or DEFAULT_SYNC_MODE
     if mode != "two_way":
         return RunMode(sync_mode=mode)
-    return RunMode(mode, bool(row.review_scopes), bool(row.review_assignments))
+    return RunMode(mode, bool(row.review_scopes), bool(row.review_assignments), row.two_way_since)
 
 
 def _refuse_mode_change_during_accept_hub(db: Session) -> None:

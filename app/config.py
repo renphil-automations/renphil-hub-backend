@@ -407,6 +407,9 @@ class Settings(BaseSettings):
     AIRTABLE_SYNC_WRITE_SCOPES: bool = False  # clusters, programs, the cluster bridge cell
     AIRTABLE_SYNC_WRITE_USERS: bool = False  # Users HR fields and new Users rows
     AIRTABLE_SYNC_WRITE_PROGRAM_ROLES: bool = False  # Program Roles cells, new and deleted rows
+    # 2W-9A (§5.17): the additions one run may send per table (simulated ones
+    # count too); the rest wait for the next run. 0 = a run sends none.
+    AIRTABLE_SYNC_AUTO_ADD_MAX: int = 25
     # The token for writes. Blank → AIRTABLE_API_KEY. A secret: never log it.
     AIRTABLE_SYNC_WRITE_API_KEY: str | None = None
     # Scope names are written to the synced COPIES the sync reads, in the
