@@ -112,6 +112,19 @@ class NormalizeProgramTests(unittest.TestCase):
     def test_casefold_not_just_lower(self) -> None:
         self.assertEqual(normalize_program("STRASSE"), normalize_program("Straße"))
 
+    def test_invisible_format_characters_are_removed(self) -> None:
+        for raw in ("AI​", "﻿AI", "A­I", "A⁠I"):
+            with self.subTest(raw=repr(raw)):
+                self.assertEqual(normalize_program(raw), "ai")
+
+    def test_zero_width_joiners_are_kept(self) -> None:
+        self.assertEqual(normalize_program("A‍I"), "a‍i")
+
+    def test_idempotent(self) -> None:
+        for raw in ("  AI Lab ", "Educación", "STRASSE​"):
+            once = normalize_program(raw)
+            self.assertEqual(normalize_program(once), once)
+
     def test_non_string_is_empty(self) -> None:
         for value in (None, 3, 2.5, True, ["AI"], {"a": 1}):
             with self.subTest(value=value):
@@ -162,6 +175,27 @@ class ProgramMatchTests(unittest.TestCase):
             with self.subTest(sep=repr(sep)):
                 self.assertMatch(f"Health{sep}AI")
                 self.assertMatch(f"AI{sep}Health")
+
+    def test_unicode_line_breaks_separate_and_never_join(self) -> None:
+        for sep in (" ", " ", "\x85", "\v", "\f"):
+            with self.subTest(sep=repr(sep)):
+                self.assertMatch(f"Health{sep}AI")
+                # Joining the two lines into "health ai" would be wrong.
+                self.assertNoMatch(f"Health{sep}AI", names=_names("Health AI"))
+
+    def test_invisible_characters_in_the_cell(self) -> None:
+        self.assertMatch("AI​, Health")
+        self.assertMatch(["﻿AI"])
+
+    def test_raw_names_match_the_same_on_strings_and_lists(self) -> None:
+        raw = frozenset({"  Climate FUTURES ", "Arts, Culture"})
+        self.assertTrue(program_match("climate futures", raw))
+        self.assertTrue(program_match(["climate futures"], raw))
+        self.assertTrue(program_match(["arts,  culture"], raw))
+
+    def test_delimiter_character_in_a_cell_is_just_whitespace(self) -> None:
+        self.assertNoMatch("AI\x1fLab", names=_names("AI"))
+        self.assertMatch("Climate\x1fFutures")
 
     def test_mixed_separators_and_extra_spaces(self) -> None:
         self.assertMatch("Health ,  Bio ;Ops|  \n   Climate   Futures  ")
@@ -741,7 +775,8 @@ class ProgramFilterConfigTests(unittest.TestCase):
         resp = self._put(
             {"programFilterEnabled": True, "programFilterColumn": "Program"}, email=self.VIEWER
         )
-        self.assertIn(resp.status_code, (403, 404), resp.text)
+        # Can view, can't edit: 403 (tabs_v2.access_denied_to_http_exception).
+        self.assertEqual(resp.status_code, 403, resp.text)
         self.assertEqual(self._stored(), before)
 
     def test_stranger_cannot_change_the_settings(self) -> None:
@@ -750,7 +785,8 @@ class ProgramFilterConfigTests(unittest.TestCase):
             {"programFilterEnabled": True, "programFilterColumn": "Program"},
             email="stranger@example.com",
         )
-        self.assertIn(resp.status_code, (403, 404), resp.text)
+        # Can't even view: 404, indistinguishable from a missing component.
+        self.assertEqual(resp.status_code, 404, resp.text)
         self.assertEqual(self._stored(), before)
 
     def test_real_admin_can_change_the_settings(self) -> None:
@@ -831,6 +867,38 @@ class ProgramFilterConfigTests(unittest.TestCase):
         }
         self.assertIsNotNone(update_tab_content_v2(self.db, self.root["documentId"], content))
         stored = self._stored()
+        self.assertNotIn("programFilterEnabled", stored)
+        self.assertNotIn("programFilterColumn", stored)
+
+    def test_canvas_save_drops_the_settings_on_a_new_widget(self) -> None:
+        """A brand-new widget lands with no protected field set; the config
+        PUT that follows the canvas save is the only way in."""
+        layout = {"x": 0, "y": 0, "w": 3, "h": 3, "type": AIRTABLE_WIDGET_TYPE}
+        content = {
+            "schemaVersion": 2,
+            "layout": [
+                {"id": str(self.component_id), **layout},
+                {"id": "new-pf2", **layout, "y": 3},
+            ],
+            "widgets": {
+                str(self.component_id): {"type": AIRTABLE_WIDGET_TYPE, "data": {}},
+                "new-pf2": {
+                    "type": AIRTABLE_WIDGET_TYPE,
+                    "link": "pf2-new-widget",
+                    "data": {"programFilterEnabled": True, "programFilterColumn": "Program"},
+                },
+            },
+        }
+        self.assertIsNotNone(update_tab_content_v2(self.db, self.root["documentId"], content))
+        self.db.expire_all()
+        new = (
+            self.db.query(ComponentV2)
+            .filter(ComponentV2.gridstack_id == self.db.get(ComponentV2, self.component_id).gridstack_id)
+            .filter(ComponentV2.id != self.component_id)
+            .filter(ComponentV2.type == AIRTABLE_WIDGET_TYPE)
+            .one()
+        )
+        stored = dict(_raw_component_data(self.db, new))
         self.assertNotIn("programFilterEnabled", stored)
         self.assertNotIn("programFilterColumn", stored)
 
