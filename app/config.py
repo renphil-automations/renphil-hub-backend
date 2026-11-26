@@ -160,7 +160,10 @@ class Settings(BaseSettings):
     # JSON {"<provider>": <max tool calls per user per UTC day>}, counted on
     # the live ACL check (when a sid is forwarded) in the shared limiter
     # store. Exceeding it revokes that session's family and denies. "{}"
-    # (default): off.
+    # (default): off. This is the HIGH abuse trip-wire, not the everyday
+    # quota: the normal daily quota (warn at 200, block at 300 calls) is
+    # enforced at the MCP server, so set this well above it, e.g.
+    # {"claude": 1000, "chatgpt": 1000, "gemini": 1000}.
     MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON: str = "{}"
 
     @field_validator("MCP_OAUTH_BEARER_PROVIDERS")

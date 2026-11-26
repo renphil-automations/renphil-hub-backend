@@ -14,7 +14,12 @@ Everything here is off by default; an empty setting changes nothing.
   only ever shorter than the global ones.
 * One active refresh family per (user, client)
   (``MCP_OAUTH_SINGLE_FAMILY_PROVIDERS``).
-* Daily tool-call anomaly limits (``MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON``).
+* Daily tool-call anomaly limits (``MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON``),
+  the high abuse trip-wire (the normal daily quota is enforced at the MCP
+  server).
+* Session fingerprint helpers (strict caller address, User-Agent): evidence
+  for Bot Management and the ``session_fingerprint_changed`` audit, never an
+  access decision.
 * Structured audit log lines. They never contain a token, a code, an email or
   an IP address: users and refresh families appear only as keyed HMAC
   digests under a key derived from the server-only ``JWT_SECRET_KEY``.
@@ -391,6 +396,119 @@ def audit_family_revoked(*, family_id: str, reason: str, client_id: str | None =
     audit("family_revoked", level=level, **fields)
 
 
+# ── Session fingerprint (evidence only) ───────────────────────────────────
+#
+# Calls come from the provider's servers, so this is worst-case evidence, not
+# device identity: the strict caller address at /token and the User-Agent.
+# Every helper here is total (never raises; bad input becomes ``None``), so
+# recording a fingerprint can never add a failure mode to a token response.
+
+MAX_USER_AGENT_CHARS = 256
+_MAX_AGENT_PRODUCT_CHARS = 32
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def clean_user_agent(value: object) -> str | None:
+    """User-Agent without control characters, at most 256 characters."""
+    try:
+        if not isinstance(value, str):
+            return None
+        text = _CONTROL_CHARS.sub("", value).strip()[:MAX_USER_AGENT_CHARS].strip()
+    except Exception:
+        return None
+    return text or None
+
+
+def user_agent_product(value: object) -> str | None:
+    """Lower-cased product token (``Claude-User/1.0 (...)`` -> ``claude-user``)."""
+    text = clean_user_agent(value)
+    if not text:
+        return None
+    product = text.split()[0].split("/")[0].strip().lower()[:_MAX_AGENT_PRODUCT_CHARS]
+    return product or None
+
+
+@dataclass(frozen=True)
+class SessionFingerprint:
+    """What /token observed for one code exchange or refresh."""
+
+    ip: str | None
+    user_agent: str | None
+    # Settings used to classify networks for the change audit (not stored).
+    settings: Any = None
+
+
+def session_fingerprint(*, address: object, user_agent: object, settings: Any = None) -> SessionFingerprint:
+    try:
+        parsed = _address(address) if address is not None else None
+        ip = str(parsed) if parsed is not None else None
+    except Exception:
+        ip = None
+    return SessionFingerprint(ip=ip, user_agent=clean_user_agent(user_agent), settings=settings)
+
+
+def network_label(settings: Any, ip: object) -> str | None:
+    """Log-safe network class of an address: the provider whose
+    ``MCP_OAUTH_PROVIDER_SOURCE_CIDRS_JSON`` ranges contain it, else
+    ``outside``. Without (valid) provider ranges: a keyed digest of its /16
+    (IPv4) or /32 (IPv6) network. ``None``: no usable address."""
+    try:
+        address = _address(ip) if ip is not None else None
+        if address is None:
+            return None
+        networks = provider_source_networks(settings)
+        if isinstance(networks, dict) and networks:
+            for provider in sorted(networks):
+                if _inside(address, networks[provider]):
+                    return provider
+            return "outside"
+        prefix = MIN_IPV4_PREFIX if address.version == 4 else MIN_IPV6_PREFIX
+        network = ipaddress.ip_network(f"{address}/{prefix}", strict=False)
+        return "net-" + audit_digest("network", str(network))
+    except Exception:
+        return None
+
+
+def fingerprint_changes(settings: Any, *, previous_ip: object, previous_user_agent: object, current: SessionFingerprint) -> tuple[str, ...]:
+    """``("user_agent", "network")`` subset that changed. Only a change from
+    a known previous value counts (families without a recorded fingerprint,
+    or a first observation, are not a change)."""
+    try:
+        reasons: list[str] = []
+        before = user_agent_product(previous_user_agent)
+        if before is not None and before != user_agent_product(current.user_agent):
+            reasons.append("user_agent")
+        before_network = network_label(settings, previous_ip)
+        if before_network is not None and before_network != network_label(settings, current.ip):
+            reasons.append("network")
+        return tuple(reasons)
+    except Exception:
+        return ()
+
+
+def audit_fingerprint_changed(*, family_id: str, subject: object, client_id: str | None, client_kind: str | None,
+                              previous_ip: object, previous_user_agent: object, current: SessionFingerprint | None) -> None:
+    """``session_fingerprint_changed`` (WARNING, category ``session``) when
+    the User-Agent product or the network class moved since the family's
+    last use. Logs only digests, provider names / ``outside`` and the
+    User-Agent product token; never an IP address or the full User-Agent."""
+    if current is None:
+        return
+    try:
+        settings = current.settings
+        reasons = fingerprint_changes(settings, previous_ip=previous_ip, previous_user_agent=previous_user_agent, current=current)
+        if not reasons:
+            return
+        audit(
+            "session_fingerprint_changed", level=logging.WARNING, category="session", reason="+".join(reasons),
+            client_kind=client_kind, client_id=client_id, family=family_ref(family_id), user=user_ref(subject),
+            previous_network=network_label(settings, previous_ip) or "-", current_network=network_label(settings, current.ip) or "-",
+            previous_agent=user_agent_product(previous_user_agent) or "-", current_agent=user_agent_product(current.user_agent) or "-",
+        )
+    except Exception:  # evidence only: never break a token response
+        pass
+
+
 def notify_user_of_anomaly(*, provider: str, subject_digest: str, family_digest: str) -> None:
     """TODO(mcp-anomaly-notify): tell the user (and/or admins) that a
     connector session was revoked for unusual volume. Deliberately a no-op:
@@ -401,29 +519,37 @@ def notify_user_of_anomaly(*, provider: str, subject_digest: str, family_digest:
 __all__ = [
     "INVALID",
     "MAX_PROVIDER_ACCESS_TOKEN_TTL_SECONDS",
+    "MAX_USER_AGENT_CHARS",
     "McpOAuthHardeningConfigError",
     "SID_CLAIM",
     "SID_HEADER",
+    "SessionFingerprint",
     "TokenLifetimes",
     "address_in",
     "anomaly_limit",
     "audit",
     "audit_digest",
     "audit_family_revoked",
+    "audit_fingerprint_changed",
     "check_provider_token_policy",
+    "clean_user_agent",
     "family_ref",
+    "fingerprint_changes",
     "in_any_provider_network",
     "is_valid_sid",
+    "network_label",
     "notify_user_of_anomaly",
     "parse_anomaly_limits",
     "parse_provider_set",
     "parse_provider_source_cidrs",
     "parse_provider_token_policy",
     "provider_source_networks",
+    "session_fingerprint",
     "session_live_check_enabled",
     "single_family_providers",
     "strict_client_address",
     "token_lifetimes",
     "trusted_proxies",
+    "user_agent_product",
     "user_ref",
 ]
