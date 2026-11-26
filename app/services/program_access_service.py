@@ -21,7 +21,8 @@ an assignment, or renaming a scope, applies on the next request.
 Sync code on purpose: callers run it inside the `asyncio.to_thread` step that
 already resolves the component bundle and access, passing that request's
 `RbacClosures` (or the router's `_LazyRbacClosures`) so no second snapshot of
-the scope graph is built. Not called from any route yet (PF-3).
+the scope graph is built. Called by `routers/airtable.py`
+(`_resolve_airtable_read`, the own-token previews, the Agent's personal context).
 """
 
 from __future__ import annotations
