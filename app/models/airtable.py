@@ -328,8 +328,8 @@ class AirtableChartPreviewRequest(BaseModel):
     personalizeEnabled: bool = False
     personalizeColumn: str | None = None
     # Program filter (plan_airtable_program_filter_2026-11-25.md §4.1).
-    # Accepted so the panel can send its in-progress settings, but NOT USED
-    # yet: the preview applies no program filter until PF-3.
+    # The panel's in-progress settings: the preview filters `rows` with them,
+    # using the caller's own programs (PF-3), like the email filter.
     programFilterEnabled: bool = False
     programFilterColumn: str | None = None
     groupField: str | None = None
@@ -372,8 +372,8 @@ class AirtableEditorPreviewRequest(BaseModel):
     personalizeEnabled: bool = False
     personalizeColumn: str | None = None
     # Program filter (plan_airtable_program_filter_2026-11-25.md §4.1).
-    # Accepted so the panel can send its in-progress settings, but NOT USED
-    # yet: the preview applies no program filter until PF-3.
+    # The panel's in-progress settings: the preview filters `rows` with them,
+    # using the caller's own programs (PF-3), like the email filter.
     programFilterEnabled: bool = False
     programFilterColumn: str | None = None
     # Table widget default view (advanced-filters plan §11): each is

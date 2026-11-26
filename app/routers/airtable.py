@@ -174,8 +174,11 @@ from app.services.access_visibility_service import (
     granted_single_node,
     resolve_viewer_access,
 )
+from app.helpers.airtable_program_filter import ProgramAccess
+from app.services.airtable_row_filter import ProgramFilter
 from app.services.airtable_service import AirtableService
 from app.services.edit_lock_service import EditSession
+from app.services.program_access_service import program_access_for_user
 from app.services.gemini_service import GeminiService
 from app.services.gridstack_service import (
     AirtableComponentBundle,
@@ -303,23 +306,65 @@ def _resolve_airtable_bundle_and_access(
     read unfiltered rows. A viewer then gets the same `(bundle, False)` as a
     stranger, so the router's 404 stays identical for both.
     """
+    bundle, granted, _program_access = _resolve_airtable_read(
+        db, link, current, require_edit=require_edit, program_filter_enabled=False
+    )
+    return bundle, granted
+
+
+def _resolve_airtable_read(
+    db: Session,
+    link: str,
+    current: CurrentHubUser,
+    *,
+    require_edit: bool = False,
+    program_filter_enabled: bool | None = None,
+) -> tuple[AirtableComponentBundle | None, bool, ProgramAccess | None]:
+    """`_resolve_airtable_bundle_and_access` plus the caller's
+    `ProgramAccess`, all in the SAME `asyncio.to_thread` call
+    (plan_airtable_program_filter_2026-11-25.md §4.3, PF-3).
+
+    `program_filter_enabled`: None reads the component's STORED
+    `programFilterEnabled` (the viewer routes); the editor previews pass the
+    request body's value instead. Access is computed only when the filter is
+    on and the caller was granted, so a component with the filter off costs
+    nothing extra. It reuses the request's one `_LazyRbacClosures`, so no
+    second snapshot of the scope graph is built. Always the REAL caller
+    (`current`), never a View As identity (D4).
+
+    Returns `(bundle, granted, program_access)`; `program_access` is None
+    when the filter is off, the caller is not granted, or the link is
+    unknown.
+    """
     bundle = get_airtable_component_bundle(db, link)
     if bundle is None:
-        return None, False
+        return None, False, None
 
     closures = _LazyRbacClosures(db)
     if is_hub_admin(db, current, closures=closures):
-        return bundle, True
+        granted = True
+    else:
+        granted = granted_single_node(
+            db,
+            current.hub_user_id,
+            ("component", bundle.component_id),
+            is_admin=False,
+            closures=closures,
+            edit_only=require_edit,
+        )
 
-    granted = granted_single_node(
-        db,
-        current.hub_user_id,
-        ("component", bundle.component_id),
-        is_admin=False,
-        closures=closures,
-        edit_only=require_edit,
-    )
-    return bundle, granted
+    program_access: ProgramAccess | None = None
+    if granted:
+        enabled = (
+            bool((bundle.config or {}).get("programFilterEnabled"))
+            if program_filter_enabled is None
+            else bool(program_filter_enabled)
+        )
+        if enabled:
+            program_access = program_access_for_user(
+                db, current.hub_user_id, closures=closures
+            )
+    return bundle, granted, program_access
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -534,6 +579,11 @@ async def _warm_after_config_save(link: str) -> None:
             filters=stored.get("filters") or None,
             personalize_enabled=bool(config.get("personalizeEnabled")),
             personalize_column=config.get("personalizeColumn"),
+            # Same stored settings every reader uses, through the same
+            # `program_cache_column` helper inside, so the warmed key is the
+            # key a viewer reads (plan_airtable_program_filter §4.6).
+            program_filter_enabled=bool(config.get("programFilterEnabled")),
+            program_filter_column=config.get("programFilterColumn"),
         )
         logger.info("Airtable warm-on-save: link=%s -> %s", link, outcome)
     except Exception:
@@ -584,8 +634,8 @@ async def get_airtable_component_rows(
     # plan_ac_enforcement_closeout_2026-09-09.md) runs in the SAME thread —
     # see `_resolve_airtable_bundle_and_access`'s own docstring for why it
     # is not a second `Depends(get_viewer_access)`.
-    bundle, granted = await asyncio.to_thread(
-        _resolve_airtable_bundle_and_access, db, link, current
+    bundle, granted, program_access = await asyncio.to_thread(
+        _resolve_airtable_read, db, link, current
     )
     if bundle is None or not granted:
         # Same message and status for "no such widget" and "you cannot see
@@ -631,6 +681,7 @@ async def get_airtable_component_rows(
         filters=stored.get("filters") or None,
         personalize_enabled=bool(config.get("personalizeEnabled")),
         personalize_column=config.get("personalizeColumn"),
+        program_filter=ProgramFilter.from_config(config, program_access),
         cursor=cursor,
         order=ao.widget_default_order(
             default_group=stored.get("defaultGroup"),
@@ -673,8 +724,8 @@ async def get_airtable_component_metric(
     # — see the comments there, including why the access check rides the
     # same to_thread call as the bundle fetch instead of a second
     # Depends(get_viewer_access).
-    bundle, granted = await asyncio.to_thread(
-        _resolve_airtable_bundle_and_access, db, link, current
+    bundle, granted, program_access = await asyncio.to_thread(
+        _resolve_airtable_read, db, link, current
     )
     if bundle is None or not granted:
         raise HTTPException(
@@ -710,6 +761,7 @@ async def get_airtable_component_metric(
         filters=stored.get("filters") or None,
         personalize_enabled=bool(config.get("personalizeEnabled")),
         personalize_column=config.get("personalizeColumn"),
+        program_filter=ProgramFilter.from_config(config, program_access),
         **_metric_count_options(stored),
     )
 
@@ -767,6 +819,12 @@ async def preview_airtable_component_chart(
     # comments there. Deliberately not extracted into a shared helper for
     # this first duplication (two call sites); a third would earn one.
     body_pat = (body.pat or "").strip()
+    # Program filter settings come from the BODY here (the unsaved panel
+    # state, plan_airtable_program_filter_2026-11-25.md PF-3), the viewer's
+    # access from the caller, exactly as the email filter uses the caller's
+    # email. The `link` shape already needs edit (PF-1).
+    program_on = bool(body.programFilterEnabled)
+    program_access: ProgramAccess | None = None
     body_url = (body.sourceUrl or "").strip()
     link = (body.link or "").strip() or None
 
@@ -778,6 +836,13 @@ async def preview_airtable_component_chart(
             )
         url, api_key = body_url, body_pat
         link = None
+        if program_on:
+            # Own token: no component to resolve, but the program filter
+            # still uses the CALLER's own programs (PF-3), off the event
+            # loop like every other DB read here.
+            program_access = await asyncio.to_thread(
+                program_access_for_user, db, current.hub_user_id
+            )
 
     elif link:
         # §5 of plan_ac_enforcement_closeout_2026-09-09.md gates only THIS
@@ -786,8 +851,13 @@ async def preview_airtable_component_chart(
         # EDIT, not view (plan_airtable_program_filter_2026-11-25.md §4.8):
         # personalization and filters come from the body here, so a viewer
         # could otherwise read the stored token's unfiltered aggregates.
-        bundle, granted = await asyncio.to_thread(
-            _resolve_airtable_bundle_and_access, db, link, current, require_edit=True
+        bundle, granted, program_access = await asyncio.to_thread(
+            _resolve_airtable_read,
+            db,
+            link,
+            current,
+            require_edit=True,
+            program_filter_enabled=program_on,
         )
         if bundle is None or not granted:
             raise HTTPException(
@@ -839,6 +909,15 @@ async def preview_airtable_component_chart(
         filters=body.filters or None,
         personalize_enabled=bool(body.personalizeEnabled),
         personalize_column=body.personalizeColumn,
+        program_filter=(
+            ProgramFilter(
+                enabled=True,
+                column=body.programFilterColumn,
+                access=program_access,
+            )
+            if program_on
+            else None
+        ),
         max_groups=body.maxGroups,
         group_sort=body.groupSort,
         # The preview legitimately takes the UNSAVED dedupe settings from
@@ -880,8 +959,8 @@ async def get_airtable_component_chart(
 
     # Same bundle+access/source-url/pat shape as get_airtable_component_metric
     # — see the comments there.
-    bundle, granted = await asyncio.to_thread(
-        _resolve_airtable_bundle_and_access, db, link, current
+    bundle, granted, program_access = await asyncio.to_thread(
+        _resolve_airtable_read, db, link, current
     )
     if bundle is None or not granted:
         raise HTTPException(
@@ -917,6 +996,7 @@ async def get_airtable_component_chart(
         filters=stored.get("filters") or None,
         personalize_enabled=bool(config.get("personalizeEnabled")),
         personalize_column=config.get("personalizeColumn"),
+        program_filter=ProgramFilter.from_config(config, program_access),
         max_groups=stored.get("maxGroups"),
         group_sort=stored.get("groupSort") or "value_desc",
         # Stored data only, never the request — the Metric's own reader.
@@ -960,8 +1040,8 @@ async def get_airtable_component_drilldown(
 
     # Same bundle+access/source-url/pat shape as get_airtable_component_metric
     # — see the comments there.
-    bundle, granted = await asyncio.to_thread(
-        _resolve_airtable_bundle_and_access, db, link, current
+    bundle, granted, program_access = await asyncio.to_thread(
+        _resolve_airtable_read, db, link, current
     )
     if bundle is None or not granted:
         raise HTTPException(
@@ -1029,6 +1109,7 @@ async def get_airtable_component_drilldown(
         filters=stored.get("filters") or None,
         personalize_enabled=bool(config.get("personalizeEnabled")),
         personalize_column=config.get("personalizeColumn"),
+        program_filter=ProgramFilter.from_config(config, program_access),
         count_field=count_options.get("count_field"),
         count_ignore_empty=bool(count_options.get("count_ignore_empty")),
         group_field=stored.get("groupField") or None,
@@ -1432,6 +1513,15 @@ async def get_airtable_component_index_snapshot(
         or None
     )
 
+    # The program filter makes rows viewer-specific exactly like the email
+    # filter (plan_airtable_program_filter_2026-11-25.md §4.7): with EITHER
+    # on, no row may enter the shared index, which every Agent user can
+    # read. Reported to the Agent as `personalize_enabled=True` with the
+    # same `personalized_live_only` reason, so the Agent needs no change.
+    # The flag alone decides, field or not (on with no field serves nobody).
+    program_filter_enabled = bool(config.get("programFilterEnabled"))
+    viewer_specific = personalize_enabled or program_filter_enabled
+
     pat_available = bool(
         str(bundle.pat or "").strip()
     )
@@ -1443,7 +1533,7 @@ async def get_airtable_component_index_snapshot(
         "view_id": view_id,
         "selected_columns": selected_columns,
         "filters": filters,
-        "personalize_enabled": personalize_enabled,
+        "personalize_enabled": viewer_specific,
         "personalize_column": personalize_column,
         # Empty for every non-chart widget (the Metric passes its own).
         **chart_extras,
@@ -1506,10 +1596,10 @@ async def get_airtable_component_index_snapshot(
             **_metric_count_options(stored),
         )
 
-    # Personalized row data is viewer-specific. The index gets only the
-    # component's shared configuration/schema context; no caller identity
-    # is supplied and no row fetch is performed.
-    if personalize_enabled:
+    # Personalized (email or program filtered) row data is viewer-specific.
+    # The index gets only the component's shared configuration/schema
+    # context; no caller identity is supplied and no row fetch is performed.
+    if viewer_specific:
         return AirtableWidgetIndexSnapshotResponse(
             **common,
             fields=selected_columns,
@@ -1614,6 +1704,17 @@ def _airtable_component_visible_to(
     return db.query(ComponentV2).filter(ComponentV2.id == bundle.component_id).first()
 
 
+def _agent_program_access(db: Session, email: str) -> ProgramAccess:
+    """The verified Agent user's `ProgramAccess` (plan_airtable_program_filter_
+    2026-11-25.md §4.7). Sync, run via `asyncio.to_thread`. An email with no
+    `hub_users` row holds no programs (`_airtable_component_visible_to`
+    already refuses such a caller, so this is only a fail-closed default)."""
+    hub_user = user_db_service.find_user_by_email(db, email)
+    if hub_user is None:
+        return ProgramAccess()
+    return program_access_for_user(db, hub_user.id)
+
+
 def _airtable_personal_source_shell(
     *,
     component: Any,
@@ -1646,6 +1747,13 @@ async def get_airtable_personal_context(
     discovers saved personalized widgets the caller can actually view, applies
     each widget's saved filters and saved personalization column, and uses the
     verified Agent identity as the row-level email.
+
+    A widget counts as personalized when its email filter OR its program
+    filter is on (plan_airtable_program_filter_2026-11-25.md §4.7). The
+    program filter uses the verified Agent user's own programs
+    (`program_access_for_user`, computed at most once per request and only
+    when a visible widget has the filter on). A widget with only the
+    program filter gets no email filter. Chart widgets stay out, as before.
     """
 
     email = str(identity.get("email") or "").strip().lower()
@@ -1656,6 +1764,11 @@ async def get_airtable_personal_context(
 
     sources: list[dict[str, Any]] = []
     overall_complete = total_links <= _AIRTABLE_PERSONAL_MAX_COMPONENTS
+
+    # The Agent user's programs, read once, lazily (A5: never cached across
+    # requests).
+    agent_program_access: ProgramAccess | None = None
+    agent_program_access_loaded = False
 
     for link in links:
         component = await asyncio.to_thread(
@@ -1682,9 +1795,23 @@ async def get_airtable_personal_context(
         config = bundle.config or {}
         personalize_enabled = bool(config.get("personalizeEnabled"))
         personalize_column = str(config.get("personalizeColumn") or "").strip()
+        program_filter_enabled = bool(config.get("programFilterEnabled"))
 
-        if not personalize_enabled or not personalize_column:
+        # Email filter usable, or program filter on. An email filter that is
+        # on with no column is still passed through below when the program
+        # filter brings the widget in, so it blocks here exactly as it does
+        # on the dashboard instead of being ignored.
+        if not (personalize_enabled and personalize_column) and not program_filter_enabled:
             continue
+
+        program_filter: ProgramFilter | None = None
+        if program_filter_enabled:
+            if not agent_program_access_loaded:
+                agent_program_access = await asyncio.to_thread(
+                    _agent_program_access, db, email
+                )
+                agent_program_access_loaded = True
+            program_filter = ProgramFilter.from_config(config, agent_program_access)
 
         shell = _airtable_personal_source_shell(
             component=component,
@@ -1718,8 +1845,9 @@ async def get_airtable_personal_context(
                     aggregation=stored.get("aggregation") or "count",
                     sum_field=stored.get("sumField") or None,
                     filters=stored.get("filters") or None,
-                    personalize_enabled=True,
-                    personalize_column=personalize_column,
+                    personalize_enabled=personalize_enabled,
+                    personalize_column=personalize_column or None,
+                    program_filter=program_filter,
                     **_metric_count_options(stored),
                 )
 
@@ -1764,8 +1892,9 @@ async def get_airtable_personal_context(
                     caller_email=email,
                     selected_columns=stored.get("selectedColumns") or None,
                     filters=stored.get("filters") or None,
-                    personalize_enabled=True,
-                    personalize_column=personalize_column,
+                    personalize_enabled=personalize_enabled,
+                    personalize_column=personalize_column or None,
+                    program_filter=program_filter,
                     cursor=cursor,
                 )
 
@@ -1920,8 +2049,8 @@ async def get_airtable_component_rows_full(
 
     # Same bundle+access/source-url/pat shape as get_airtable_component_rows
     # and get_airtable_component_metric — see the comments there.
-    bundle, granted = await asyncio.to_thread(
-        _resolve_airtable_bundle_and_access, db, link, current
+    bundle, granted, program_access = await asyncio.to_thread(
+        _resolve_airtable_read, db, link, current
     )
     if bundle is None or not granted:
         raise HTTPException(
@@ -1975,6 +2104,7 @@ async def get_airtable_component_rows_full(
         filters=stored.get("filters") or None,
         personalize_enabled=bool(config.get("personalizeEnabled")),
         personalize_column=config.get("personalizeColumn"),
+        program_filter=ProgramFilter.from_config(config, program_access),
     )
 
 
@@ -2076,6 +2206,11 @@ async def _refresh_one(
             filters=stored.get("filters") or None,
             personalize_enabled=bool(config.get("personalizeEnabled")),
             personalize_column=config.get("personalizeColumn"),
+            # Same stored settings every reader uses, through the same
+            # `program_cache_column` helper inside, so the warmed key is the
+            # key a viewer reads (plan_airtable_program_filter §4.6).
+            program_filter_enabled=bool(config.get("programFilterEnabled")),
+            program_filter_column=config.get("programFilterColumn"),
         )
         counter = _REFRESH_OUTCOME_COUNTER.get(outcome)
         if counter is None:
@@ -2216,6 +2351,12 @@ async def preview_airtable_component(
     user = current.info
 
     body_pat = (body.pat or "").strip()
+    # Program filter settings come from the BODY here (the unsaved panel
+    # state, plan_airtable_program_filter_2026-11-25.md PF-3), the viewer's
+    # access from the caller, exactly as the email filter uses the caller's
+    # email. The `link` shape already needs edit (PF-1).
+    program_on = bool(body.programFilterEnabled)
+    program_access: ProgramAccess | None = None
     body_url = (body.sourceUrl or "").strip()
     link = (body.link or "").strip()
 
@@ -2228,6 +2369,13 @@ async def preview_airtable_component(
                 detail="sourceUrl is required when supplying a pat",
             )
         url, api_key = body_url, body_pat
+        if program_on:
+            # Own token: no component to resolve, but the program filter
+            # still uses the CALLER's own programs (PF-3), off the event
+            # loop like every other DB read here.
+            program_access = await asyncio.to_thread(
+                program_access_for_user, db, current.hub_user_id
+            )
 
     elif link:
         # config + pat + access from one resolve rather than two. Plain sync
@@ -2240,8 +2388,13 @@ async def preview_airtable_component(
         # personalizeEnabled/filters/selectedColumns come from the body
         # here, so a viewer could otherwise send `personalizeEnabled: false`
         # and read up to 100 unfiltered rows with the stored token.
-        bundle, granted = await asyncio.to_thread(
-            _resolve_airtable_bundle_and_access, db, link, current, require_edit=True
+        bundle, granted, program_access = await asyncio.to_thread(
+            _resolve_airtable_read,
+            db,
+            link,
+            current,
+            require_edit=True,
+            program_filter_enabled=program_on,
         )
         if bundle is None or not granted:
             raise HTTPException(
@@ -2293,6 +2446,15 @@ async def preview_airtable_component(
         filters=body.filters or None,
         personalize_enabled=bool(body.personalizeEnabled),
         personalize_column=body.personalizeColumn,
+        program_filter=(
+            ProgramFilter(
+                enabled=True,
+                column=body.programFilterColumn,
+                access=program_access,
+            )
+            if program_on
+            else None
+        ),
         order=ao.widget_default_order(
             default_group=body.defaultGroup, default_sort=body.defaultSort
         ),
