@@ -248,7 +248,7 @@ class _LazyRbacClosures:
 
 
 def _resolve_airtable_bundle_and_access(
-    db: Session, link: str, current: CurrentHubUser
+    db: Session, link: str, current: CurrentHubUser, *, require_edit: bool = False
 ) -> tuple[AirtableComponentBundle | None, bool]:
     """Bundle fetch + access check, run TOGETHER in one `asyncio.to_thread`
     call from each of the six routes below.
@@ -293,6 +293,15 @@ def _resolve_airtable_bundle_and_access(
     `granted_single_node` reuses the SAME already-built snapshot rather
     than building a second one — the fix for the double-build the previous
     shape of this function had (bare `closures=None` to both calls).
+
+    `require_edit=True` answers EDIT instead of view (`granted_single_node`'s
+    `edit_only`, the same single-node edit check `task_manager.py` uses).
+    The two editor previews pass it for their `link` shape
+    (plan_airtable_program_filter_2026-11-25.md §4.8): they take
+    `personalizeEnabled`/`filters` from the request body and read with the
+    STORED token, so view alone let any viewer turn personalization off and
+    read unfiltered rows. A viewer then gets the same `(bundle, False)` as a
+    stranger, so the router's 404 stays identical for both.
     """
     bundle = get_airtable_component_bundle(db, link)
     if bundle is None:
@@ -308,6 +317,7 @@ def _resolve_airtable_bundle_and_access(
         ("component", bundle.component_id),
         is_admin=False,
         closures=closures,
+        edit_only=require_edit,
     )
     return bundle, granted
 
@@ -723,7 +733,8 @@ Chart configuration fields and the in-canvas edit preview.
 
 Same two-shape resolution as `/airtable/component/preview`: send **either**
 your own `pat` + `sourceUrl`, **or** a `link` alone (token and source URL
-come from storage, and the widget's access control applies). A `sourceUrl`
+come from storage, and the caller needs **edit** on the widget, otherwise
+404). A `sourceUrl`
 that differs from the stored one while relying on the stored token is
 rejected.
 
@@ -762,8 +773,11 @@ async def preview_airtable_component_chart(
         # §5 of plan_ac_enforcement_closeout_2026-09-09.md gates only THIS
         # branch — the body-pat branch above never resolves a component and
         # needs no fold, the caller supplied their own credential.
+        # EDIT, not view (plan_airtable_program_filter_2026-11-25.md §4.8):
+        # personalization and filters come from the body here, so a viewer
+        # could otherwise read the stored token's unfiltered aggregates.
         bundle, granted = await asyncio.to_thread(
-            _resolve_airtable_bundle_and_access, db, link, current
+            _resolve_airtable_bundle_and_access, db, link, current, require_edit=True
         )
         if bundle is None or not granted:
             raise HTTPException(
@@ -2172,8 +2186,9 @@ Preview settings that have not been saved yet — used by the Property Panel's
 column dropdowns and the in-canvas edit preview.
 
 Send **either** your own `pat` + `sourceUrl` (nothing is borrowed), **or** a
-`link` alone (token and source URL both come from storage, and the widget's
-access control applies). Sending a `sourceUrl` that differs from the stored
+`link` alone (token and source URL both come from storage, and the caller
+needs **edit** on the widget, otherwise 404: personalization and filters
+come from this request, so view alone is not enough). Sending a `sourceUrl` that differs from the stored
 one while relying on the stored token is rejected: a different table needs
 its own token.
 
@@ -2211,8 +2226,12 @@ async def preview_airtable_component(
         # plan_ac_enforcement_closeout_2026-09-09.md gates only THIS
         # branch — the body-pat branch above never resolves a component and
         # needs no fold, the caller supplied their own credential.
+        # EDIT, not view (plan_airtable_program_filter_2026-11-25.md §4.8):
+        # personalizeEnabled/filters/selectedColumns come from the body
+        # here, so a viewer could otherwise send `personalizeEnabled: false`
+        # and read up to 100 unfiltered rows with the stored token.
         bundle, granted = await asyncio.to_thread(
-            _resolve_airtable_bundle_and_access, db, link, current
+            _resolve_airtable_bundle_and_access, db, link, current, require_edit=True
         )
         if bundle is None or not granted:
             raise HTTPException(
