@@ -171,6 +171,9 @@ class UpdateBotSettingsRequest(BaseModel):
     mcp_claude_verification: _VerificationState | None = None
     mcp_chatgpt_verification: _VerificationState | None = None
     mcp_gemini_verification: _VerificationState | None = None
+    # Data tools switched off for every external AI client (Claude, ChatGPT,
+    # Gemini). Replaces the stored list when given; the Hub Agent is unaffected.
+    mcp_external_tools_disabled: list[str] | None = Field(default=None, max_length=32)
     # Optimistic concurrency: the id of the active configuration version the
     # administrator's form was loaded from. A save based on an older version
     # is rejected with 409 rather than silently overwriting a newer change,
@@ -922,11 +925,22 @@ def _last_successful_mcp_call(db: Session) -> datetime | None:
 
 def _mcp_status_payload(db: Session, active_settings: dict) -> dict:
     from app.config import get_settings as get_app_settings
-    from app.services.mcp_access_policy import load_approved_clients, normalized_mcp_settings, provider_readiness
+    from app.services.mcp_access_policy import (
+        EXTERNAL_TOOL_LABELS,
+        EXTERNAL_TOOL_NAMES,
+        load_approved_clients,
+        normalized_mcp_settings,
+        provider_readiness,
+    )
 
     approved = load_approved_clients(get_app_settings())
     values = normalized_mcp_settings(active_settings)
+    disabled = set(values["mcp_external_tools_disabled"])
     return {
+        "external_tools": [
+            {"name": name, "label": EXTERNAL_TOOL_LABELS[name], "enabled": name not in disabled}
+            for name in EXTERNAL_TOOL_NAMES
+        ],
         "runtime": _mcp_runtime_probe(),
         "checked_at": _now(),
         "last_successful_call_at": _last_successful_mcp_call(db),
@@ -946,6 +960,14 @@ def _apply_mcp_settings(request: "UpdateBotSettingsRequest", settings: dict) -> 
     approved = None
     if request.mcp_external_connections_enabled is not None:
         settings["mcp_external_connections_enabled"] = request.mcp_external_connections_enabled
+    if request.mcp_external_tools_disabled is not None:
+        from app.services.mcp_access_policy import EXTERNAL_TOOL_NAMES, normalized_disabled_tools
+
+        unknown = sorted({name for name in request.mcp_external_tools_disabled if name not in EXTERNAL_TOOL_NAMES})
+        if unknown:
+            raise HTTPException(status_code=422, detail="Unknown MCP tool name.")
+        # Stored as a list (JSON); catalogue order, no duplicates.
+        settings["mcp_external_tools_disabled"] = list(normalized_disabled_tools(request.mcp_external_tools_disabled))
     for provider in EXTERNAL_PROVIDERS:
         enabled = getattr(request, f"mcp_{provider}_enabled")
         verification = getattr(request, f"mcp_{provider}_verification")

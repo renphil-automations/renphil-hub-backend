@@ -171,19 +171,28 @@ def get_granted_nodes(
     return _build_live_acl_response(identity, db)
 
 
-def _require_mcp_client_admission(db: Session, client_id: str) -> str:
+def _require_mcp_client_admission(db: Session, client_id: str, tool: str | None = None) -> str:
     """Re-check MCP client admission on every capability call.
 
     ``client_id`` is the verified ``client_id`` claim of the Hub-issued OAuth
     token, forwarded by the Agent capability API after RS256 verification (the
     endpoint itself requires the Agent service credential). Bot Management's
     master and per-provider toggles and the exact client mapping therefore take
-    effect on the next tool call rather than at token expiry.
+    effect on the next tool call rather than at token expiry. ``tool`` (the data
+    tool being called, sent by the Agent) is checked against Bot Management's
+    per-tool switch for external clients.
     """
     state = db.get(BotConfigurationStateV2, 1)
     version = db.get(BotConfigurationVersionV2, state.active_version_id) if state else None
     active = version.settings if version and isinstance(version.settings, dict) else {}
-    decision = admit_client(active_settings=active, client_id=client_id, approved=load_approved_clients(get_settings()))
+    decision = admit_client(
+        active_settings=active, client_id=client_id, approved=load_approved_clients(get_settings()), tool=tool,
+    )
+    if decision.reason in ("tool_disabled", "tool_unknown", "tool_unspecified"):
+        hardening.audit(
+            "mcp_tool_denied", level=logging.WARNING, category="tool", reason=decision.reason,
+            client_kind=decision.client_kind, client_id=client_id,
+        )
     if not decision.allowed or decision.client_kind is None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -312,6 +321,7 @@ def _require_live_mcp_session(
 @router.get("/verified-granted-nodes", include_in_schema=False)
 def get_verified_granted_nodes(
     client_id: str | None = Query(default=None, min_length=1, max_length=512),
+    tool: str | None = Query(default=None, min_length=1, max_length=64),
     identity: AgentIdentity = Depends(require_agent_identity),
     db: Session = Depends(get_db_v2),
     mcp_sid: Annotated[str | None, Header(alias=hardening.SID_HEADER)] = None,
@@ -331,7 +341,8 @@ def get_verified_granted_nodes(
     External clients are also subject to the opt-in session checks
     (``X-RenPhil-MCP-Sid``; see ``_require_live_mcp_session``).
     """
-    client_kind = _require_mcp_client_admission(db, client_id) if client_id is not None else None
+    tool_name = tool if isinstance(tool, str) else None  # a direct call passes FastAPI's Query default
+    client_kind = _require_mcp_client_admission(db, client_id, tool_name) if client_id is not None else None
     if client_kind is not None:
         _require_live_mcp_session(
             db, client_kind=client_kind, client_id=client_id, email=identity.email, sid=mcp_sid, anomaly=mcp_anomaly,

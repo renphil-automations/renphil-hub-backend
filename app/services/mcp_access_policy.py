@@ -33,6 +33,26 @@ from urllib.parse import urlparse
 
 EXTERNAL_PROVIDERS: tuple[str, ...] = ("claude", "chatgpt", "gemini")
 PROVIDER_LABELS = {"claude": "Claude", "chatgpt": "ChatGPT", "gemini": "Gemini"}
+
+# Data tools an external AI client can reach through MCP (the Agent capability
+# API's tool names; MCP's hub_search_multi runs as hub_search calls). Bot
+# Management can switch any of them off for every external client at once
+# (``mcp_external_tools_disabled``); the Hub Agent is never affected.
+EXTERNAL_TOOL_NAMES: tuple[str, ...] = (
+    "hub_search", "airtable_search", "airtable_live", "airtable_personal", "person_lookup",
+    "program_lookup", "table_count", "table_list", "drive_search",
+)
+EXTERNAL_TOOL_LABELS = {
+    "hub_search": "Hub search",
+    "airtable_search": "Airtable search (indexed)",
+    "airtable_live": "Airtable live query",
+    "airtable_personal": "The user's own Airtable records",
+    "person_lookup": "People directory lookup",
+    "program_lookup": "Program lookup",
+    "table_count": "Count Hub users",
+    "table_list": "List funds and programs",
+    "drive_search": "Google Drive search",
+}
 HUB_AGENT_CLIENT_KIND = "hub_agent"
 CLIENT_KIND_CLAIM = "renphil_client_kind"
 
@@ -60,6 +80,7 @@ DEFAULT_MCP_SETTINGS: dict[str, Any] = {
     "mcp_external_connections_enabled": False,
     **{f"mcp_{provider}_enabled": False for provider in EXTERNAL_PROVIDERS},
     **{f"mcp_{provider}_verification": "unverified" for provider in EXTERNAL_PROVIDERS},
+    "mcp_external_tools_disabled": (),
 }
 
 # Printable ASCII without whitespace. Approved client IDs may be opaque
@@ -201,7 +222,20 @@ def normalized_mcp_settings(active: dict | None) -> dict[str, Any]:
             values[f"mcp_{provider}_verification"] = "unverified"
         values[f"mcp_{provider}_enabled"] = values[f"mcp_{provider}_enabled"] is True
     values["mcp_external_connections_enabled"] = values["mcp_external_connections_enabled"] is True
+    values["mcp_external_tools_disabled"] = normalized_disabled_tools(values["mcp_external_tools_disabled"])
     return values
+
+
+def normalized_disabled_tools(value: object) -> tuple[str, ...]:
+    """Known tool names, de-duplicated, in catalogue order. Unknown names are
+    ignored (an unknown tool cannot be called, so ignoring one never widens
+    access). A stored value that is not a list switches every tool off."""
+    if value is None:
+        return ()
+    if not isinstance(value, (list, tuple)):
+        return EXTERNAL_TOOL_NAMES
+    disabled = {item for item in value if isinstance(item, str)}
+    return tuple(name for name in EXTERNAL_TOOL_NAMES if name in disabled)
 
 
 @dataclass(frozen=True)
@@ -211,8 +245,19 @@ class AdmissionDecision:
     reason: str
 
 
-def admit_client(*, active_settings: dict | None, client_id: object, approved: ApprovedClients) -> AdmissionDecision:
-    """Decide whether ``client_id`` may use MCP right now. Deny by default."""
+_NO_TOOL = object()
+
+
+def admit_client(
+    *, active_settings: dict | None, client_id: object, approved: ApprovedClients, tool: object = _NO_TOOL,
+) -> AdmissionDecision:
+    """Decide whether ``client_id`` may use MCP right now. Deny by default.
+
+    ``tool`` is passed on a data-tool call (the capability path): an external
+    client is then refused a tool that Bot Management switched off, an unknown
+    tool, and, while any tool is switched off, a call that does not name its
+    tool (an older Agent), so the switch can never be bypassed.
+    """
     settings = active_settings if isinstance(active_settings, dict) else {}
     if approved.is_agent_client(client_id):
         # The Hub Agent is governed by the Hub AI switch, not external toggles.
@@ -229,6 +274,15 @@ def admit_client(*, active_settings: dict | None, client_id: object, approved: A
         return AdmissionDecision(False, provider, "external_disabled")
     if not values[f"mcp_{provider}_enabled"]:
         return AdmissionDecision(False, provider, "provider_disabled")
+    if tool is not _NO_TOOL:
+        disabled = values["mcp_external_tools_disabled"]
+        if tool is None:
+            if disabled:
+                return AdmissionDecision(False, provider, "tool_unspecified")
+        elif tool not in EXTERNAL_TOOL_NAMES:
+            return AdmissionDecision(False, provider, "tool_unknown")
+        elif tool in disabled:
+            return AdmissionDecision(False, provider, "tool_disabled")
     return AdmissionDecision(True, provider, "provider_enabled")
 
 
@@ -263,6 +317,9 @@ def provider_readiness(*, active_settings: dict | None, approved: ApprovedClient
 
 
 __all__ = [
+    "EXTERNAL_TOOL_LABELS",
+    "EXTERNAL_TOOL_NAMES",
+    "normalized_disabled_tools",
     "AdmissionDecision",
     "ApprovedClients",
     "CLIENT_KIND_CLAIM",

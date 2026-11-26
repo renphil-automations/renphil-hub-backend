@@ -184,6 +184,25 @@ class BotManagementMcpSettingsTests(_Base):
         with patch.object(bot_management, "_mcp_runtime_probe", side_effect=AssertionError("not needed")):
             self.assertEqual(self._update(hub_ai_tool_mode="local")["active"]["settings"]["hub_ai_tool_mode"], "local")
 
+    def test_external_tools_can_be_switched_off_and_are_reported(self):
+        probe = {"health": "operational", "configured": True, "reason": "MCP server is reachable."}
+        with patch("app.config.get_settings", return_value=_app_settings()), \
+                patch.object(bot_management, "_mcp_runtime_probe", return_value=probe):
+            saved = self._update(mcp_external_tools_disabled=["drive_search", "airtable_personal", "drive_search"])
+            self.assertEqual(saved["active"]["settings"]["mcp_external_tools_disabled"], ["airtable_personal", "drive_search"])
+            status = bot_management.get_mcp_status(db=self.db)
+            tools = {row["name"]: row for row in status["external_tools"]}
+            self.assertEqual(len(tools), 9)
+            self.assertFalse(tools["drive_search"]["enabled"])
+            self.assertFalse(tools["airtable_personal"]["enabled"])
+            self.assertTrue(tools["hub_search"]["enabled"])
+            self.assertEqual(tools["drive_search"]["label"], "Google Drive search")
+            with self.assertRaises(HTTPException) as caught:
+                self._update(mcp_external_tools_disabled=["drop_table"])
+            self.assertEqual(caught.exception.status_code, 422)
+            restored = self._update(mcp_external_tools_disabled=[])["active"]["settings"]
+        self.assertEqual(restored["mcp_external_tools_disabled"], [])
+
     def test_mcp_status_is_safe_and_reports_readiness(self):
         probe = {"health": "operational", "configured": True, "reason": "MCP server is reachable."}
         with patch("app.config.get_settings", return_value=_app_settings()), \
