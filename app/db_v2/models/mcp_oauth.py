@@ -68,3 +68,15 @@ class McpOAuthRefreshTokenV2(BaseV2):
     family_expires_at = Column(DateTime(timezone=True), nullable=False)
     used_at = Column(DateTime(timezone=True), nullable=True)
     revoked_at = Column(DateTime(timezone=True), nullable=True)
+    # Session fingerprint (evidence only, never an access decision). Written
+    # in the same INSERT as the row: the code exchange starts it, each
+    # rotation carries ``session_started_at`` and ``first_ip`` forward and
+    # records the current use. IPs are the strict caller address resolved at
+    # /token (X-Forwarded-For only from TRUSTED_PROXY_CIDRS), as text. NULL
+    # for families issued before these columns existed, or when unknown.
+    # Added by scripts/sql/mcp_oauth_session_fingerprint.sql (additive).
+    session_started_at = Column(DateTime(timezone=True), nullable=True)
+    first_ip = Column(Text, nullable=True)
+    last_ip = Column(Text, nullable=True)
+    last_user_agent = Column(String(256), nullable=True)
+    last_used_at = Column(DateTime(timezone=True), nullable=True)

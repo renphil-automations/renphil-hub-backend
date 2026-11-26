@@ -49,9 +49,11 @@ from app.services.mcp_access_policy import (
 from app.services.mcp_oauth_client_secret import ClientSecretHashError, parse_client_secret_hash, verify_client_secret
 from app.services.mcp_oauth_hardening import (
     SID_CLAIM,
+    SessionFingerprint,
     TokenLifetimes,
     audit,
     audit_family_revoked,
+    audit_fingerprint_changed,
     family_ref,
     user_ref,
 )
@@ -256,6 +258,7 @@ def _external_kind(client_kind: str | None) -> str:
 
 
 _REVOKE_FAMILIES_MAX_PASSES = 5
+_FINGERPRINT_COLUMNS = ("session_started_at", "first_ip", "last_ip", "last_user_agent", "last_used_at")
 
 
 def revoke_refresh_families_for_clients(db: Session, client_ids, *, reason: str = "provider_switched_off") -> int:
@@ -359,6 +362,71 @@ def revoke_session_family(db: Session, *, sid: str, client_id: str, email: str, 
     if count:
         audit_family_revoked(family_id=sid, reason=reason, client_id=client_id, subject=owner[0], rows=count)
     return count
+
+
+@dataclass(frozen=True)
+class SessionOwner:
+    client_id: str
+    email: str
+    subject: str
+
+
+def session_owner(db: Session, sid: str) -> SessionOwner | None:
+    """Client and user of the refresh family ``sid`` (any of its rows,
+    revoked or not), or ``None`` when no row of it exists."""
+    row = db.query(
+        McpOAuthRefreshTokenV2.client_id, McpOAuthRefreshTokenV2.user_email, McpOAuthRefreshTokenV2.user_subject,
+    ).filter(McpOAuthRefreshTokenV2.family_id == sid).order_by(McpOAuthRefreshTokenV2.id.desc()).first()
+    return None if row is None else SessionOwner(client_id=row[0], email=row[1], subject=row[2])
+
+
+def list_live_sessions(db: Session, *, limit: int, exclude_client_ids=()) -> tuple[list[McpOAuthRefreshTokenV2], dict[str, datetime], bool]:
+    """Live refresh families, most recently used first (never recorded last).
+
+    A family is live when it has a current row that is unused, unrevoked and
+    inside both lifetimes (same rule as ``session_is_live``); that row
+    carries the family's latest fingerprint. Returns ``(rows, started,
+    truncated)``: at most ``limit`` rows, one per family; ``started`` maps
+    families without ``session_started_at`` (issued before that column
+    existed) to their oldest surviving row's ``created_at`` (older rotated
+    rows may already be purged, so that is a lower bound on age, not the
+    true start); ``truncated`` is true when more live families exist.
+    """
+    from sqlalchemy import case, func
+
+    now = datetime.now(timezone.utc)
+    query = db.query(McpOAuthRefreshTokenV2).filter(
+        McpOAuthRefreshTokenV2.revoked_at.is_(None),
+        McpOAuthRefreshTokenV2.used_at.is_(None),
+        McpOAuthRefreshTokenV2.expires_at > now,
+        McpOAuthRefreshTokenV2.family_expires_at > now,
+    )
+    excluded = sorted({client_id for client_id in exclude_client_ids if isinstance(client_id, str) and client_id})
+    if excluded:
+        query = query.filter(McpOAuthRefreshTokenV2.client_id.notin_(excluded))
+    rows = query.order_by(
+        case((McpOAuthRefreshTokenV2.last_used_at.is_(None), 1), else_=0),
+        McpOAuthRefreshTokenV2.last_used_at.desc(),
+        McpOAuthRefreshTokenV2.created_at.desc(),
+        McpOAuthRefreshTokenV2.id.desc(),
+    ).limit(int(limit) + 1).all()
+    unique: list[McpOAuthRefreshTokenV2] = []
+    seen: set[str] = set()
+    for row in rows:
+        if row.family_id not in seen:  # one current row per family; defensive
+            seen.add(row.family_id)
+            unique.append(row)
+    truncated = len(unique) > limit
+    unique = unique[:limit]
+    legacy = [row.family_id for row in unique if row.session_started_at is None]
+    started: dict[str, datetime] = {}
+    if legacy:
+        started = {
+            family_id: _aware(first) for family_id, first in db.query(
+                McpOAuthRefreshTokenV2.family_id, func.min(McpOAuthRefreshTokenV2.created_at),
+            ).filter(McpOAuthRefreshTokenV2.family_id.in_(legacy)).group_by(McpOAuthRefreshTokenV2.family_id).all()
+        }
+    return unique, started, truncated
 
 
 class LocalMcpOAuthService:
@@ -793,10 +861,13 @@ class PersistentMcpOAuthService:
         return TokenLifetimes(self.access_token_ttl_seconds, self.refresh_token_idle_seconds, self.refresh_family_max_seconds)
 
     def exchange_code(self, db: Session, *, code: str, client_id: str, redirect_uri: str, code_verifier: str, dpop_jkt: str | None = None, client_kind: str | None = None, allow_unbound: bool = False,
-                      lifetimes: TokenLifetimes | None = None, supersede_other_families: bool = False) -> dict[str, object]:
+                      lifetimes: TokenLifetimes | None = None, supersede_other_families: bool = False,
+                      fingerprint: SessionFingerprint | None = None) -> dict[str, object]:
         """``lifetimes``: per-provider policy (never longer than the service's).
         ``supersede_other_families``: revoke this user's other refresh
-        families for the same client in the same transaction."""
+        families for the same client in the same transaction (audited as
+        ``session_replaced``). ``fingerprint``: caller address and
+        User-Agent recorded on the new family, in the same INSERT."""
         if not code or not client_id or not redirect_uri or not code_verifier:
             raise McpOAuthError("OAuth token request is invalid.")
         # Checked before any code lookup, so a malformed verifier never
@@ -848,6 +919,11 @@ class PersistentMcpOAuthService:
                     db, family_id=family_id, client_id=client_id, email=email, subject=subject,
                     jkt=dpop_jkt, now=now, family_expires_at=now + timedelta(seconds=life.refresh_family_max_seconds),
                     idle_seconds=life.refresh_idle_seconds,
+                    fingerprint=dict(
+                        session_started_at=now, first_ip=fingerprint.ip if fingerprint else None,
+                        last_ip=fingerprint.ip if fingerprint else None,
+                        last_user_agent=fingerprint.user_agent if fingerprint else None, last_used_at=now,
+                    ),
                 )
             # Sign inside the transaction, before the commit that consumes the
             # code: a signing failure rolls back and the code stays usable.
@@ -862,6 +938,9 @@ class PersistentMcpOAuthService:
             raise McpOAuthStorageError("OAuth token issuance is unavailable.") from exc
         for old_family in superseded:
             audit_family_revoked(family_id=old_family, reason="superseded", client_id=client_id, subject=subject)
+        if superseded:
+            audit("session_replaced", level=logging.WARNING, category="session", client_kind=kind, client_id=client_id,
+                  user=user_ref(subject), family=family_ref(family_id), revoked=len(superseded))
         audit("token_issued", grant="authorization_code", client_kind=kind, client_id=client_id,
               family=family_ref(family_id), user=user_ref(subject))
         return response
@@ -883,14 +962,15 @@ class PersistentMcpOAuthService:
         return _token_response(token, ttl_seconds=ttl, dpop_jkt=dpop_jkt, refresh_token=refresh_token)
 
     def _add_refresh_row(self, db: Session, *, family_id: str, client_id: str, email: str, subject: str, jkt: str | None, now: datetime, family_expires_at: datetime,
-                         idle_seconds: int | None = None) -> str:
+                         idle_seconds: int | None = None, fingerprint: dict[str, object] | None = None) -> str:
         token = _new_refresh_token()
         idle = min(int(idle_seconds), self.refresh_token_idle_seconds) if idle_seconds else self.refresh_token_idle_seconds
+        values = {name: value for name, value in (fingerprint or {}).items() if name in _FINGERPRINT_COLUMNS}
         db.add(McpOAuthRefreshTokenV2(
             family_id=family_id, token_hash=_sha256(token), client_id=client_id, user_email=email,
             user_subject=subject, jkt=jkt, scope=SCOPE, created_at=now,
             expires_at=min(now + timedelta(seconds=idle), family_expires_at),
-            family_expires_at=family_expires_at,
+            family_expires_at=family_expires_at, **values,
         ))
         return token
 
@@ -966,7 +1046,7 @@ class PersistentMcpOAuthService:
     def refresh_access_token(
         self, db: Session, *, refresh_token: str, client_id: str, client_kind: str | None, dpop_jkt: str | None = None,
         allow_unbound: bool = False, user_is_active: Callable[[Session, str, str], bool] | None = None,
-        lifetimes: TokenLifetimes | None = None,
+        lifetimes: TokenLifetimes | None = None, fingerprint: SessionFingerprint | None = None,
     ) -> dict[str, object]:
         """Rotate a refresh token with reuse detection.
 
@@ -977,6 +1057,16 @@ class PersistentMcpOAuthService:
         ``user_is_active``, that the Hub user still exists and is not
         soft-deleted (otherwise the family is revoked). A DPoP-bound family
         requires a proof for the same key; without it nothing is consumed.
+
+        ``fingerprint`` (caller address, User-Agent) is written in the same
+        INSERT as the rotated row, never as a separate write, so it adds no
+        statement, lock or failure mode of its own. Its values come from
+        total helpers (bad input becomes NULL, never an exception). If that
+        INSERT fails, the whole rotation rolls back like any other storage
+        failure (nothing consumed; 503). Without a fingerprint the previous
+        values are carried forward. A change of User-Agent product or network
+        class is audited after the commit (``session_fingerprint_changed``);
+        it never affects the outcome.
         """
         if not self.refresh_tokens_enabled:
             raise McpOAuthInvalidGrant("Refresh tokens are not enabled.")
@@ -1030,11 +1120,19 @@ class PersistentMcpOAuthService:
                 raise
             subject, email, family_jkt = row.user_subject, row.user_email, row.jkt
             family_expires_at = _aware(row.family_expires_at)
+            previous_ip, previous_user_agent = row.last_ip, row.last_user_agent
             life = lifetimes or self.lifetimes()
             row.used_at = now
             new_token = self._add_refresh_row(
                 db, family_id=family_id, client_id=client_id, email=email, subject=subject, jkt=family_jkt,
                 now=now, family_expires_at=family_expires_at, idle_seconds=life.refresh_idle_seconds,
+                fingerprint=dict(
+                    # Carried forward; NULL stays NULL for older families.
+                    session_started_at=row.session_started_at, first_ip=row.first_ip,
+                    last_ip=fingerprint.ip if fingerprint else previous_ip,
+                    last_user_agent=fingerprint.user_agent if fingerprint else previous_user_agent,
+                    last_used_at=now,
+                ),
             )
             self._purge_refresh(db, now)
             # Sign before the commit that marks the presented token used.
@@ -1049,6 +1147,8 @@ class PersistentMcpOAuthService:
             raise McpOAuthStorageError("OAuth token issuance is unavailable.") from exc
         audit("refresh_rotated", grant="refresh_token", client_kind=kind, client_id=client_id,
               family=family_ref(family_id), user=user_ref(subject))
+        audit_fingerprint_changed(family_id=family_id, subject=subject, client_id=client_id, client_kind=kind,
+                                  previous_ip=previous_ip, previous_user_agent=previous_user_agent, current=fingerprint)
         return response
 
     def issue_agent_delegated_token(

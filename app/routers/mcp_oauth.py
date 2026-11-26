@@ -215,6 +215,17 @@ def _strict_caller_address(request: Request | None, settings):
     )
 
 
+def _session_fingerprint(request: Request | None, settings) -> hardening.SessionFingerprint:
+    """Caller address (strict rule above) and User-Agent for the refresh
+    family's session fingerprint. Evidence only; never raises."""
+    try:
+        address = _strict_caller_address(request, settings)
+    except Exception:
+        address = None
+    user_agent = request.headers.get("user-agent") if request is not None else None
+    return hardening.session_fingerprint(address=address, user_agent=user_agent, settings=settings)
+
+
 def _refresh_network_limit(request: Request, settings) -> int | None:
     """Higher per-network refresh limit for a provider's own egress network
     (``MCP_OAUTH_PROVIDER_NETWORK_REFRESH_LIMIT_PER_MINUTE``); ``None`` keeps
@@ -1022,10 +1033,12 @@ def token(
     unbound_allowed = decision.client_kind in bearer_providers(get_settings())
     dpop_jkt = _verified_dpop_jkt(request, dpop, service.issuer)
     lifetimes = _token_lifetimes(service, decision.client_kind)
+    fingerprint = _session_fingerprint(request, get_settings())
     if refresh_grant:
         return _refresh_grant(
             db, service, refresh_token=refresh_token, scope=scope, client_id=client_id,
             client_kind=decision.client_kind, dpop_jkt=dpop_jkt, unbound_allowed=unbound_allowed, lifetimes=lifetimes,
+            fingerprint=fingerprint,
         )
     if not code or not redirect_uri or not code_verifier:
         raise _invalid_token_request()
@@ -1041,6 +1054,7 @@ def token(
             db, code=code, client_id=client_id, redirect_uri=redirect_uri, code_verifier=code_verifier,
             dpop_jkt=dpop_jkt, client_kind=decision.client_kind, allow_unbound=dpop_jkt is None, lifetimes=lifetimes,
             supersede_other_families=decision.client_kind in hardening.single_family_providers(get_settings()),
+            fingerprint=fingerprint,
         )
     except McpOAuthStorageError as exc:
         raise _temporarily_unavailable() from exc
@@ -1069,7 +1083,8 @@ def _hub_user_is_active(db: Session, subject: str, email: str) -> bool:
     return user is not None and str(user.id) == str(subject) and not getattr(user, "is_deleted", False)
 
 
-def _refresh_grant(db: Session, service, *, refresh_token, scope, client_id: str, client_kind, dpop_jkt: str | None, unbound_allowed: bool, lifetimes=None):
+def _refresh_grant(db: Session, service, *, refresh_token, scope, client_id: str, client_kind, dpop_jkt: str | None, unbound_allowed: bool, lifetimes=None,
+                   fingerprint=None):
     if not isinstance(refresh_token, str) or not refresh_token:
         raise _invalid_token_request()
     # The granted scope is renphil.mcp.read; offline_access (requested by
@@ -1084,6 +1099,7 @@ def _refresh_grant(db: Session, service, *, refresh_token, scope, client_id: str
         return service.refresh_access_token(
             db, refresh_token=refresh_token, client_id=client_id, client_kind=client_kind, dpop_jkt=dpop_jkt,
             allow_unbound=unbound_allowed, user_is_active=_hub_user_is_active, lifetimes=lifetimes,
+            fingerprint=fingerprint,
         )
     except McpOAuthDPoPBindingError as exc:
         raise _bad_request("invalid_dpop_proof", "A DPoP proof for this refresh token is required.") from exc
