@@ -327,6 +327,11 @@ class AirtableChartPreviewRequest(BaseModel):
     filters: WidgetFilters | None = None
     personalizeEnabled: bool = False
     personalizeColumn: str | None = None
+    # Program filter (plan_airtable_program_filter_2026-11-25.md §4.1).
+    # Accepted so the panel can send its in-progress settings, but NOT USED
+    # yet: the preview applies no program filter until PF-3.
+    programFilterEnabled: bool = False
+    programFilterColumn: str | None = None
     groupField: str | None = None
     aggregation: str = "count"
     sumField: str | None = None
@@ -366,6 +371,11 @@ class AirtableEditorPreviewRequest(BaseModel):
     filters: WidgetFilters | None = None
     personalizeEnabled: bool = False
     personalizeColumn: str | None = None
+    # Program filter (plan_airtable_program_filter_2026-11-25.md §4.1).
+    # Accepted so the panel can send its in-progress settings, but NOT USED
+    # yet: the preview applies no program filter until PF-3.
+    programFilterEnabled: bool = False
+    programFilterColumn: str | None = None
     # Table widget default view (advanced-filters plan §11): each is
     # `{field, direction: "asc" | "desc"}` or null. Deliberately `Any`: the
     # panel sends the stored value as-is, and a malformed or stale one is
@@ -436,6 +446,10 @@ class AirtableComponentConfigResponse(BaseModel):
     sourceUrl: str = ""
     personalizeEnabled: bool = False
     personalizeColumn: str | None = None
+    # Program filter (plan_airtable_program_filter_2026-11-25.md §4.1).
+    # Absent in storage = off.
+    programFilterEnabled: bool = False
+    programFilterColumn: str | None = None
     hasPat: bool = False
     patHint: str | None = Field(
         default=None,
@@ -472,6 +486,11 @@ class AirtableComponentConfigUpdate(BaseModel):
     pat: str | None = None
     personalizeEnabled: bool | None = None
     personalizeColumn: str | None = None
+    # Program filter (plan_airtable_program_filter_2026-11-25.md §4.1, D9).
+    # Saving it ON with no field (in this request or already stored) is a
+    # 400 and nothing in this request is written.
+    programFilterEnabled: bool | None = None
+    programFilterColumn: str | None = None
     access_control: dict[str, Any] | None = None
 
 
