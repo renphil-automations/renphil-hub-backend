@@ -126,6 +126,59 @@ and every other Hub route are not limited.
   client ID or body is written to Redis, logs or responses.
 - No new environment variables.
 
+### External MCP sessions (Bot Management)
+
+A session is one refresh-token family (its id is the access token's `sid`).
+Each family records a fingerprint at `/mcp/oauth/token`: when it started, the
+first and latest caller address (the strict address: `X-Forwarded-For` only
+from a `TRUSTED_PROXY_CIDRS` peer), the latest User-Agent (control characters
+removed, at most 256 characters) and the latest use (code exchange or
+refresh). Calls come from the provider's servers, so this is evidence, not
+device identity, and it never decides access. Apply
+`scripts/sql/mcp_oauth_session_fingerprint.sql` (additive, reviewed) before
+deploying a backend that has these columns.
+
+Endpoints (Admin with All Scopes; any View As parameter is `403`; `401`/`403`
+return no data; responses are `Cache-Control: no-store`):
+
+- `GET /v2/bot-management/mcp/sessions` returns `{"sessions": [...],
+  "generated_at", "limit": 500, "truncated"}`: live (unrevoked, unexpired)
+  external sessions, most recent use first, at most 500. Each has
+  `session_id`, `user_id`, `user_email`, `user_name`, `provider`
+  (`claude`/`chatgpt`/`gemini`, `unknown` for an unmapped client),
+  `client_id`, `started_at`, `last_used_at`, `expires_at` (the current
+  token's idle expiry, capped by the family's), `calls_today`, `last_ip` and
+  `user_agent`. `calls_today` is the user's external MCP tool calls with that
+  provider today (Asia/Beirut) from `bot_telemetry_runs` (per user and
+  provider; telemetry does not record the session), or `null` when the
+  telemetry cannot be read. Sessions issued before the fingerprint columns
+  have `null` fingerprint fields and `started_at` from their oldest surviving
+  row.
+- `POST /v2/bot-management/mcp/sessions/{session_id}/revoke` revokes exactly
+  that session: `{"revoked": 1}`, or `{"revoked": 0}` when already revoked
+  (idempotent); unknown or malformed id `404`. The user's other sessions stay
+  live.
+- `POST /v2/bot-management/mcp/users/{user_id}/revoke-sessions` (optional
+  `{"client_kind": ...}`) revokes all of one user's external sessions.
+
+Audit lines (logger `app.services.mcp_oauth_audit`, `MCP OAuth audit:
+event=... category=...`) contain digests only: never a token, code, email,
+client ID or IP address.
+
+| Event | Category | Level | When |
+| --- | --- | --- | --- |
+| `session_fingerprint_changed` | `session` | WARNING | A refresh whose User-Agent product (`reason=user_agent`) or network class (`reason=network`: provider network from `MCP_OAUTH_PROVIDER_SOURCE_CIDRS_JSON`, `outside`, or a digest of the /16 or /32 when no ranges are set) differs from the family's last use |
+| `session_replaced` | `session` | WARNING | A code exchange for a `MCP_OAUTH_SINGLE_FAMILY_PROVIDERS` provider revoked the user's older families (`revoked=<count>`) |
+| `session_revoked_by_admin` | `session` | INFO | `POST .../mcp/sessions/{session_id}/revoke` (`families=1` or `0`) |
+| `mcp_session_denied` | `session` | WARNING | A tool call refused by the live session check or the anomaly guard |
+| `anomaly_limit_exceeded` | `anomaly` | WARNING | `MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON` passed; that session is revoked |
+| `refresh_reuse_detected` | `refresh_reuse` | WARNING | A rotated refresh token was replayed; the family is revoked |
+| `source_network_denied` | `source_network` | WARNING | `/token` from outside the provider's source networks |
+
+`MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON` is the high abuse trip-wire (for
+example `{"claude": 1000}`); the normal daily quota (warn at 200, block at
+300) is enforced at the MCP server.
+
 Tests for this feature (`tests/test_mcp_oauth_*.py`,
 `tests/test_mcp_access_policy.py`, `tests/test_bot_management_mcp.py`) are
 tracked; run them with `python -m pytest tests/ -q`.

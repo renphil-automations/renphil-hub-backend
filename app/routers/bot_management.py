@@ -1251,6 +1251,200 @@ def revoke_mcp_user_sessions(
     return {"revoked": revoked}
 
 
+_VIEW_AS_PARAMS = ("view_as", "view_as_from", "view_as_role", "view_as_scope", "anonymous")
+_NO_STORE = {"Cache-Control": "no-store", "Vary": "Authorization"}
+# Upper bound on GET /mcp/sessions (most recently used first).
+MCP_SESSIONS_LIST_LIMIT = 500
+_SESSIONS_TIMEZONE = "Asia/Beirut"
+
+
+def _refuse_view_as(request: Request, action: str) -> None:
+    """Same rule as revoke-sessions: any View As parameter is a 403."""
+    if any(request.query_params.get(key) for key in _VIEW_AS_PARAMS):
+        raise HTTPException(403, f"Exit View As to {action}.", headers=_NO_STORE)
+
+
+def _mcp_provider_by_client(app_settings) -> dict[str, str]:
+    """client_id -> provider for every mapped external client, including a
+    mapping that is not currently admissible (so older sessions still get a
+    provider label)."""
+    import json
+
+    from app.services.mcp_access_policy import EXTERNAL_PROVIDERS, load_approved_clients
+
+    try:
+        mapping = json.loads(getattr(app_settings, "MCP_OAUTH_CLIENT_PROVIDERS_JSON", "") or "{}")
+    except (TypeError, ValueError):
+        mapping = {}
+    providers = {
+        client_id: kind for client_id, kind in mapping.items()
+        if isinstance(client_id, str) and isinstance(kind, str) and kind in EXTERNAL_PROVIDERS
+    } if isinstance(mapping, dict) else {}
+    providers.update(load_approved_clients(app_settings).provider_by_client)
+    return providers
+
+
+def _beirut_day_start(now: datetime) -> datetime:
+    local = now.astimezone(ZoneInfo(_SESSIONS_TIMEZONE))
+    return local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+
+
+def _mcp_calls_today(db: Session, pairs: set[tuple[str, str]], now: datetime) -> dict[tuple[str, str], int] | None:
+    """External MCP tool calls today (Asia/Beirut day) per (email, provider).
+
+    Source: the bot_telemetry_runs row the MCP server writes per tool call
+    (kind = 'mcp', actor_kind = 'mcp_<provider>', actor_email = the token
+    email). Telemetry records the user and the provider but not the client
+    ID or the session, so this is the user's count for that provider across
+    all of their sessions with it. ``None`` when the telemetry cannot be read
+    (absent table, outage): the caller then reports null, never 0.
+    """
+    from sqlalchemy import bindparam
+
+    if not pairs:
+        return {}
+    emails = sorted({email for email, _ in pairs})
+    actor_kinds = sorted({_MCP_PROVIDER_ACTOR_KINDS[provider] for _, provider in pairs})
+    statement = text(
+        "SELECT LOWER(runs.actor_email) AS email, runs.actor_kind AS actor_kind, COUNT(*) AS calls "
+        "FROM bot_telemetry_runs AS runs "
+        "WHERE runs.kind = 'mcp' AND runs.actor_kind IN :actor_kinds "
+        "AND LOWER(runs.actor_email) IN :emails AND runs.started_at >= :since "
+        "GROUP BY LOWER(runs.actor_email), runs.actor_kind"
+    ).bindparams(bindparam("actor_kinds", expanding=True), bindparam("emails", expanding=True))
+    try:
+        rows = db.execute(statement, {"actor_kinds": actor_kinds, "emails": emails, "since": _beirut_day_start(now)}).mappings().all()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.warning("MCP session call counts unavailable: %s", type(exc).__name__)
+        return None
+    provider_by_actor = {value: key for key, value in _MCP_PROVIDER_ACTOR_KINDS.items()}
+    counts = {(email, provider): 0 for email, provider in pairs}
+    for row in rows:
+        key = (str(row["email"] or ""), provider_by_actor.get(row["actor_kind"], ""))
+        if key in counts:
+            counts[key] = int(row["calls"])
+    return counts
+
+
+def _iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    return (value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)).isoformat()
+
+
+@router.get("/mcp/sessions")
+def list_mcp_sessions(
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db_v2),
+):
+    """Live external MCP sessions (refresh families), most recent use first.
+
+    Admin with All Scopes (router dependency); refused under View As. Only
+    families that are unrevoked and inside both lifetimes; at most
+    ``MCP_SESSIONS_LIST_LIMIT`` (``truncated`` says whether more exist).
+    ``calls_today`` is the user's external tool calls with that provider
+    today (Asia/Beirut), from MCP telemetry, or null when unavailable.
+    """
+    _refuse_view_as(request, "view MCP sessions")
+    response.headers.update(_NO_STORE)
+    now = _now()
+    body: dict[str, object] = {"sessions": [], "generated_at": now.isoformat(), "limit": MCP_SESSIONS_LIST_LIMIT, "truncated": False}
+    app_settings = get_app_settings()
+    if getattr(app_settings, "MCP_OAUTH_REFRESH_TOKENS_ENABLED", False) is not True:
+        return body  # no refresh families exist (the table is never touched while off)
+    from app.db_v2.models.user import UserV2
+    from app.services.mcp_access_policy import load_approved_clients
+    from app.services.mcp_oauth_service import list_live_sessions
+
+    agent_client = load_approved_clients(app_settings).agent_client_id
+    try:
+        rows, legacy_started, truncated = list_live_sessions(
+            db, limit=MCP_SESSIONS_LIST_LIMIT, exclude_client_ids=[agent_client] if agent_client else (),
+        )
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.warning("MCP session list unavailable: %s", type(exc).__name__)
+        raise HTTPException(503, "MCP sessions are temporarily unavailable.", headers=_NO_STORE) from None
+    providers = _mcp_provider_by_client(app_settings)
+    user_ids = {int(row.user_subject) for row in rows if str(row.user_subject).isdigit()}
+    names: dict[int, str | None] = {}
+    if user_ids:
+        try:
+            names = {user_id: name for user_id, name in db.query(UserV2.id, UserV2.name).filter(UserV2.id.in_(sorted(user_ids))).all()}
+        except SQLAlchemyError as exc:
+            db.rollback()
+            logger.warning("MCP session user names unavailable: %s", type(exc).__name__)
+    pairs = {(row.user_email.lower(), providers[row.client_id]) for row in rows if row.client_id in providers}
+    calls = _mcp_calls_today(db, pairs, now)
+    sessions = []
+    for row in rows:
+        user_id = int(row.user_subject) if str(row.user_subject).isdigit() else None
+        provider = providers.get(row.client_id, "unknown")
+        started = row.session_started_at or legacy_started.get(row.family_id) or row.created_at
+        sessions.append({
+            "session_id": row.family_id,
+            "user_id": user_id,
+            "user_email": row.user_email,
+            "user_name": names.get(user_id) if user_id is not None else None,
+            "provider": provider,
+            "client_id": row.client_id,
+            "started_at": _iso(started),
+            "last_used_at": _iso(row.last_used_at),
+            # The current token's expiry (idle window, capped by the family's).
+            "expires_at": _iso(row.expires_at),
+            "calls_today": None if calls is None or provider == "unknown" else calls.get((row.user_email.lower(), provider)),
+            "last_ip": row.last_ip,
+            "user_agent": row.last_user_agent,
+        })
+    body.update(sessions=sessions, truncated=truncated)
+    return body
+
+
+@router.post("/mcp/sessions/{session_id}/revoke")
+def revoke_mcp_session(
+    session_id: str,
+    request: Request,
+    response: Response,
+    current: CurrentHubUser = Depends(get_current_hub_user),
+    db: Session = Depends(get_db_v2),
+):
+    """Revoke exactly one external MCP session (refresh family).
+
+    Admin with All Scopes (router dependency); refused under View As.
+    Idempotent: ``{"revoked": 1}`` when this call revoked the family,
+    ``{"revoked": 0}`` when it was already revoked. 404 for an unknown (or
+    malformed) session id. The user's other sessions are untouched. Access
+    tokens already issued expire on their own (minutes), or at once on the
+    next tool call when the session live check is enabled.
+    """
+    _refuse_view_as(request, "revoke MCP sessions")
+    response.headers.update(_NO_STORE)
+    from app.services.mcp_oauth_hardening import audit, family_ref, is_valid_sid, user_ref
+    from app.services.mcp_oauth_service import revoke_session_family, session_owner
+
+    not_found = HTTPException(404, "MCP session not found.", headers=_NO_STORE)
+    app_settings = get_app_settings()
+    if not is_valid_sid(session_id) or getattr(app_settings, "MCP_OAUTH_REFRESH_TOKENS_ENABLED", False) is not True:
+        raise not_found  # no refresh families exist while refresh tokens are off
+    try:
+        owner = session_owner(db, session_id)
+        if owner is None:
+            db.rollback()
+            raise not_found
+        rows = revoke_session_family(db, sid=session_id, client_id=owner.client_id, email=owner.email, reason="admin_session_revoke")
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.warning("MCP session revocation unavailable: %s", type(exc).__name__)
+        raise HTTPException(503, "MCP session revocation is temporarily unavailable.", headers=_NO_STORE) from None
+    revoked = 1 if rows else 0
+    audit("session_revoked_by_admin", category="session", client_kind=_mcp_provider_by_client(app_settings).get(owner.client_id, "unknown"),
+          client_id=owner.client_id, family=family_ref(session_id), user=user_ref(owner.subject),
+          actor=user_ref(current.hub_user_id), families=revoked)
+    return {"revoked": revoked}
+
+
 @router.get("/analytics/summary")
 def get_bot_analytics_summary(
     date_from: date | None = None,
