@@ -424,6 +424,10 @@ Partial update — only the fields present in the request body are applied.
 `pat` is three-way: omit it (or send an empty string) to keep the stored
 token, send a non-empty string to replace it, or send an explicit `null`
 to clear it. The token is never returned; use `hasPat` / `patHint`.
+
+`programFilterEnabled` / `programFilterColumn`: when either is sent, the
+resulting state may not be "on with no field"; that is a 400 and nothing in
+the request is saved. Turning the filter off always succeeds.
 """,
 )
 def update_airtable_component_config_endpoint(
@@ -447,6 +451,10 @@ def update_airtable_component_config_endpoint(
         updates["personalize_enabled"] = body.personalizeEnabled
     if "personalizeColumn" in provided:
         updates["personalize_column"] = body.personalizeColumn
+    if "programFilterEnabled" in provided:
+        updates["program_filter_enabled"] = body.programFilterEnabled
+    if "programFilterColumn" in provided:
+        updates["program_filter_column"] = body.programFilterColumn
     if "access_control" in provided:
         updates["access_control"] = body.access_control
 
@@ -465,7 +473,9 @@ def update_airtable_component_config_endpoint(
         # §4.2 (plan_airtable_chart_widget_2026-08-13.md) — an access_control
         # that widens past the widget's gridstack ceiling. Every other
         # validation failure in this module surfaces the same way (see the
-        # canvas-save path's own ValueError -> 400 handling).
+        # canvas-save path's own ValueError -> 400 handling). Also the program
+        # filter saved on with no field (D9, plan_airtable_program_filter_
+        # 2026-11-25.md §4.1), raised before anything is written.
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
