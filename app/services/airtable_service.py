@@ -30,6 +30,7 @@ from app.helpers import airtable_formulas as af
 from app.helpers import airtable_ordering as ao
 from app.helpers.exceptions import AirtableError
 from app.services.airtable_row_filter import (
+    PROGRAM_FIELD_MISSING,
     ProgramFilter,
     RowFilter,
     program_cache_column,
@@ -273,6 +274,55 @@ def _list_records_page(api: Api, table: Any, options: dict[str, Any]) -> Any:
         )
 
 
+class _ProgramFieldMissing(Exception):
+    """Airtable confirmed the program filter's field does not exist in the
+    table (renamed or deleted). Raised from the worker thread; the async
+    caller remembers it (`_remember_program_field`) and returns a response
+    blocked with `PROGRAM_FIELD_MISSING`."""
+
+
+def _is_unknown_field_error(exc: HTTPError) -> bool:
+    """A 422 whose body says a requested field name doesn't exist
+    (`UNKNOWN_FIELD_NAME`, "Unknown field name: ...")."""
+    response = getattr(exc, "response", None)
+    if getattr(response, "status_code", None) != 422:
+        return False
+    try:
+        body = response.json()
+    except Exception:
+        return False
+    error = body.get("error") if isinstance(body, dict) else None
+    if isinstance(error, dict):
+        kind = str(error.get("type") or "")
+        message = str(error.get("message") or "")
+    else:
+        kind, message = str(error or ""), ""
+    return kind == "UNKNOWN_FIELD_NAME" or "unknown field name" in message.lower()
+
+
+def _probe_field_missing(api: Api, table: Any, column: str) -> bool | None:
+    """Ask Airtable whether `column` exists in the table: one record, only
+    that field, no view, formula or sort. True: Airtable answered "unknown
+    field name". False: the read succeeded, so the field exists. None: any
+    other failure (network, rate limit, token), which decides nothing.
+
+    Works without the schema permission (`schema.bases:read`). Checking the
+    cached rows instead is not enough: Airtable leaves empty cells out of a
+    record, so a field that is empty in every row looks the same as a
+    missing one."""
+    try:
+        api.request(
+            "get",
+            table.urls.records,
+            options={"fields": [column], "max_records": 1, "page_size": 1},
+        )
+    except HTTPError as exc:
+        return True if _is_unknown_field_error(exc) else None
+    except Exception:
+        return None
+    return False
+
+
 def _list_records_page_program_fallback(
     api: Api,
     table: Any,
@@ -280,21 +330,29 @@ def _list_records_page_program_fallback(
     *,
     program_clause: str | None,
     base_formula: str | None,
+    program_column: str | None = None,
 ) -> Any:
-    """`_list_records_page` for a live read that carries the program
-    filter's coarse clause (plan_airtable_program_filter_2026-11-25.md §4.5).
+    """`_list_records_page` for a live read made while the program filter is
+    on (plan_airtable_program_filter_2026-11-25.md §4.5).
 
-    The clause is only a pre-filter: `program_match` in Python decides. So if
-    Airtable rejects the formula (422), the page is read once more with the
-    clause removed (`base_formula`: the stored filters and the email clause,
-    unchanged) and Python filters the wider result. Results stay correct,
-    only less narrowed. This guards the clause's non-ASCII literals and a
-    renamed or deleted program field; a 422 that the clause did not cause
-    fails the retry the same way and is raised as before."""
+    On a 422, first: if `program_column` is given and Airtable confirms that
+    field no longer exists (`_probe_field_missing`), raise
+    `_ProgramFieldMissing`; the widget is then blocked for everyone.
+
+    Otherwise, the clause is only a pre-filter: `program_match` in Python
+    decides. So if Airtable rejects the formula (422), the page is read once
+    more with the clause removed (`base_formula`: the stored filters and the
+    email clause, unchanged) and Python filters the wider result. Results
+    stay correct, only less narrowed. This guards the clause's non-ASCII
+    literals; a 422 that the clause did not cause fails the retry the same
+    way and is raised as before."""
     try:
         return _list_records_page(api, table, options)
     except HTTPError as exc:
         status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        if status_code == 422 and program_column:
+            if _probe_field_missing(api, table, program_column):
+                raise _ProgramFieldMissing(program_column) from exc
         if not program_clause or status_code != 422:
             raise
         logger.warning(
@@ -410,8 +468,11 @@ class AirtableService:
         Program filter on this live path: Airtable gets a COARSE clause
         (`airtable_row_filter.program_coarse_clause`) that only narrows what
         is fetched, and `program_match` in Python decides which fetched rows
-        are kept. The program field is fetched when the admin didn't select
-        it and stripped from the response. A viewer with no programs gets an
+        are kept. The program field is fetched whenever the filter is on
+        (All Scopes holders too) and stripped from the response unless
+        selected. If Airtable says the field no longer exists (renamed or
+        deleted), the page is blocked for everyone with
+        `blocked_reason=PROGRAM_FIELD_MISSING`. A viewer with no programs gets an
         empty page without an Airtable call (A1); an All Scopes holder gets
         no clause and no Python filter (D2). A page can come back shorter
         than 100 rows, or empty, with a next cursor: an EMPTY filtered page
@@ -463,9 +524,28 @@ class AirtableService:
                 personalize_blocked=True,
             )
 
+        def _field_missing_page() -> Any:
+            return AirtableWidgetRowsResponse(
+                base_id=base_id,
+                table_id=table_id,
+                view_id=view_id,
+                fields=list(selected_columns or []),
+                rows=[],
+                next_cursor=None,
+                personalize_blocked=True,
+                blocked_reason=PROGRAM_FIELD_MISSING,
+            )
+
+        program_column = row_filter.program_column
+        if program_column and await self._program_field_known_missing(url, program_column):
+            # Already confirmed missing by a recent read: blocked for
+            # everyone, without asking Airtable again.
+            return _field_missing_page()
+
         if row_filter.program_has_no_names:
             # A1: no programs is a normal empty result, and Airtable is not
-            # asked at all.
+            # asked at all. (A missing field is caught above once any other
+            # read confirmed it; this viewer sees zero rows either way.)
             return AirtableWidgetRowsResponse(
                 base_id=base_id,
                 table_id=table_id,
@@ -479,13 +559,18 @@ class AirtableService:
         base_formula = formula
         formula = af.AND(formula, program_clause)
         fetch_columns = row_filter.fetch_columns(selected_columns)
-        # The program field rides along only for the Python check; it never
+        # The program field rides along for the Python check and so that a
+        # renamed or deleted field is noticed for every viewer; it never
         # reaches the client unless the admin selected it.
         strip_column = (
-            row_filter.program_column
-            if selected_columns and row_filter.program_active
-            and row_filter.program_column not in selected_columns
+            program_column
+            if selected_columns and program_column and program_column not in selected_columns
             else None
+        )
+        # The read itself proves the field exists when it NAMED the field
+        # (projection or clause): Airtable rejects unknown names.
+        program_named = bool(program_clause) or bool(
+            fetch_columns and program_column in fetch_columns
         )
 
         options: dict[str, Any] = {"page_size": self._WIDGET_PAGE_SIZE}
@@ -519,7 +604,11 @@ class AirtableService:
                     options,
                     program_clause=program_clause,
                     base_formula=base_formula,
+                    program_column=program_column,
                 )
+            except _ProgramFieldMissing:
+                await self._remember_program_field(url, program_column, missing=True)
+                return _field_missing_page()
             except RequestException as exc:
                 logger.error("Airtable widget row fetch failed: %s", exc)
                 raise AirtableError(f"Airtable API error: {exc}") from exc
@@ -532,6 +621,14 @@ class AirtableService:
                 {"id": record.get("id"), **(record.get("fields", {}) or {})}
                 for record in records
             ]
+            if (
+                program_column
+                and not program_named
+                and await self._program_field_missing(
+                    url=url, api_key=api_key, column=program_column, rows=page_rows
+                )
+            ):
+                return _field_missing_page()
             rows = row_filter.apply_program_only(page_rows)
             next_offset = payload.get("offset")
             if rows or not next_offset or follows_left <= 0:
@@ -574,11 +671,91 @@ class AirtableService:
     # the program filter removed every row of a page that has a next offset.
     _LIVE_EMPTY_PAGE_FOLLOWS = 4
 
+    # ── Program field gone from the table (PF-3 review, 2026-11-26) ─────
+    #
+    # When the program filter's saved field is renamed or deleted in
+    # Airtable, every row path answers blocked with `PROGRAM_FIELD_MISSING`,
+    # for EVERY viewer, All Scopes holders included (owner decision A), so
+    # the editors who can fix it see it. What Airtable said about one
+    # (table, field) is remembered for `AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS`
+    # under its own small key, so a broken widget costs no Airtable call per
+    # view, and a fixed one (field picked again, or renamed back) recovers
+    # within a minute. Picking a different field changes the key at once.
+    _PROGRAM_FIELD_CHECK_ENDPOINT = "widget_program_field"
+
+    def _program_field_check_key(self, cache: CacheService, url: str, column: str) -> str:
+        return cache.build_key(
+            self._PROGRAM_FIELD_CHECK_ENDPOINT, {"sourceUrl": url, "field": column}
+        )
+
+    async def _program_field_known_missing(self, url: str, column: str) -> bool:
+        """True only when a recent read already confirmed the field is
+        missing. Never calls Airtable."""
+        cache = get_cache_service()
+        if not cache.enabled:
+            return False
+        cached = await cache.get(self._program_field_check_key(cache, url, column))
+        return isinstance(cached, dict) and bool(cached.get("missing"))
+
+    async def _remember_program_field(self, url: str, column: str | None, *, missing: bool) -> None:
+        if not column:
+            return
+        if missing:
+            logger.warning(
+                "Airtable program filter field %r no longer exists in the table "
+                "(renamed or deleted): the widget is blocked for everyone until "
+                "an editor picks the field again",
+                column,
+            )
+        cache = get_cache_service()
+        if not cache.enabled:
+            return
+        await cache.set(
+            self._program_field_check_key(cache, url, column),
+            {"missing": bool(missing)},
+            ttl_seconds=self._settings.AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS,
+        )
+
+    async def _program_field_missing(
+        self,
+        *,
+        url: str,
+        api_key: str,
+        column: str | None,
+        rows: list[dict[str, Any]] | None = None,
+    ) -> bool:
+        """Does the program filter's field no longer exist in the table?
+
+        `rows`: rows read WITHOUT naming the field (every field fetched). If
+        any of them carries the field, it exists and nothing else is asked.
+        Otherwise (no row has a value, or no rows at all) the remembered
+        answer is used, else Airtable is asked once (`_probe_field_missing`)
+        and the answer remembered. An inconclusive probe counts as "exists":
+        a network error must not block a working widget."""
+        if not column:
+            return False
+        if rows and any(column in row for row in rows):
+            return False
+        cache = get_cache_service()
+        key = self._program_field_check_key(cache, url, column) if cache.enabled else None
+        if key is not None:
+            cached = await cache.get(key)
+            if isinstance(cached, dict) and "missing" in cached:
+                return bool(cached["missing"])
+        base_id, table_id, _view_id = self._parse_airtable_share_url(url)
+        api = Api(api_key.strip(), retry_strategy=_WIDGET_RETRY_STRATEGY)
+        table = api.table(base_id, table_id)
+        result = await asyncio.to_thread(_probe_field_missing, api, table, column)
+        if result is None:
+            return False
+        await self._remember_program_field(url, column, missing=result)
+        return result
+
     # ── Widget row cache (plan_airtable_widget_caching_2026-08-06.md) ───
     #
-    # `fetch_widget_rows` above stays completely unmodified — it is both the
-    # oversized-table fallback (§5.4) and the implementation the preview
-    # endpoint keeps using. Everything below is additive.
+    # `fetch_widget_rows` above is both the oversized-table fallback (§5.4)
+    # and the live path the cache falls back to. Everything below is
+    # additive.
 
     # ~4 req/sec per base — headroom under Airtable's documented 5/sec limit.
     # Pages are inherently sequential (each offset is only known after the
@@ -1238,6 +1415,14 @@ class AirtableService:
                     await self._mark_walk_unwarmable(
                         cache, cache_key, reason="walk_failed"
                     )
+                    # A Table walk names the program field; if it failed
+                    # because that field was renamed or deleted, record it
+                    # now so every viewer's read is blocked with
+                    # PROGRAM_FIELD_MISSING (no viewer-specific path left
+                    # to discover it).
+                    await self._program_field_missing(
+                        url=url, api_key=api_key, column=program_filter_column, rows=None
+                    )
                     return None
                 if status == "locked":
                     # A DIFFERENT widget on the same base is walking right now
@@ -1417,8 +1602,9 @@ class AirtableService:
         )
         if row_filter.blocked():
             logger.warning(
-                "Airtable widget cache fetch refused: personalization enabled but not "
+                "Airtable widget cache fetch refused: %s on but not "
                 "applicable (base=%s table=%s) — returning no rows",
+                row_filter.blocked_by(),
                 base_id,
                 table_id,
             )
@@ -1495,6 +1681,20 @@ class AirtableService:
                 cursor=self._live_cursor(cursor),
                 order=order,
                 program_filter=program_filter,
+            )
+
+        if await self._program_field_missing(
+            url=url, api_key=api_key, column=row_filter.program_column, rows=envelope["rows"]
+        ):
+            return AirtableWidgetRowsResponse(
+                base_id=base_id,
+                table_id=table_id,
+                view_id=view_id,
+                fields=list(selected_columns or []),
+                rows=[],
+                next_cursor=None,
+                personalize_blocked=True,
+                blocked_reason=PROGRAM_FIELD_MISSING,
             )
 
         rows = row_filter.apply(envelope["rows"])
@@ -1688,8 +1888,9 @@ class AirtableService:
         )
         if row_filter.blocked():
             logger.warning(
-                "Airtable widget full-rows fetch refused: personalization enabled "
+                "Airtable widget full-rows fetch refused: %s on "
                 "but not applicable (base=%s table=%s) — returning no rows",
+                row_filter.blocked_by(),
                 base_id,
                 table_id,
             )
@@ -1780,6 +1981,21 @@ class AirtableService:
         # personalized down to 12 rows for one viewer must not be reported
         # unavailable, and the projection is what stops the auto-appended
         # personalize column from reaching the client (L2).
+        if await self._program_field_missing(
+            url=url, api_key=api_key, column=row_filter.program_column, rows=envelope["rows"]
+        ):
+            return AirtableWidgetFullRowsResponse(
+                base_id=base_id,
+                table_id=table_id,
+                view_id=view_id,
+                fields=list(selected_columns or []),
+                field_types={},
+                rows=[],
+                personalize_blocked=True,
+                blocked_reason=PROGRAM_FIELD_MISSING,
+                available=True,
+                page_size=page_size,
+            )
         rows = row_filter.apply(envelope["rows"])
 
         # Exact same projection expression as fetch_widget_rows_cached
@@ -2072,8 +2288,9 @@ class AirtableService:
         )
         if row_filter.blocked():
             logger.warning(
-                "Airtable widget metric refused: personalization enabled but "
+                "Airtable widget metric refused: %s on but "
                 "not applicable (base=%s table=%s) — no value computed",
+                row_filter.blocked_by(),
                 base_id,
                 table_id,
             )
@@ -2135,6 +2352,20 @@ class AirtableService:
                 value=None,
                 available=False,
                 personalize_blocked=False,
+            )
+
+        if await self._program_field_missing(
+            url=url, api_key=api_key, column=row_filter.program_column, rows=envelope["rows"]
+        ):
+            return AirtableWidgetMetricResponse(
+                base_id=base_id,
+                table_id=table_id,
+                view_id=view_id,
+                aggregation=aggregation,
+                value=None,
+                available=True,
+                personalize_blocked=True,
+                blocked_reason=PROGRAM_FIELD_MISSING,
             )
 
         rows = row_filter.apply(envelope["rows"])
@@ -2447,8 +2678,9 @@ class AirtableService:
         )
         if row_filter.blocked():
             logger.warning(
-                "Airtable widget chart refused: personalization enabled but "
+                "Airtable widget chart refused: %s on but "
                 "not applicable (base=%s table=%s) — no groups computed",
+                row_filter.blocked_by(),
                 base_id,
                 table_id,
             )
@@ -2508,6 +2740,20 @@ class AirtableService:
 
         # Step 6 — personalize-filter the envelope's (unpersonalized) rows in
         # Python, identical to fetch_widget_metric_cached's own (:1470-1476).
+        if await self._program_field_missing(
+            url=url, api_key=api_key, column=row_filter.program_column, rows=envelope["rows"]
+        ):
+            return AirtableWidgetChartResponse(
+                base_id=base_id,
+                table_id=table_id,
+                view_id=view_id,
+                aggregation=aggregation,
+                group_field=group_field,
+                groups=[],
+                available=True,
+                personalize_blocked=True,
+                blocked_reason=PROGRAM_FIELD_MISSING,
+            )
         rows = row_filter.apply(envelope["rows"])
 
         return self._aggregate_chart_groups(
@@ -2608,8 +2854,9 @@ class AirtableService:
         )
         if row_filter.blocked():
             logger.warning(
-                "Airtable widget drill-down refused: personalization enabled but "
+                "Airtable widget drill-down refused: %s on but "
                 "not applicable (base=%s table=%s) — no rows returned",
+                row_filter.blocked_by(),
                 base_id,
                 table_id,
             )
@@ -2643,6 +2890,20 @@ class AirtableService:
         )
         if envelope is None:
             return _empty(available=False, personalize_blocked=False)
+
+        if await self._program_field_missing(
+            url=url, api_key=api_key, column=row_filter.program_column, rows=envelope["rows"]
+        ):
+            return AirtableWidgetDrilldownResponse(
+                base_id=base_id,
+                table_id=table_id,
+                view_id=view_id,
+                title_field=title_field,
+                fields=fields,
+                available=True,
+                personalize_blocked=True,
+                blocked_reason=PROGRAM_FIELD_MISSING,
+            )
 
         rows = row_filter.apply(envelope["rows"])
 
@@ -2903,6 +3164,12 @@ class AirtableService:
                     reason="walk_failed",
                     ttl_seconds=self._settings.AIRTABLE_CACHE_REFRESH_NEGATIVE_TTL_SECONDS,
                 )
+                # Same as the read path: a renamed or deleted program field
+                # is recorded here, so viewers are blocked with
+                # PROGRAM_FIELD_MISSING even before anyone opens the widget.
+                await self._program_field_missing(
+                    url=url, api_key=api_key, column=program_column, rows=None
+                )
                 return "walk_failed"
 
             if status == "locked":
@@ -3034,6 +3301,7 @@ class AirtableService:
             *,
             program_clause: str | None = None,
             base_formula: str | None = None,
+            program_column: str | None = None,
         ) -> list[dict[str, Any]]:
             options = dict(base_options)
             if formula:
@@ -3048,7 +3316,10 @@ class AirtableService:
                     options,
                     program_clause=program_clause,
                     base_formula=base_formula,
+                    program_column=program_column,
                 )
+            except _ProgramFieldMissing:
+                raise
             except RequestException as exc:
                 logger.error("Airtable editor preview failed: %s", exc)
                 raise AirtableError(f"Airtable API error: {exc}") from exc
@@ -3074,6 +3345,8 @@ class AirtableService:
             program_filter=program_filter,
         )
         personalize_blocked = row_filter.program_blocked()
+        blocked_reason: str | None = None
+        program_column = row_filter.program_column
         program_clause: str | None = None
         if not personalize_blocked and row_filter.program_active:
             try:
@@ -3083,6 +3356,24 @@ class AirtableService:
 
         def _rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             return [{"id": r.get("id"), **(r.get("fields", {}) or {})} for r in records]
+
+        if not personalize_blocked and program_column:
+            # Renamed or deleted program field: blocked for everyone, the
+            # editor included (`PROGRAM_FIELD_MISSING`), while `fields`
+            # below still lists the table's columns so the field can be
+            # picked again. The first read proves nothing when it projected
+            # other columns, so then the remembered answer or a probe
+            # decides.
+            projected = bool(selected_columns)
+            if not (projected and program_column in selected_columns) and (
+                await self._program_field_missing(
+                    url=url,
+                    api_key=api_key,
+                    column=program_column,
+                    rows=None if projected else _rows(unpersonalized),
+                )
+            ):
+                personalize_blocked, blocked_reason = True, PROGRAM_FIELD_MISSING
 
         if personalize_blocked:
             rows: list[dict[str, Any]] = []
@@ -3098,17 +3389,20 @@ class AirtableService:
             elif row_filter.program_has_no_names:
                 rows = []
             elif row_filter.program_active:
-                rows = row_filter.apply_program_only(
-                    _rows(
-                        await run(
-                            af.AND(formula, program_clause),
-                            row_filter.fetch_columns(selected_columns),
-                            program_clause=program_clause,
-                            base_formula=formula,
-                        )
+                try:
+                    filtered_records = await run(
+                        af.AND(formula, program_clause),
+                        row_filter.fetch_columns(selected_columns),
+                        program_clause=program_clause,
+                        base_formula=formula,
+                        program_column=program_column,
                     )
-                )
-                strip = row_filter.program_column
+                except _ProgramFieldMissing:
+                    await self._remember_program_field(url, program_column, missing=True)
+                    filtered_records = []
+                    personalize_blocked, blocked_reason = True, PROGRAM_FIELD_MISSING
+                rows = row_filter.apply_program_only(_rows(filtered_records))
+                strip = program_column
                 if selected_columns and strip not in selected_columns:
                     rows = [{k: v for k, v in row.items() if k != strip} for row in rows]
             else:
@@ -3146,6 +3440,7 @@ class AirtableService:
             fields=fields,
             rows=rows,
             personalize_blocked=personalize_blocked,
+            blocked_reason=blocked_reason if personalize_blocked else None,
             unpersonalized_row_count=len(unpersonalized),
             field_types=field_types,
             field_types_available=field_types_available,
@@ -3232,6 +3527,22 @@ class AirtableService:
                 personalize_blocked=False,
             )
 
+        program_column = row_filter.program_column
+
+        def _field_missing(*, partial: bool):
+            return AirtableWidgetChartResponse(
+                base_id=base_id,
+                table_id=table_id,
+                view_id=view_id,
+                aggregation=aggregation,
+                group_field=group_field,
+                groups=[],
+                available=True,
+                personalize_blocked=True,
+                blocked_reason=PROGRAM_FIELD_MISSING,
+                partial=partial,
+            )
+
         cache = get_cache_service()
 
         if link and cache.enabled:
@@ -3248,6 +3559,10 @@ class AirtableService:
                 allow_warm=False,
             )
             if envelope is not None:
+                if await self._program_field_missing(
+                    url=url, api_key=api_key, column=program_column, rows=envelope["rows"]
+                ):
+                    return _field_missing(partial=False)
                 rows = row_filter.apply(envelope["rows"])
                 return self._aggregate_chart_groups(
                     rows=rows,
@@ -3292,7 +3607,10 @@ class AirtableService:
                     options,
                     program_clause=program_clause,
                     base_formula=base_formula,
+                    program_column=program_column,
                 )
+            except _ProgramFieldMissing:
+                raise
             except RequestException as exc:
                 logger.error("Airtable chart preview failed: %s", exc)
                 raise AirtableError(f"Airtable API error: {exc}") from exc
@@ -3331,16 +3649,31 @@ class AirtableService:
             )
 
         if row_filter.program_has_no_names:
+            # No Airtable read (A1), but a renamed or deleted field still
+            # blocks everyone.
+            if await self._program_field_missing(
+                url=url, api_key=api_key, column=program_column, rows=None
+            ):
+                return _field_missing(partial=True)
             rows: list[dict[str, Any]] = []
         else:
-            records = await run(
-                af.AND(formula, program_clause),
-                program_clause=program_clause,
-                base_formula=formula,
-            )
-            rows = row_filter.apply_program_only(
-                [{"id": r.get("id"), **(r.get("fields", {}) or {})} for r in records]
-            )
+            try:
+                records = await run(
+                    af.AND(formula, program_clause),
+                    program_clause=program_clause,
+                    base_formula=formula,
+                )
+            except _ProgramFieldMissing:
+                await self._remember_program_field(url, program_column, missing=True)
+                return _field_missing(partial=True)
+            all_rows = [{"id": r.get("id"), **(r.get("fields", {}) or {})} for r in records]
+            # Every field is fetched here; only a read that carried the
+            # clause proves the field exists by itself.
+            if not program_clause and await self._program_field_missing(
+                url=url, api_key=api_key, column=program_column, rows=all_rows
+            ):
+                return _field_missing(partial=True)
+            rows = row_filter.apply_program_only(all_rows)
 
         return self._aggregate_chart_groups(
             rows=rows,

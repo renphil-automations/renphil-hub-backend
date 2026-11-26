@@ -383,8 +383,10 @@ class RowFilterTests(unittest.TestCase):
         self.assertIsNone(self._rf(program=_pf(AI)).fetch_columns(None))
         self.assertEqual(self._rf(program=_pf(AI)).fetch_columns(["Name"]), ["Name", "Program"])
         self.assertEqual(self._rf(program=_pf(AI)).fetch_columns(["Program"]), ["Program"])
-        # All Scopes: no Python check, so no extra column.
-        self.assertEqual(self._rf(program=_pf(ALL)).fetch_columns(["Name"]), ["Name"])
+        # All Scopes: no Python check, but the field is still named, so a
+        # renamed or deleted field blocks All Scopes holders too (owner
+        # decision A, PF-3 review).
+        self.assertEqual(self._rf(program=_pf(ALL)).fetch_columns(["Name"]), ["Name", "Program"])
 
     def test_program_cache_column(self) -> None:
         self.assertIsNone(program_cache_column(False, "Program"))
@@ -785,7 +787,8 @@ class LivePathTests(_ServiceBase):
             group_field="Name", aggregation="count", program_filter=_pf(NONE),
         )
         self.assertEqual(resp.groups, [])
-        self.assertEqual(log, [])
+        # No rows read; only the editor preview's one-record field check.
+        self.assertEqual(log, [{"fields": ["Program"], "max_records": 1, "page_size": 1}])
 
         service, cache, log = self._env(formula_api=True)
         resp = await service.preview_widget_chart(
@@ -842,8 +845,11 @@ class ProgramClauseFallbackTests(_ServiceBase):
         )
         self.assertEqual(_row_ids(rows.rows), {"r0", "r2"})
         self.assertTrue(log[0].get("rejected"))
-        self.assertNotIn("{Program}", log[1]["formula"])
-        self.assertIn("{Owner}", log[1]["formula"], "the email clause must survive the retry")
+        # The 422 first asks whether the program field still exists (it does)...
+        self.assertEqual(log[1], {"fields": ["Program"], "max_records": 1, "page_size": 1})
+        # ...then retries without the clause.
+        self.assertNotIn("{Program}", log[2]["formula"])
+        self.assertIn("{Owner}", log[2]["formula"], "the email clause must survive the retry")
         self.assertTrue(all(set(r) == {"id", "Name"} for r in rows.rows))
 
         service, log = self._patch(clause)
@@ -876,6 +882,249 @@ class ProgramClauseFallbackTests(_ServiceBase):
                 **self._common(True, "a@example.com", None),
             )
         self.assertEqual(len(log), 1, "no program clause: no retry")
+
+
+# ══════════════════════════════════════════════════════════════════════
+#   Program field renamed or deleted in Airtable (PF-3 review, owner
+#   decision A): blocked for everyone with PROGRAM_FIELD_MISSING
+# ══════════════════════════════════════════════════════════════════════
+
+PROBE = {"fields": ["Program"], "max_records": 1, "page_size": 1}
+
+
+def _probed(log: list) -> bool:
+    """The one-record field check ran (answered or rejected)."""
+    return any({k: v for k, v in entry.items() if k != "rejected"} == PROBE for entry in log)
+
+# The table after "Program" was renamed to "Program Area".
+RENAMED = [
+    {"id": r["id"], "fields": {("Program Area" if k == "Program" else k): v
+                               for k, v in r["fields"].items()}}
+    for r in RECORDS
+]
+
+
+def _airtable_422(kind: str, message: str):
+    from requests.exceptions import HTTPError
+
+    body = {"error": {"type": kind, "message": message}}
+    return HTTPError(
+        f"422 Client Error: {kind}",
+        response=SimpleNamespace(status_code=422, json=lambda: body),
+    )
+
+
+def make_missing_field_api(records: list[dict], call_log: list, *, missing: str = "Program",
+                           probe_status: int | None = None):
+    """A formula-evaluating fake for a table that has NO field `missing`:
+    naming it in `fields` answers 422 UNKNOWN_FIELD_NAME, referencing it in
+    the formula answers 422 INVALID_FILTER_BY_FORMULA, as Airtable does.
+    `probe_status` makes the one-record field check fail with that status
+    instead (an inconclusive check)."""
+    from requests.exceptions import HTTPError
+
+    base_cls = make_formula_api(records, call_log)
+
+    class _MissingFieldApi(base_cls):  # type: ignore[misc, valid-type]
+        def request(self, method, url, fallback=None, options=None):
+            options = options or {}
+            if probe_status is not None and options.get("max_records") == 1:
+                call_log.append({**options, "rejected": probe_status})
+                raise HTTPError(f"{probe_status}", response=SimpleNamespace(status_code=probe_status))
+            if missing in (options.get("fields") or []):
+                call_log.append({**options, "rejected": True})
+                raise _airtable_422("UNKNOWN_FIELD_NAME", f'Unknown field name: "{missing}"')
+            if "{" + missing + "}" in (options.get("formula") or ""):
+                call_log.append({**options, "rejected": True})
+                raise _airtable_422("INVALID_FILTER_BY_FORMULA", f"Unknown field names: {missing.lower()}")
+            return super().request(method, url, fallback=fallback, options=options)
+
+    return _MissingFieldApi
+
+
+class ProgramFieldMissingTests(_ServiceBase):
+    """The saved program field no longer exists in the table: every row path
+    answers blocked with `blocked_reason=PROGRAM_FIELD_MISSING`, for every
+    viewer (restricted, All Scopes, no programs), with or without selected
+    columns, cached or live. Replaces plan §2 "Related case"."""
+
+    def _missing_env(self, *, cache_enabled: bool = True, records=None, **api_kw):
+        log: list = []
+        cache = _SpyCache(enabled=cache_enabled)
+        api = mock.patch(
+            "app.services.airtable_service.Api",
+            make_missing_field_api(RENAMED if records is None else records, log, **api_kw),
+        )
+        patch_cache = mock.patch("app.services.airtable_service.get_cache_service", return_value=cache)
+        api.start()
+        patch_cache.start()
+        self.addCleanup(api.stop)
+        self.addCleanup(patch_cache.stop)
+        return AirtableService(_settings()), cache, log
+
+    def _assert_missing(self, resp) -> None:
+        self.assertTrue(resp.personalize_blocked)
+        self.assertEqual(resp.blocked_reason, arf.PROGRAM_FIELD_MISSING)
+
+    async def test_every_cached_path_blocks_every_viewer(self) -> None:
+        def paths(selected):
+            return {
+                "rows": lambda s, kw: s.fetch_widget_rows_cached(
+                    link="pf3-gone", selected_columns=selected, **kw),
+                "full rows": lambda s, kw: s.fetch_widget_full_rows_cached(
+                    link="pf3-gone", selected_columns=selected, **kw),
+                "metric": lambda s, kw: s.fetch_widget_metric_cached(
+                    link="pf3-gone", aggregation="count", **kw),
+                "chart": lambda s, kw: s.fetch_widget_chart_cached(
+                    link="pf3-gone", group_field="Name", aggregation="count", **kw),
+                "drilldown": lambda s, kw: s.fetch_widget_drilldown_cached(
+                    widget_type=AIRTABLE_METRIC_WIDGET_TYPE, link="pf3-gone",
+                    title_field="Name", detail_fields=[], aggregation="count", **kw),
+            }
+
+        for selected in (None, ["Name"]):
+            for path_name, read in paths(selected).items():
+                for access in (AI, ALL, NONE):
+                    with self.subTest(selected=selected, path=path_name, access=access):
+                        service, cache, log = self._missing_env()
+                        resp = await read(service, self._common(False, "a@e.com", _pf(access)))
+                        if path_name == "full rows" and selected:
+                            # The full view needs the cache; with the walk
+                            # failing it is unavailable and the widget falls
+                            # back to /rows, which is blocked (above).
+                            self.assertFalse(resp.available)
+                            continue
+                        self._assert_missing(resp)
+                        self.assertEqual(getattr(resp, "rows", []), [])
+
+    async def test_chart_preview_cached_branch(self) -> None:
+        service, cache, log = self._missing_env()
+        await service.fetch_widget_chart_cached(
+            link="pf3-gone", group_field="Name", aggregation="count",
+            **self._common(False, "a@e.com", None),
+        )
+        resp = await service.preview_widget_chart(
+            link="pf3-gone", group_field="Name", aggregation="count",
+            **self._common(False, "a@e.com", _pf(ALL)),
+        )
+        self._assert_missing(resp)
+        self.assertFalse(resp.partial)
+
+    async def test_live_path_blocks_restricted_and_all_scopes(self) -> None:
+        for selected in (None, ["Name"]):
+            for access in (AI, ALL):
+                with self.subTest(selected=selected, access=access):
+                    service, cache, log = self._missing_env(cache_enabled=False)
+                    resp = await service.fetch_widget_rows_cached(
+                        link="pf3-gone-live", selected_columns=selected,
+                        **self._common(False, "a@e.com", _pf(access)),
+                    )
+                    self._assert_missing(resp)
+                    self.assertEqual(resp.rows, [])
+                    self.assertTrue(_probed(log))
+
+    async def test_missing_status_is_remembered(self) -> None:
+        service, cache, log = self._missing_env()
+        first = await service.fetch_widget_rows_cached(
+            link="pf3-gone", selected_columns=["Name"], **self._common(False, "a@e.com", _pf(AI))
+        )
+        self._assert_missing(first)
+        calls = len(log)
+        # Another viewer, including one with no programs: blocked too, and
+        # Airtable is not asked again.
+        for access in (ALL, NONE):
+            again = await service.fetch_widget_rows_cached(
+                link="pf3-gone", selected_columns=["Name"],
+                **self._common(False, "a@e.com", _pf(access)),
+            )
+            self._assert_missing(again)
+        self.assertEqual(len(log), calls)
+
+    async def test_the_warmer_records_it_before_anyone_reads(self) -> None:
+        service, cache, log = self._missing_env()
+        outcome = await service.warm_widget_cache(
+            widget_type=AIRTABLE_WIDGET_TYPE, link="pf3-gone", url=FAKE_URL, api_key="pat",
+            selected_columns=["Name"], filters=None, personalize_enabled=False,
+            # The reader's stored personalize column (`_common`), so both
+            # build the same key.
+            personalize_column="Owner", program_filter_enabled=True,
+            program_filter_column="Program",
+        )
+        self.assertEqual(outcome, "walk_failed")
+        self.assertTrue(_probed(log))
+        calls = len(log)
+        resp = await service.fetch_widget_rows_cached(
+            link="pf3-gone", selected_columns=["Name"], **self._common(False, "a@e.com", _pf(NONE))
+        )
+        self._assert_missing(resp)
+        self.assertEqual(len(log), calls)
+
+    async def test_editor_previews_block_but_keep_the_columns(self) -> None:
+        for selected in (None, ["Name"]):
+            for access in (AI, ALL):
+                with self.subTest(selected=selected, access=access):
+                    service, cache, log = self._missing_env()
+                    resp = await service.preview_widget_config(
+                        url=FAKE_URL, api_key="pat", caller_email="a@example.com",
+                        selected_columns=selected, personalize_enabled=False,
+                        personalize_column=None, program_filter=_pf(access),
+                    )
+                    self._assert_missing(resp)
+                    self.assertEqual(resp.rows, [])
+                    self.assertEqual(resp.unpersonalized_row_count, 6)
+                    if selected:
+                        self.assertEqual(resp.fields, ["Name"])
+                    else:
+                        # The renamed field is offered, so it can be picked again.
+                        self.assertIn("Program Area", resp.fields)
+
+        for access in (AI, ALL, NONE):
+            with self.subTest(chart_preview=True, access=access):
+                service, cache, log = self._missing_env()
+                resp = await service.preview_widget_chart(
+                    link=None, url=FAKE_URL, api_key="pat", caller_email="a@example.com",
+                    group_field="Name", aggregation="count", program_filter=_pf(access),
+                )
+                self._assert_missing(resp)
+                self.assertTrue(resp.partial)
+
+    async def test_a_field_empty_in_every_row_is_not_missing(self) -> None:
+        # The field exists but no row has a value: Airtable leaves it out of
+        # every record, so only the field check can tell, and it says "exists".
+        empty = [{"id": r["id"], "fields": {k: v for k, v in r["fields"].items() if k != "Program"}}
+                 for r in RECORDS]
+        service, cache, log = self._env(records=empty)
+        restricted = await service.fetch_widget_rows_cached(
+            link="pf3-empty", selected_columns=None, **self._common(False, "a@e.com", _pf(AI))
+        )
+        self.assertFalse(restricted.personalize_blocked)
+        self.assertIsNone(restricted.blocked_reason)
+        self.assertEqual(restricted.rows, [])
+        self.assertEqual(log.count(PROBE), 1)
+        everyone = await service.fetch_widget_rows_cached(
+            link="pf3-empty", selected_columns=None, **self._common(False, "a@e.com", _pf(ALL))
+        )
+        self.assertEqual(_row_ids(everyone.rows), ALL_IDS)
+        self.assertEqual(log.count(PROBE), 1, "the answer is remembered")
+
+    async def test_an_inconclusive_check_does_not_block(self) -> None:
+        empty = [{"id": r["id"], "fields": {k: v for k, v in r["fields"].items() if k != "Program"}}
+                 for r in RECORDS]
+        service, cache, log = self._missing_env(records=empty, missing="Nope", probe_status=503)
+        resp = await service.fetch_widget_rows_cached(
+            link="pf3-flaky", selected_columns=None, **self._common(False, "a@e.com", _pf(ALL))
+        )
+        self.assertFalse(resp.personalize_blocked)
+        self.assertEqual(_row_ids(resp.rows), ALL_IDS)
+
+    async def test_filter_off_never_checks_the_field(self) -> None:
+        service, cache, log = self._missing_env()
+        resp = await service.fetch_widget_rows_cached(
+            link="pf3-off", selected_columns=["Name"], **self._common(False, "a@e.com", None)
+        )
+        self.assertFalse(resp.personalize_blocked)
+        self.assertEqual(len(resp.rows), 6)
+        self.assertFalse(_probed(log))
 
 
 # ══════════════════════════════════════════════════════════════════════

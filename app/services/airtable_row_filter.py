@@ -44,6 +44,14 @@ from app.helpers.airtable_program_filter import (
 )
 
 
+# `blocked_reason` on a widget response when the program filter's saved field
+# no longer exists in the Airtable table (renamed or deleted). Owner
+# decision 2026-11-26 (PF-3 review): blocked for EVERYONE, All Scopes holders
+# included, like A3, so the people who can fix it notice; the editor sees a
+# specific message (PF-5). Replaces plan §2 "Related case".
+PROGRAM_FIELD_MISSING = "program_field_missing"
+
+
 def program_cache_column(enabled: bool, column: str | None) -> str | None:
     """The program field as it enters the Table cache key and the cache walk
     (§4.6): the trimmed column when the filter is on and has a field, else
@@ -179,6 +187,14 @@ class RowFilter:
         cache or call Airtable."""
         return self.personalize_blocked() or self.program_blocked()
 
+    def blocked_by(self) -> str:
+        """Which filter blocked, for log lines only."""
+        if self.personalize_blocked():
+            return "personalization"
+        if self.program_blocked():
+            return "program filter"
+        return "no filter"
+
     # ── filtering ───────────────────────────────────────────────────────
     def program_row_ok(self, row: dict[str, Any]) -> bool:
         if not self.program_active:
@@ -225,13 +241,18 @@ class RowFilter:
 
     def fetch_columns(self, selected_columns: list[str] | None) -> list[str] | None:
         """The Airtable `fields` projection for a live fetch: the admin's
-        selection plus the program field when the program filter must run
-        in Python and the admin didn't select it. None (= every field) stays
-        None. The caller strips the extra column from the response."""
+        selection plus the program field whenever the program filter is on
+        and the admin didn't select it. None (= every field) stays None. The
+        caller strips the extra column from the response.
+
+        Added for All Scopes holders too, who don't need its value: naming
+        the field is what makes Airtable reject the read when the field was
+        renamed or deleted, so the widget is blocked for everyone
+        (`PROGRAM_FIELD_MISSING`) instead of only for restricted viewers."""
         if not selected_columns:
             return None
         columns = list(selected_columns)
-        extra = self.program_column if self.program_active else None
+        extra = self.program_column
         if extra and extra not in columns:
             columns.append(extra)
         return columns

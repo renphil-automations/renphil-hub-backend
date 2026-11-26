@@ -9,6 +9,16 @@ from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, mo
 
 from app.helpers.airtable_formulas import WidgetFilters
 
+# Why a widget response is blocked (`personalize_blocked=True`), when the
+# server knows a more specific cause than "a filter could not be applied".
+BLOCKED_REASON_DESCRIPTION = (
+    "Set only with `personalize_blocked`. 'program_field_missing': the "
+    "program filter's saved field no longer exists in the Airtable table "
+    "(renamed or deleted), so nobody, All Scopes holders included, is shown "
+    "rows until an editor picks the field again. Null: the generic blocked "
+    "case (a filter is on but could not be applied)."
+)
+
 
 class AirtableRecord(BaseModel):
     """A single Airtable record as returned by the REST API (raw fields)."""
@@ -75,6 +85,10 @@ class AirtableWidgetRowsResponse(BaseModel):
             "the point."
         ),
     )
+    blocked_reason: str | None = Field(
+        default=None,
+        description=BLOCKED_REASON_DESCRIPTION,
+    )
     field_types: dict[str, str] = Field(
         default_factory=dict,
         description=(
@@ -107,6 +121,7 @@ class AirtableWidgetFullRowsResponse(BaseModel):
         default=False,
         description="Same fail-closed meaning as the paginated /rows endpoint.",
     )
+    blocked_reason: str | None = Field(default=None, description=BLOCKED_REASON_DESCRIPTION)
     available: bool = Field(
         default=True,
         description=(
@@ -202,6 +217,7 @@ class AirtableWidgetMetricResponse(BaseModel):
             "`value` null, for different reasons."
         ),
     )
+    blocked_reason: str | None = Field(default=None, description=BLOCKED_REASON_DESCRIPTION)
 
 
 class AirtableDrilldownRow(BaseModel):
@@ -246,6 +262,7 @@ class AirtableWidgetDrilldownResponse(BaseModel):
         default=False,
         description="Same fail-closed meaning as AirtableWidgetMetricResponse.",
     )
+    blocked_reason: str | None = Field(default=None, description=BLOCKED_REASON_DESCRIPTION)
 
 
 class AirtableChartGroup(BaseModel):
@@ -299,6 +316,7 @@ class AirtableWidgetChartResponse(BaseModel):
         default=False,
         description="Same fail-closed meaning as AirtableWidgetMetricResponse.",
     )
+    blocked_reason: str | None = Field(default=None, description=BLOCKED_REASON_DESCRIPTION)
     partial: bool = Field(
         default=False,
         description=(
@@ -412,6 +430,7 @@ class AirtableEditorPreviewResponse(BaseModel):
         description="Rows as the admin themselves would see them.",
     )
     personalize_blocked: bool = False
+    blocked_reason: str | None = Field(default=None, description=BLOCKED_REASON_DESCRIPTION)
     unpersonalized_row_count: int = Field(
         default=0,
         description=(
