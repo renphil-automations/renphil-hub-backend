@@ -17,6 +17,8 @@ from app.routers import agent_access
 from app.services.agent_identity import AgentIdentity
 from app.services.mcp_access_policy import (
     DEFAULT_MCP_SETTINGS,
+    EXTERNAL_TOOL_LABELS,
+    EXTERNAL_TOOL_NAMES,
     admit_client,
     load_approved_clients,
     normalized_mcp_settings,
@@ -150,6 +152,46 @@ class ApprovedClientPolicyTests(unittest.TestCase):
         self.assertEqual(values["mcp_claude_verification"], "unverified")
 
 
+class ExternalToolSwitchTests(unittest.TestCase):
+    """Bot Management can switch individual data tools off for external AI clients."""
+
+    def approved(self):
+        return load_approved_clients(_config())
+
+    def test_switched_off_tools_are_refused_to_every_external_client_only(self):
+        settings = {**ALL_ON, "mcp_external_tools_disabled": ["drive_search", "airtable_live"]}
+        for client_id in ("claude-id", "https://chatgpt.example/client.json", "gemini-id"):
+            for tool in ("drive_search", "airtable_live"):
+                decision = admit_client(active_settings=settings, client_id=client_id, approved=self.approved(), tool=tool)
+                self.assertEqual((decision.allowed, decision.reason), (False, "tool_disabled"))
+            self.assertTrue(admit_client(active_settings=settings, client_id=client_id, approved=self.approved(), tool="hub_search").allowed)
+        agent = admit_client(active_settings=settings, client_id="renphil-agent", approved=self.approved(), tool="drive_search")
+        self.assertTrue(agent.allowed)
+
+    def test_unknown_or_unnamed_tools_fail_closed(self):
+        approved = self.approved()
+        settings = {**ALL_ON, "mcp_external_tools_disabled": ["drive_search"]}
+        self.assertEqual(admit_client(active_settings=settings, client_id="claude-id", approved=approved, tool="drop_table").reason, "tool_unknown")
+        self.assertEqual(admit_client(active_settings=ALL_ON, client_id="claude-id", approved=approved, tool="drop_table").reason, "tool_unknown")
+        self.assertEqual(admit_client(active_settings=settings, client_id="claude-id", approved=approved, tool=None).reason, "tool_unspecified")
+        # Nothing switched off: an Agent that does not name the tool keeps working.
+        self.assertTrue(admit_client(active_settings=ALL_ON, client_id="claude-id", approved=approved, tool=None).allowed)
+        # Outside a tool call (e.g. token issuance) the switch does not apply.
+        self.assertTrue(admit_client(active_settings=settings, client_id="claude-id", approved=approved).allowed)
+        # Provider toggles still come first.
+        off = {**settings, "mcp_claude_enabled": False}
+        self.assertEqual(admit_client(active_settings=off, client_id="claude-id", approved=approved, tool="hub_search").reason, "provider_disabled")
+
+    def test_stored_values_are_normalized_and_corruption_switches_everything_off(self):
+        self.assertEqual(normalized_mcp_settings({})["mcp_external_tools_disabled"], ())
+        stored = {"mcp_external_tools_disabled": ["table_list", "nope", "hub_search", "table_list", 3]}
+        self.assertEqual(normalized_mcp_settings(stored)["mcp_external_tools_disabled"], ("hub_search", "table_list"))
+        corrupt = normalized_mcp_settings({"mcp_external_tools_disabled": "hub_search"})["mcp_external_tools_disabled"]
+        self.assertEqual(corrupt, EXTERNAL_TOOL_NAMES)
+        self.assertEqual(len(EXTERNAL_TOOL_NAMES), 9)
+        self.assertEqual(set(EXTERNAL_TOOL_LABELS), set(EXTERNAL_TOOL_NAMES))
+
+
 class CapabilityCallAdmissionTests(unittest.TestCase):
     """Hub re-checks client admission on every MCP capability call."""
 
@@ -176,12 +218,30 @@ class CapabilityCallAdmissionTests(unittest.TestCase):
             state.active_version_id = version.id
         self.db.commit()
 
-    def _call(self, client_id: str):
+    def _call(self, client_id: str, **tool):
         identity = AgentIdentity(email="member@renphil.org", roles=("Hub Admin",))
         acl = {"email": "member@renphil.org", "is_admin": False, "granted_node_keys": ["tab:1"], "authorization_fingerprint": "f", "resolved_roles": ["Member"]}
         with patch.object(agent_access, "get_settings", return_value=_config()), \
                 patch.object(agent_access, "_build_verified_live_acl_response", return_value=dict(acl)):
-            return agent_access.get_verified_granted_nodes(client_id=client_id, identity=identity, db=self.db)
+            return agent_access.get_verified_granted_nodes(client_id=client_id, identity=identity, db=self.db, **tool)
+
+    def test_a_switched_off_tool_is_refused_on_the_next_call(self):
+        self._activate(ALL_ON)
+        self.assertEqual(self._call("claude-id", tool="drive_search")["client_kind"], "claude")
+        self._activate({**ALL_ON, "mcp_external_tools_disabled": ["drive_search"]})
+        for client_id in ("claude-id", "https://chatgpt.example/client.json", "gemini-id"):
+            with self.assertRaises(HTTPException) as caught, self.assertLogs("app.services.mcp_oauth_audit", level="WARNING") as logs:
+                self._call(client_id, tool="drive_search")
+            self.assertEqual(caught.exception.status_code, 403)
+            self.assertIn("reason=tool_disabled", "\n".join(logs.output))
+            self.assertIn(self._call(client_id, tool="hub_search")["client_kind"], ("claude", "chatgpt", "gemini"))
+        # An Agent that does not name the tool cannot bypass the switch.
+        with self.assertRaises(HTTPException):
+            self._call("claude-id")
+        # The Hub Agent itself is never affected.
+        self.assertEqual(self._call("renphil-agent", tool="drive_search")["client_kind"], "hub_agent")
+        self._activate(ALL_ON)
+        self.assertEqual(self._call("claude-id", tool="drive_search")["client_kind"], "claude")
 
     def test_toggle_change_takes_effect_on_the_next_tool_call(self):
         self._activate(ALL_ON)
