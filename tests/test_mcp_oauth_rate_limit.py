@@ -460,6 +460,47 @@ class StoreOutageTests(_Base):
         with self.assertRaises(rate_limit.RateLimitStoreUnavailable):
             asyncio.run(store.evaluate([rate_limit.Check("k", 1, 60)]))
 
+    def test_a_stale_first_call_is_retried_once_then_an_outage_fails_closed(self):
+        class Flaky:
+            def __init__(self, failures):
+                self.calls, self.failures = 0, failures
+
+            async def eval(self, *_args):
+                self.calls += 1
+                if self.calls <= self.failures:
+                    await asyncio.sleep(1)  # a stale pooled connection: no answer in time
+                return [1, 1, 0]
+
+        once = Flaky(failures=1)
+        store = rate_limit.UpstashRateLimitStore(url="u", token="t", client=once, timeout_seconds=0.05)
+        self.assertEqual(asyncio.run(store.evaluate([rate_limit.Check("k", 1, 60)])), (True, 1, 0))
+        self.assertEqual(once.calls, 2)
+        twice = Flaky(failures=2)
+        store = rate_limit.UpstashRateLimitStore(url="u", token="t", client=twice, timeout_seconds=0.05)
+        with self.assertRaises(rate_limit.RateLimitStoreUnavailable):
+            asyncio.run(store.evaluate([rate_limit.Check("k", 1, 60)]))
+        self.assertEqual(twice.calls, 2)  # exactly one retry
+
+    def test_an_owned_client_is_replaced_before_the_retry(self):
+        closed = []
+
+        class Stale:
+            async def eval(self, *_args):
+                raise ConnectionError("stale")
+
+            async def close(self):
+                closed.append(True)
+
+        class Fresh:
+            async def eval(self, *_args):
+                return [1, 2, 0]
+
+        store = rate_limit.UpstashRateLimitStore(url="u", token="t")
+        store._client = Stale()
+        with patch.object(store, "_redis", side_effect=[store._client, Fresh()]):
+            self.assertEqual(asyncio.run(store.evaluate([rate_limit.Check("k", 1, 60)])), (True, 2, 0))
+        self.assertEqual(closed, [True])
+
     def test_router_store_cache_builds_one_store_per_configuration(self):
         mcp_oauth_router._STORES.clear()
         first = _ORIGINAL_STORE(mcp_settings())

@@ -161,6 +161,7 @@ class UpstashRateLimitStore:
         self._url = url
         self._token = token
         self._client = client
+        self._owns_client = client is None
         self._timeout = float(timeout_seconds)
 
     def _redis(self):
@@ -170,18 +171,42 @@ class UpstashRateLimitStore:
             self._client = Redis(url=self._url, token=self._token, rest_retries=0, allow_telemetry=False)
         return self._client
 
+    async def _reset_client(self) -> None:
+        """Drop a client whose pooled connection may have gone stale (idle)."""
+        client, self._client = self._client, None
+        if not self._owns_client:
+            self._client = client  # an injected client is kept (tests)
+            return
+        close = getattr(client, "close", None)
+        if close is not None:
+            try:
+                await asyncio.wait_for(close(), timeout=0.5)
+            except Exception:
+                pass
+
     async def evaluate(self, checks: Sequence[Check]) -> tuple[bool, int, int]:
         args: list[str] = []
         for check in checks:
             args.extend(("p" if check.peek else "i", str(int(check.limit)), str(int(check.window) * 1000)))
-        try:
-            result = await asyncio.wait_for(
-                self._redis().eval(_EVALUATE_SCRIPT, [check.key for check in checks], args),
-                timeout=self._timeout,
-            )
-        except Exception:
-            # Never carry store details (URL, token, response) upward or into logs.
-            raise RateLimitStoreUnavailable("rate-limit store unavailable") from None
+        # One retry on a fresh connection: after an idle period the pooled
+        # connection can be stale and the first call times out (observed in
+        # the ngrok test: a token refresh refused with 503 after ~90 idle
+        # minutes). A second failure is a real outage and fails closed. A
+        # first attempt that ran but lost its reply is counted twice, which
+        # only makes the limits stricter.
+        result = None
+        for attempt in (1, 2):
+            try:
+                result = await asyncio.wait_for(
+                    self._redis().eval(_EVALUATE_SCRIPT, [check.key for check in checks], args),
+                    timeout=self._timeout,
+                )
+                break
+            except Exception:
+                if attempt == 2:
+                    # Never carry store details (URL, token, response) upward or into logs.
+                    raise RateLimitStoreUnavailable("rate-limit store unavailable") from None
+                await self._reset_client()
         if (
             not isinstance(result, (list, tuple)) or len(result) != 3
             or not all(isinstance(item, int) and not isinstance(item, bool) for item in result)
