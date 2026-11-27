@@ -22,7 +22,8 @@ Sync code on purpose: callers run it inside the `asyncio.to_thread` step that
 already resolves the component bundle and access, passing that request's
 `RbacClosures` (or the router's `_LazyRbacClosures`) so no second snapshot of
 the scope graph is built. Called by `routers/airtable.py`
-(`_resolve_airtable_read`, the own-token previews, the Agent's personal context).
+(`_resolve_airtable_read`, the own-token previews, the Agent's personal context;
+`all_program_scope_names` by the editor preview, PF-4).
 """
 
 from __future__ import annotations
@@ -77,3 +78,14 @@ def program_access_for_user(
     )
     names = frozenset(n for n in (normalize_program(row[0]) for row in rows) if n)
     return ProgramAccess(unrestricted=False, names=names)
+
+
+def all_program_scope_names(db: Session) -> frozenset[str]:
+    """The normalized names of EVERY program and cluster scope (D5), for the
+    editor preview's "names that match no Hub program or cluster" warning
+    (plan §5.3, PF-4). Not tied to any user. One query, sync, called inside
+    the preview's existing `asyncio.to_thread` step, and only when the
+    request body has the program filter on with a field. The scope list
+    itself never leaves the server: the preview returns cell text only."""
+    rows = db.query(ScopeV2.name).filter(ScopeV2.type.in_(PROGRAM_SCOPE_TYPES)).all()
+    return frozenset(n for n in (normalize_program(row[0]) for row in rows) if n)

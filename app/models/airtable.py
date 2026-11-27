@@ -450,6 +450,33 @@ class AirtableEditorPreviewResponse(BaseModel):
             "returns field_types={} with this still True."
         ),
     )
+    # Program filter config panel (plan_airtable_program_filter_2026-11-25.md
+    # §5.3, PF-4). Defaults keep older clients working.
+    program_filter_fields: list[str] | None = Field(
+        default=None,
+        description=(
+            "Fields the program filter can use (D7), in table order, from the "
+            "same schema read as field_types. Null when the schema could not "
+            "be read (field_types_available=false): the panel then lists "
+            "every field. [] means the table has no usable field."
+        ),
+    )
+    program_filter_unmatched: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Up to 20 entries of the chosen program field, as they appear in "
+            "the previewed rows (trimmed), that match no Hub program or "
+            "cluster scope. Read from the rows before either filter. Empty "
+            "when the filter is off, has no field, or its field is missing."
+        ),
+    )
+    program_filter_unmatched_count: int = Field(
+        default=0,
+        description=(
+            "Number of distinct unmatched entries (compared normalized); may "
+            "exceed the length of program_filter_unmatched."
+        ),
+    )
 
 
 class AirtableComponentConfigResponse(BaseModel):
