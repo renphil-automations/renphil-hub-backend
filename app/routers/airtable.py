@@ -172,16 +172,21 @@ from app.services.access_visibility_service import (
     AccessDeniedError,
     ViewerAccess,
     granted_single_node,
+    require_edit,
     resolve_viewer_access,
 )
 from app.helpers.airtable_program_filter import ProgramAccess
 from app.services.airtable_row_filter import ProgramFilter
 from app.services.airtable_service import AirtableService
 from app.services.edit_lock_service import EditSession
-from app.services.program_access_service import program_access_for_user
+from app.services.program_access_service import (
+    all_program_scope_names,
+    program_access_for_user,
+)
 from app.services.gemini_service import GeminiService
 from app.services.gridstack_service import (
     AirtableComponentBundle,
+    _require_live_session,
     get_airtable_component_bundle,
     get_airtable_component_config,
     list_airtable_component_links,
@@ -473,6 +478,12 @@ to clear it. The token is never returned; use `hasPat` / `patHint`.
 `programFilterEnabled` / `programFilterColumn`: when either is sent, the
 resulting state may not be "on with no field"; that is a 400 and nothing in
 the request is saved. Turning the filter off always succeeds.
+
+Turning the program filter on (it was off), or sending a different `pat`
+while it is on, also needs the token that will be stored to read the
+table's schema (`schema.bases:read`), checked live with that token;
+otherwise 400 and nothing is saved. Re-sending the stored values is never
+checked.
 """,
 )
 def update_airtable_component_config_endpoint(
@@ -483,6 +494,7 @@ def update_airtable_component_config_endpoint(
     _user: UserInfo = Depends(get_current_user),
     access: ViewerAccess = Depends(get_viewer_access),
     session: EditSession = Depends(get_edit_session),
+    airtable_service: AirtableService = Depends(get_airtable_service),
 ):
     # `model_fields_set` distinguishes "absent" from "explicitly null" —
     # which is the difference between preserving and clearing the PAT.
@@ -511,6 +523,14 @@ def update_airtable_component_config_endpoint(
         # config." BOTH means the full mechanical pair, not decision 6's
         # ancestor-only treatment — this write is part of the same save
         # wave the canvas save's own token covers.
+        # D10 (plan_airtable_program_filter_2026-11-25.md §4.1): an Airtable
+        # call, so it runs here, before the DB-only update, and rejects the
+        # whole request before anything is written. Inside this `try` so its
+        # edit and session gates answer exactly as the update's own do.
+        _check_program_filter_schema_permission(
+            db, link, body, provided,
+            access=access, session=session, airtable_service=airtable_service,
+        )
         config = update_airtable_component_config(db, link, access=access, session=session, **updates)
     except AccessDeniedError as exc:
         raise access_denied_to_http_exception(exc)
@@ -541,6 +561,109 @@ def update_airtable_component_config_endpoint(
     background_tasks.add_task(_warm_after_config_save, link)
 
     return config
+
+
+PROGRAM_FILTER_SCHEMA_PERMISSION_MESSAGE = (
+    "This component's Airtable token needs the schema.bases:read permission "
+    "to use the program filter. This component's Airtable settings were not saved."
+)
+PROGRAM_FILTER_SCHEMA_CHECK_FAILED_MESSAGE = (
+    "Couldn't check this component's Airtable token. Try again."
+)
+PROGRAM_FILTER_NO_TOKEN_MESSAGE = (
+    "Add an Airtable token for this component to use the program filter. "
+    "This component's Airtable settings were not saved."
+)
+
+
+def _check_program_filter_schema_permission(
+    db: Session,
+    link: str,
+    body: AirtableComponentConfigUpdate,
+    provided: set[str],
+    *,
+    access: ViewerAccess | None,
+    session: EditSession | None,
+    airtable_service: AirtableService,
+) -> None:
+    """D10 (plan_airtable_program_filter_2026-11-25.md §4.1, PF-4): when the
+    RESULTING state has the program filter on, and this request REALLY turns
+    it on (stored off) or sends a token that differs from the stored one,
+    the token that will be stored must read the table's schema. One live
+    Metadata read with that token (`check_schema_permission`), never the
+    shared schema cache. Raises a 400 before anything is written, like D9.
+
+    Compared with what is stored, not with what the request names: the
+    canvas save resends every protected setting on each save
+    (`planAirtableConfigFlush`), so a filter already on, or the same token
+    sent again, is never checked. Otherwise a permission removed later in
+    Airtable (which does not stop the filter) or a network failure would
+    reject every later save of the widget's settings.
+
+    Never calls Airtable when the request turns the filter off, changes
+    nothing that triggers the check, or leaves the field blank (D9 rejects
+    that afterwards without an Airtable call). The edit gate and the live
+    edit session gate run first (the same pair the update itself runs, so
+    they answer the same way), so a caller who couldn't save never makes
+    this component's token call Airtable.
+    """
+    sends_on = "programFilterEnabled" in provided and bool(body.programFilterEnabled)
+    sent_pat = (body.pat or "").strip() if "pat" in provided else ""
+    if not sends_on and not sent_pat:
+        return  # no DB read, no Airtable call
+
+    bundle = get_airtable_component_bundle(db, link)
+    if bundle is None:
+        return  # the update itself answers 404
+    node = ("component", bundle.component_id)
+    require_edit(access, node)
+    _require_live_session(db, session, node)
+
+    stored = bundle.config or {}
+    stored_on = bool(stored.get("programFilterEnabled"))
+    turning_on = sends_on and not stored_on
+    new_pat = sent_pat if sent_pat and sent_pat != (bundle.pat or "").strip() else ""
+    if not turning_on and not new_pat:
+        return
+    resulting_on = (
+        bool(body.programFilterEnabled) if "programFilterEnabled" in provided else stored_on
+    )
+    if not resulting_on:
+        return
+    resulting_column = (
+        body.programFilterColumn
+        if "programFilterColumn" in provided
+        else stored.get("programFilterColumn")
+    )
+    if not str(resulting_column or "").strip():
+        return  # D9's 400, raised by the update before anything is written
+
+    if new_pat:
+        token = new_pat
+    elif "pat" in provided and body.pat is None:
+        token = None  # this request clears the token
+    else:
+        token = bundle.pat
+    if not (token or "").strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=PROGRAM_FILTER_NO_TOKEN_MESSAGE,
+        )
+    url = (
+        (body.sourceUrl or "") if "sourceUrl" in provided else (stored.get("sourceUrl") or "")
+    ).strip()
+
+    readable = airtable_service.check_schema_permission(url=url, api_key=token)
+    if readable is False:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=PROGRAM_FILTER_SCHEMA_PERMISSION_MESSAGE,
+        )
+    if readable is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=PROGRAM_FILTER_SCHEMA_CHECK_FAILED_MESSAGE,
+        )
 
 
 async def _warm_after_config_save(link: str) -> None:
@@ -2357,6 +2480,11 @@ async def preview_airtable_component(
     # email. The `link` shape already needs edit (PF-1).
     program_on = bool(body.programFilterEnabled)
     program_access: ProgramAccess | None = None
+    # Every program and cluster scope name, for the panel's "names that
+    # match no Hub program" warning (plan §5.3, PF-4). Read only when the
+    # body has the filter on with a field, in the same `to_thread` step.
+    want_scope_names = program_on and bool((body.programFilterColumn or "").strip())
+    program_scope_names: frozenset[str] | None = None
     body_url = (body.sourceUrl or "").strip()
     link = (body.link or "").strip()
 
@@ -2373,8 +2501,13 @@ async def preview_airtable_component(
             # Own token: no component to resolve, but the program filter
             # still uses the CALLER's own programs (PF-3), off the event
             # loop like every other DB read here.
-            program_access = await asyncio.to_thread(
-                program_access_for_user, db, current.hub_user_id
+            def _own_token_program_reads():
+                access_ = program_access_for_user(db, current.hub_user_id)
+                names_ = all_program_scope_names(db) if want_scope_names else None
+                return access_, names_
+
+            program_access, program_scope_names = await asyncio.to_thread(
+                _own_token_program_reads
             )
 
     elif link:
@@ -2388,13 +2521,23 @@ async def preview_airtable_component(
         # personalizeEnabled/filters/selectedColumns come from the body
         # here, so a viewer could otherwise send `personalizeEnabled: false`
         # and read up to 100 unfiltered rows with the stored token.
-        bundle, granted, program_access = await asyncio.to_thread(
-            _resolve_airtable_read,
-            db,
-            link,
-            current,
-            require_edit=True,
-            program_filter_enabled=program_on,
+        def _link_reads():
+            bundle_, granted_, access_ = _resolve_airtable_read(
+                db,
+                link,
+                current,
+                require_edit=True,
+                program_filter_enabled=program_on,
+            )
+            names_ = (
+                all_program_scope_names(db)
+                if want_scope_names and bundle_ is not None and granted_
+                else None
+            )
+            return bundle_, granted_, access_, names_
+
+        bundle, granted, program_access, program_scope_names = await asyncio.to_thread(
+            _link_reads
         )
         if bundle is None or not granted:
             raise HTTPException(
@@ -2458,6 +2601,7 @@ async def preview_airtable_component(
         order=ao.widget_default_order(
             default_group=body.defaultGroup, default_sort=body.defaultSort
         ),
+        program_scope_names=program_scope_names,
     )
 
 

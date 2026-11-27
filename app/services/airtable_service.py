@@ -28,6 +28,10 @@ from fastapi import HTTPException, status as _http_status
 from app.config import Settings, get_settings
 from app.helpers import airtable_formulas as af
 from app.helpers import airtable_ordering as ao
+from app.helpers.airtable_program_filter import (
+    program_filter_field_usable,
+    program_unmatched_entries,
+)
 from app.helpers.exceptions import AirtableError
 from app.services.airtable_row_filter import (
     PROGRAM_FIELD_MISSING,
@@ -1119,7 +1123,7 @@ class AirtableService:
         serializing, and taking that lock here would let a schema call block
         a row walk.
         """
-        hints, _names, _available = await self._fetch_table_field_hints_impl(
+        hints, _names, _available, _program_fields = await self._fetch_table_field_hints_impl(
             base_id=base_id, table_id=table_id, api_key=api_key
         )
         return hints
@@ -1142,9 +1146,11 @@ class AirtableService:
 
     async def fetch_table_field_hints_with_status(
         self, *, base_id: str, table_id: str, api_key: str
-    ) -> tuple[dict[str, str], list[str], bool]:
-        """`fetch_table_field_hints` plus the full ordered field-name list and
-        an `available` flag, for the admin preview only. A table with no
+    ) -> tuple[dict[str, str], list[str], bool, list[str] | None]:
+        """`fetch_table_field_hints` plus the full ordered field-name list, an
+        `available` flag and the fields the program filter can use (D7,
+        `program_filter_field_usable`, table order; None when the schema
+        could not be read), for the admin preview only. A table with no
         URL/select columns legitimately returns ({}, [...names], True); a PAT
         without `schema.bases:read` returns ({}, [], False). The hints and the
         flag are indistinguishable from the hints alone, and the Property
@@ -1176,9 +1182,54 @@ class AirtableService:
             base_id=base_id, table_id=table_id, api_key=api_key, force_live=True,
         )
 
+    # HTTP statuses that mean "this token can't read this table's schema"
+    # (missing `schema.bases:read`, a revoked token, or a base the token
+    # doesn't reach). Anything else is "couldn't check".
+    _SCHEMA_DENIED_STATUSES = frozenset({401, 403, 404})
+
+    def check_schema_permission(self, *, url: str, api_key: str | None) -> bool | None:
+        """Can `api_key` read the schema of the table in `url`? D10 of
+        plan_airtable_program_filter_2026-11-25.md (§4.1): the config PUT
+        rejects turning the program filter on, or a new token while it is
+        on, without `schema.bases:read`.
+
+        ONE live Metadata read with THIS token; never the shared schema
+        cache, which is token-agnostic (same rule as
+        `fetch_table_field_hints_with_status`), and never writes it.
+        Synchronous: the config PUT runs in the threadpool.
+
+        True: readable. False: Airtable refused it (401/403/404), or there
+        is no token. None: couldn't check (unparsable URL, network, rate
+        limit, 5xx, a table id the schema doesn't list, anything else).
+        """
+        token = (api_key or "").strip()
+        if not token:
+            return False
+        try:
+            base_id, table_id, _view_id = self._parse_airtable_share_url(url)
+        except Exception:
+            return None
+        try:
+            api = Api(token, retry_strategy=_WIDGET_RETRY_STRATEGY)
+            api.base(base_id).schema().table(table_id)
+        except HTTPError as exc:
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+            if status_code in self._SCHEMA_DENIED_STATUSES:
+                logger.info(
+                    "Airtable schema permission check: refused (%s) for base=%s table=%s",
+                    status_code, base_id, table_id,
+                )
+                return False
+            logger.warning("Airtable schema permission check failed: %s", exc)
+            return None
+        except Exception as exc:
+            logger.warning("Airtable schema permission check failed: %s", exc)
+            return None
+        return True
+
     async def _fetch_table_field_hints_impl(
         self, *, base_id: str, table_id: str, api_key: str, force_live: bool = False,
-    ) -> tuple[dict[str, str], list[str], bool]:
+    ) -> tuple[dict[str, str], list[str], bool, list[str] | None]:
         """Shared worker `fetch_table_field_hints` and
         `fetch_table_field_hints_with_status` both project from — one code
         path, so `available` is derived directly from the control flow that
@@ -1210,15 +1261,15 @@ class AirtableService:
             # per-viewer traffic, so paying for a live call while the cache
             # is down is cheap here.)
             if not cache.enabled:
-                return {}, [], True
+                return {}, [], True, None
 
             cached = await cache.get(cache_key)
             if isinstance(cached, dict):
                 # No field-name list on a cache hit; only the force_live
                 # (preview) path needs it, and that path skips this shortcut.
-                return cached, [], True
+                return cached, [], True, None
             if await cache.get(f"{cache_key}{self._SCHEMA_NEGATIVE_CACHE_SUFFIX}") is not None:
-                return {}, [], False
+                return {}, [], False, None
 
         try:
             api = Api(api_key.strip(), retry_strategy=_WIDGET_RETRY_STRATEGY)
@@ -1232,7 +1283,7 @@ class AirtableService:
                 base_id, table_id, exc,
             )
             await self._mark_schema_unavailable(cache, cache_key, reason="fetch_failed")
-            return {}, [], False
+            return {}, [], False, None
         except Exception:
             # `BaseSchema.table(id)` raises a bare KeyError (NOT
             # RequestException) for a stale/renamed table_id — `_find` ends
@@ -1243,7 +1294,7 @@ class AirtableService:
                 base_id, table_id,
             )
             await self._mark_schema_unavailable(cache, cache_key, reason="unexpected_error")
-            return {}, [], False
+            return {}, [], False, None
 
         hints = {
             f.name: hint
@@ -1254,12 +1305,17 @@ class AirtableService:
         # that needs every column (the editor preview's dropdowns) doesn't pay
         # for a second Metadata call.
         field_names = [f.name for f in table_schema.fields]
+        # The program filter's field picker (D7, plan_airtable_program_filter
+        # §5.3), also from the SAME read: the raw types are only known here.
+        program_fields = [
+            f.name for f in table_schema.fields if program_filter_field_usable(f)
+        ]
         await cache.set(
             cache_key,
             hints,
             ttl_seconds=self._settings.AIRTABLE_SCHEMA_CACHE_TTL_SECONDS,
         )
-        return hints, field_names, True
+        return hints, field_names, True, program_fields
 
     def _base_lock_retry_delay(self) -> float:
         """One `patient` per-base-lock retry interval: the shared base
@@ -3242,6 +3298,7 @@ class AirtableService:
         personalize_column: str | None = None,
         order: list[dict[str, str]] | None = None,
         program_filter: ProgramFilter | None = None,
+        program_scope_names: frozenset[str] | None = None,
     ):
         """Editor preview for the Property Panel.
 
@@ -3261,9 +3318,14 @@ class AirtableService:
         personalize column is the wrong type and matches nothing" — which are
         otherwise indistinguishable and both look like a broken widget.
 
-        Costs up to three Airtable calls (one records read, plus a second
-        when personalization is on, plus one Metadata/schema read that also
-        backs the full column list) — acceptable at edit frequency.
+        Usually costs up to three Airtable calls (one records read, plus a
+        second when personalization or the program filter is on, plus one
+        Metadata/schema read that also backs the full column list and
+        `program_filter_fields`), acceptable at edit frequency. The program
+        filter can add the one-record field probe (PF-3); when the first
+        read is rejected because the program field is gone, it costs the
+        rejected read, the probe, the same read again without the field and
+        the schema read (four), at most once per 60 s per field.
 
         Program filter (plan_airtable_program_filter_2026-11-25.md §4.5,
         PF-3): `program_filter` carries the request body's settings and the
@@ -3275,6 +3337,20 @@ class AirtableService:
         decides. A caller with no programs gets no rows and no second read.
         Blocked (on with no field, or an unusable field name) reports
         `personalize_blocked`, same as the email filter.
+
+        Config panel additions (plan §5.3, PF-4):
+        * `program_filter_fields`: the fields the filter can use (D7), from
+          the same schema read; None when the schema can't be read.
+        * `program_filter_unmatched` / `_count`: entries of the chosen field,
+          in the rows BEFORE either filter (the first read), that match none
+          of `program_scope_names` (EVERY program and cluster scope name,
+          read by the router; this service stays DB-free). Computed only
+          when the body has the filter on with a field and the router passed
+          the names. The first read then also fetches the program field when
+          the selection lacks it (no extra Airtable read; stripped from
+          `rows`, never added to `fields`). Its success also proves the
+          field exists, so no probe is needed. Empty when the field is
+          missing (`PROGRAM_FIELD_MISSING`).
         """
         from app.models.airtable import AirtableEditorPreviewResponse
 
@@ -3328,7 +3404,38 @@ class AirtableService:
                 raise AirtableError(f"Airtable API error: {exc}") from exc
             return payload.get("records", []) or []
 
-        unpersonalized = await run(filters_formula)
+        # Unrecognized names (§5.3): the column the body's filter names, and
+        # whether the first read must add it to the projection.
+        check_column = (
+            program_cache_column(True, program_filter.column)
+            if program_filter is not None and program_filter.enabled
+            else None
+        )
+        want_unmatched = check_column is not None and program_scope_names is not None
+        first_fields: list[str] | None = None
+        if (
+            want_unmatched
+            and selected_columns
+            and check_column not in selected_columns
+            and not await self._program_field_known_missing(url, check_column)
+        ):
+            first_fields = list(selected_columns) + [check_column]
+
+        first_read_missing = False
+        try:
+            unpersonalized = await run(
+                filters_formula,
+                first_fields,
+                program_column=check_column if first_fields else None,
+            )
+        except _ProgramFieldMissing:
+            # Airtable rejected the projection because the program field is
+            # gone: remember it, and read the rows without it so `fields`
+            # and `unpersonalized_row_count` still come back.
+            await self._remember_program_field(url, check_column, missing=True)
+            first_read_missing = True
+            first_fields = None
+            unpersonalized = await run(filters_formula)
 
         seen_fields: list[str] = []
         seen: set[str] = set()
@@ -3357,15 +3464,19 @@ class AirtableService:
         def _rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             return [{"id": r.get("id"), **(r.get("fields", {}) or {})} for r in records]
 
-        if not personalize_blocked and program_column:
+        if first_read_missing:
+            personalize_blocked, blocked_reason = True, PROGRAM_FIELD_MISSING
+        elif not personalize_blocked and program_column:
             # Renamed or deleted program field: blocked for everyone, the
             # editor included (`PROGRAM_FIELD_MISSING`), while `fields`
             # below still lists the table's columns so the field can be
             # picked again. The first read proves nothing when it projected
             # other columns, so then the remembered answer or a probe
-            # decides.
+            # decides. A first read that NAMED the field (selection, or the
+            # unmatched check's addition) proves it exists.
             projected = bool(selected_columns)
-            if not (projected and program_column in selected_columns) and (
+            named = first_fields or selected_columns or []
+            if not (projected and program_column in named) and (
                 await self._program_field_missing(
                     url=url,
                     api_key=api_key,
@@ -3409,10 +3520,22 @@ class AirtableService:
                 rows = _rows(await run(formula))
         else:
             rows = _rows(unpersonalized)
+            if first_fields:
+                # The unmatched check's extra column, not selected: strip.
+                rows = [{k: v for k, v in row.items() if k != check_column} for row in rows]
 
-        # One schema read backs BOTH the type hints and the full column list
-        # below — see fetch_table_field_hints_with_status.
-        field_types, schema_fields, field_types_available = (
+        unmatched: list[str] = []
+        unmatched_count = 0
+        if want_unmatched and blocked_reason != PROGRAM_FIELD_MISSING:
+            unmatched, unmatched_count = program_unmatched_entries(
+                ((record.get("fields") or {}).get(check_column) for record in unpersonalized),
+                program_scope_names,
+            )
+
+        # One schema read backs the type hints, the full column list and the
+        # program filter's field list below; see
+        # fetch_table_field_hints_with_status.
+        field_types, schema_fields, field_types_available, program_filter_fields = (
             await self.fetch_table_field_hints_with_status(
                 base_id=base_id, table_id=table_id, api_key=api_key
             )
@@ -3444,6 +3567,9 @@ class AirtableService:
             unpersonalized_row_count=len(unpersonalized),
             field_types=field_types,
             field_types_available=field_types_available,
+            program_filter_fields=program_filter_fields if field_types_available else None,
+            program_filter_unmatched=unmatched,
+            program_filter_unmatched_count=unmatched_count,
         )
 
     async def preview_widget_chart(

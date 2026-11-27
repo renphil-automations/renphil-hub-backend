@@ -588,6 +588,16 @@ class ProgramFilterConfigTests(unittest.TestCase):
         warm = mock.patch("app.routers.airtable._warm_after_config_save")
         warm.start()
         self.addCleanup(warm.stop)
+        # D10 (PF-4): turning the filter on checks the token's schema
+        # permission live. These tests are about D9 and the gates, so the
+        # token passes; never a real Airtable call. D10 itself is tested in
+        # test_airtable_program_filter_preview.py.
+        schema_ok = mock.patch(
+            "app.services.airtable_service.AirtableService.check_schema_permission",
+            return_value=True,
+        )
+        schema_ok.start()
+        self.addCleanup(schema_ok.stop)
 
     def tearDown(self) -> None:
         self.db.close()

@@ -1520,7 +1520,11 @@ class ProgramFilterHttpTests(_AirtableCacheFixture):
             "app.services.airtable_service.Api", make_formula_api(RECORDS, warm_log)
         ), mock.patch(
             "app.services.airtable_service.get_cache_service", return_value=cache
-        ), mock.patch("app.routers.airtable.SessionLocalV2", self._session_factory):
+        ), mock.patch("app.routers.airtable.SessionLocalV2", self._session_factory), mock.patch(
+            # D10 (PF-4): the token must read the schema to turn the filter on.
+            "app.services.airtable_service.AirtableService.check_schema_permission",
+            return_value=True,
+        ):
             resp = self.client.put(
                 "/data/airtable/component/pf3-http-warm/config",
                 json={"programFilterEnabled": True, "programFilterColumn": "Program"},

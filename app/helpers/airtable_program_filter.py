@@ -104,13 +104,30 @@ def normalize_program(text: Any) -> str:
     return unicodedata.normalize("NFC", result.casefold())
 
 
+def _cell_parts(text: str, *, bullets: bool) -> list[tuple[str, str, str]]:
+    """Every part of a string cell between D6 separators, as
+    `(raw, entry, bulletless)`: the raw text, its normalized form, and,
+    only when `bullets` is asked for, its normalized form with a leading
+    bullet stripped ("" when nothing is left; always "" without `bullets`,
+    so `program_match`'s first pass, the hot path, does no extra work).
+    The ONE place a cell is split, shared by `program_match` (through
+    `_entries`) and `program_unmatched_entries`, so both always agree."""
+    out: list[tuple[str, str, str]] = []
+    for part in _SEPARATORS.split(text):
+        entry = normalize_program(part)
+        bulletless = (
+            normalize_program(_LEADING_BULLET.sub("", entry)) if bullets and entry else ""
+        )
+        out.append((part, entry, bulletless))
+    return out
+
+
 def _entries(text: str, *, strip_bullets: bool = False) -> list[str]:
     """Split on the D6 separators, normalize each part, drop empty ones."""
     out: list[str] = []
-    for part in _SEPARATORS.split(text):
-        entry = normalize_program(part)
-        if strip_bullets and entry:
-            entry = normalize_program(_LEADING_BULLET.sub("", entry))
+    for _raw, entry, bulletless in _cell_parts(text, bullets=strip_bullets):
+        if strip_bullets:
+            entry = bulletless
         if entry:
             out.append(entry)
     return out
@@ -185,6 +202,175 @@ def program_match(value: Any, names: frozenset[str] | set[str]) -> bool:
         return False
 
     return False
+
+
+# ── Field types the filter can use (D7, plan §5.3, PF-4) ─────────────────
+
+# Airtable field types (pyairtable 3.4 `FieldType` values) whose cells are
+# names: text and selects. Rich text is long text with formatting.
+PROGRAM_FILTER_TEXT_TYPES = frozenset(
+    {"singleSelect", "multipleSelects", "singleLineText", "multilineText", "richText"}
+)
+# Computed types, offered only when their result is one of the text types
+# (owner, 2026-11-26: a rollup summing amounts must not be offered). Formula
+# and rollup with no result type in the schema are offered (it can't be
+# told); a lookup needs a known text or select result (plan §5.3).
+_RESULT_OPTIONAL_TYPES = frozenset({"formula", "rollup"})
+_LOOKUP_TYPE = "multipleLookupValues"
+
+
+def _result_type(field_schema: Any) -> str | None:
+    """`options.result.type` of a computed field (pyairtable models, or a
+    plain dict as some test fakes pass), or None when absent."""
+    options = getattr(field_schema, "options", None)
+    if isinstance(options, dict):
+        result = options.get("result")
+    else:
+        result = getattr(options, "result", None)
+    if isinstance(result, dict):
+        kind = result.get("type")
+    else:
+        kind = getattr(result, "type", None)
+    return str(getattr(kind, "value", kind)) if kind is not None else None
+
+
+def program_filter_field_usable(field_schema: Any) -> bool:
+    """Can the program filter use this Airtable field (D7)? Text and
+    selects; formula, rollup and lookup by their result type. Linked
+    records and every other type: no."""
+    kind = getattr(field_schema, "type", None)
+    if kind is None:
+        return False
+    kind = str(getattr(kind, "value", kind))
+    if kind in PROGRAM_FILTER_TEXT_TYPES:
+        return True
+    if kind in _RESULT_OPTIONAL_TYPES or kind == _LOOKUP_TYPE:
+        result = _result_type(field_schema)
+        if result is None:
+            return kind in _RESULT_OPTIONAL_TYPES
+        return result in PROGRAM_FILTER_TEXT_TYPES
+    return False
+
+
+# ── Unrecognized names (plan §5.3, PF-4) ─────────────────────────────────
+
+# How many unmatched entries the editor preview lists by name.
+UNMATCHED_SAMPLE_LIMIT = 20
+# Longest shown entry: a long text field holding sentences would otherwise
+# send up to 20 whole paragraphs to the panel.
+UNMATCHED_DISPLAY_MAX_CHARS = 100
+
+
+def _shown(text: str) -> str:
+    if len(text) <= UNMATCHED_DISPLAY_MAX_CHARS:
+        return text
+    return text[:UNMATCHED_DISPLAY_MAX_CHARS].rstrip() + "..."
+
+
+@lru_cache(maxsize=64)
+def _needle_parts(
+    names: frozenset[str],
+) -> tuple[frozenset[str], frozenset[tuple[str, ...]], tuple[int, ...]]:
+    """`_prepared(names)` as entry sequences: the whole names (list path),
+    each string-path needle split back into its entries, and the distinct
+    needle lengths. Derived from `_prepared`'s own needles, so a name is
+    split exactly as `program_match` splits it."""
+    whole, needles = _prepared(names)
+    parts = frozenset(tuple(needle[1:-1].split(_DELIM)) for needle in needles)
+    return whole, parts, tuple(sorted({len(p) for p in parts}))
+
+
+def _covered(
+    seq: list[tuple[int, str]],
+    parts: frozenset[tuple[str, ...]],
+    lengths: tuple[int, ...],
+) -> set[int]:
+    """Indexes of the cell parts that belong to a match: a run of
+    CONSECUTIVE entries equal to one name's entries. That is exactly the
+    delimiter-bounded substring test of `_string_match`, so a name with a
+    separator in it ("Arts, Culture") covers both of its entries."""
+    entries = [entry for _index, entry in seq]
+    covered: set[int] = set()
+    for start in range(len(entries)):
+        for length in lengths:
+            end = start + length
+            if end <= len(entries) and tuple(entries[start:end]) in parts:
+                covered.update(index for index, _entry in seq[start:end])
+    return covered
+
+
+def _cell_unmatched(
+    value: Any,
+    whole: frozenset[str],
+    parts: frozenset[tuple[str, ...]],
+    lengths: tuple[int, ...],
+) -> list[tuple[str, str]]:
+    """`(shown text, dedupe key)` of every entry of one cell that no name
+    covers, in cell order. An entry is covered when it is part of a match
+    of `program_match`'s string pass, or of its bullet-stripped pass (rich
+    long text). A bulleted entry is shown and keyed WITHOUT its bullet, so
+    "- Ghost" in one cell and "Ghost" in another are one name. Lists: each
+    element whole. Other shapes (None, numbers, booleans, objects) and empty
+    entries are never reported."""
+    out: list[tuple[str, str]] = []
+    if isinstance(value, str):
+        cell = _cell_parts(value, bullets=True)
+        plain = [(i, entry) for i, (_raw, entry, _b) in enumerate(cell) if entry]
+        bulletless = [(i, b) for i, (_raw, _entry, b) in enumerate(cell) if b]
+        covered = _covered(plain, parts, lengths) | _covered(bulletless, parts, lengths)
+        for index, entry in plain:
+            if index in covered:
+                continue
+            raw, _entry, stripped = cell[index]
+            shown = raw.strip()
+            if stripped and stripped != entry:
+                shown = _LEADING_BULLET.sub("", shown).strip() or shown
+                entry = stripped
+            out.append((shown, entry))
+        return out
+    if isinstance(value, (list, tuple)):
+        for element in value:
+            if not isinstance(element, str):
+                continue
+            entry = normalize_program(element)
+            if entry and entry not in whole:
+                out.append((element.strip(), entry))
+    return out
+
+
+def program_unmatched_entries(
+    values: Iterable[Any],
+    names: frozenset[str] | set[str],
+    *,
+    limit: int = UNMATCHED_SAMPLE_LIMIT,
+) -> tuple[list[str], int]:
+    """Entries of the program field's cells (`values`, one per row) that
+    match none of `names` (raw or normalized; the caller passes EVERY
+    program and cluster scope name, not one viewer's).
+
+    Agrees with `program_match` entry by entry: an entry is reported exactly
+    when `program_match` with `names` would reject it as a cell of its own,
+    except that entries forming a multi-entry name together ("Arts" and
+    "Culture" for a program "Arts, Culture") are covered as a run, as
+    `program_match` matches them.
+
+    Returns `(shown, count)`: up to `limit` entries as they appear in the
+    cells (trimmed, a leading bullet removed, cut to
+    `UNMATCHED_DISPLAY_MAX_CHARS` with "..."), deduplicated by normalized
+    form (bullet-less for bulleted entries), in first-seen order; `count` is
+    the number of distinct unmatched entries."""
+    name_set = names if isinstance(names, frozenset) else frozenset(names)
+    whole, parts, lengths = _needle_parts(name_set)
+    shown: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        for text, key in _cell_unmatched(value, whole, parts, lengths):
+            if key in seen:
+                continue
+            seen.add(key)
+            if len(shown) < limit:
+                shown.append(_shown(text))
+    return shown, len(seen)
 
 
 def resolve_program_gate(*, enabled: bool, column: str | None) -> bool:
