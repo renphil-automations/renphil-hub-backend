@@ -138,7 +138,7 @@ class StrictClientAddressTests(unittest.TestCase):
         self.assertIsNone(resolve(forwarded_for=None, peer_host="testclient", trusted_proxies=()))
 
 
-# ── Settings validation (refuse to start) ─────────────────────────────────
+# ── Settings validation (never crash Hub; MCP OAuth fails closed) ─────────
 
 
 class SettingsValidationTests(unittest.TestCase):
@@ -150,7 +150,8 @@ class SettingsValidationTests(unittest.TestCase):
     def test_defaults_are_off(self):
         settings = self._settings()
         self.assertEqual(settings.MCP_OAUTH_PROVIDER_SOURCE_CIDRS_JSON, "{}")
-        self.assertFalse(settings.MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED)
+        self.assertIsNone(settings.MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED)  # automatic
+        self.assertEqual(hardening.configuration_errors(settings), ())
         self.assertEqual(settings.MCP_OAUTH_SINGLE_FAMILY_PROVIDERS, "")
         self.assertEqual(settings.MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON, "{}")
         self.assertEqual(settings.MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON, "{}")
@@ -165,10 +166,9 @@ class SettingsValidationTests(unittest.TestCase):
             MCP_OAUTH_REFRESH_TOKENS_ENABLED=True, MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED=True,
         )
         self.assertEqual(settings.MCP_OAUTH_SINGLE_FAMILY_PROVIDERS, "claude")
+        self.assertEqual(hardening.configuration_errors(settings), ())
 
-    def test_invalid_values_refuse_to_start(self):
-        from pydantic import ValidationError
-
+    def test_invalid_values_start_hub_but_name_the_setting(self):
         invalid = [
             {"MCP_OAUTH_PROVIDER_SOURCE_CIDRS_JSON": json.dumps({"claude": ["0.0.0.0/1"]})},
             {"MCP_OAUTH_PROVIDER_SOURCE_CIDRS_JSON": json.dumps({"claude": ["10.0.0.0/8"]})},
@@ -178,27 +178,39 @@ class SettingsValidationTests(unittest.TestCase):
             {"MCP_OAUTH_PROVIDER_SOURCE_CIDRS_JSON": json.dumps({"other": ANTHROPIC})},
             {"MCP_OAUTH_PROVIDER_SOURCE_CIDRS_JSON": "not json"},
             {"MCP_OAUTH_SINGLE_FAMILY_PROVIDERS": "claude,hub_agent"},
-            {"MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON": json.dumps({"claude": {"access_token_ttl_seconds": 900}})},
+            {"MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON": json.dumps({"claude": {"access_token_ttl_seconds": 3601}})},
             {"MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON": json.dumps({"claude": {"unknown": 5}})},
             {"MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON": json.dumps({"claude": {"refresh_idle_seconds": 10}})},
             {"MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON": json.dumps({"claude": 0})},
-            {"MCP_OAUTH_PROVIDER_NETWORK_REFRESH_LIMIT_PER_MINUTE": 0},
         ]
         for values in invalid:
+            with self.subTest(values=values):
+                settings = self._settings(**values)  # Hub still starts
+                self.assertEqual(hardening.configuration_errors(settings), tuple(values))
+
+    def test_numeric_bounds_still_refuse_to_start(self):
+        from pydantic import ValidationError
+
+        for values in (
+            {"MCP_OAUTH_PROVIDER_NETWORK_REFRESH_LIMIT_PER_MINUTE": 0},
+            {"MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS": 59}, {"MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS": 3601},
+            {"MCP_OAUTH_CODE_TTL_SECONDS": 29}, {"MCP_OAUTH_CODE_TTL_SECONDS": 601},
+        ):
             with self.subTest(values=values), self.assertRaises(ValidationError):
                 self._settings(**values)
 
-    def test_cross_field_rules_refuse_to_start(self):
-        for values in (
-            # Longer than the global lifetimes.
-            {"MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON": json.dumps({"claude": {"access_token_ttl_seconds": 600}}), "MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS": 300},
-            {"MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON": json.dumps({"claude": {"refresh_idle_seconds": 8 * 24 * 3600}})},
-            {"MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON": json.dumps({"claude": {"refresh_family_max_seconds": 31 * 24 * 3600}})},
+    def test_cross_field_rules_name_the_setting(self):
+        for values, expected in (
+            # Refresh lifetimes may only be shorter than the global ones.
+            ({"MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON": json.dumps({"claude": {"refresh_idle_seconds": 8 * 24 * 3600}})}, ("MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON",)),
+            ({"MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON": json.dumps({"claude": {"refresh_family_max_seconds": 31 * 24 * 3600}})}, ("MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON",)),
             # A live session check needs refresh families.
-            {"MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED": True},
+            ({"MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED": True}, ("MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED",)),
+            # An access-token lifetime above the global one is allowed (H3).
+            ({"MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON": json.dumps({"claude": {"access_token_ttl_seconds": 600}}), "MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS": 300}, ()),
         ):
-            with self.subTest(values=values), self.assertRaises(hardening.McpOAuthHardeningConfigError):
-                self._settings(**values)
+            with self.subTest(values=values):
+                self.assertEqual(hardening.configuration_errors(self._settings(**values)), expected)
 
 
 # ── Item 2: audit logging ────────────────────────────────────────────────
@@ -302,12 +314,19 @@ class ProviderLifetimeTests(_Harness):
         self.configure(MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON=json.dumps({"chatgpt": {"access_token_ttl_seconds": 120}}))
         self.assertEqual(self._login(self.client())["expires_in"], 300)
 
-    def test_runtime_never_lengthens(self):
+    def test_runtime_never_lengthens_refresh_lifetimes(self):
         lifetimes = hardening.token_lifetimes(
             SimpleNamespace(MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON=json.dumps({"claude": {"refresh_idle_seconds": 9000}})),
             "claude", access_ttl=300, idle=600, family=3600,
         )
         self.assertEqual((lifetimes.access_token_ttl_seconds, lifetimes.refresh_idle_seconds, lifetimes.refresh_family_max_seconds), (300, 600, 3600))
+
+    def test_a_provider_access_lifetime_may_exceed_the_global_one(self):
+        self.configure(MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON=json.dumps({"claude": {"access_token_ttl_seconds": 900}}))
+        issued = self._login(self.client())
+        self.assertEqual(issued["expires_in"], 900)
+        claims = self._claims(issued["access_token"])
+        self.assertEqual(claims["exp"] - claims["iat"], 900)
 
 
 # ── Item 8: refresh rate-limit fairness ──────────────────────────────────
@@ -455,10 +474,19 @@ class LiveSessionTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 403)
                 self.assertEqual(response.json(), {"detail": "MCP access is not permitted for this client."})
 
-    def test_hub_agent_and_disabled_check_are_unaffected(self):
+    def test_hub_agent_is_unaffected_and_the_check_follows_refresh_tokens(self):
         self.assertEqual(self.call(client_id="renphil-agent").status_code, 200)
-        self.settings = mcp_settings(MCP_OAUTH_REFRESH_TOKENS_ENABLED=True)
-        self.assertEqual(self.call().status_code, 200)  # off by default: no sid needed
+        # Refresh tokens on: the live check is on whether the flag is unset
+        # or explicitly false (red-team: it must not depend on a flag).
+        for flag in ({}, {"MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED": False}):
+            with self.subTest(flag=flag):
+                self.settings = mcp_settings(MCP_OAUTH_REFRESH_TOKENS_ENABLED=True, **flag)
+                self.assertEqual(self.call().status_code, 403)  # no sid
+                self.assertEqual(self.call(sid=self._family()).status_code, 200)
+                self.assertEqual(self.call(client_id="renphil-agent").status_code, 200)
+        # Without refresh tokens there are no sessions to check.
+        self.settings = mcp_settings()
+        self.assertEqual(self.call().status_code, 200)
 
     def test_anomaly_limit_revokes_the_family_and_denies(self):
         self.settings = self._settings(MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON=json.dumps({"claude": 3}))

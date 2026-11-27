@@ -67,9 +67,12 @@ class Bucket:
 #   client IDs share one small bucket so they can never exhaust a real
 #   provider's budget.
 # * token: a legitimate PKCE exchange is one request. 30/min per network,
-#   and at most 20 failed exchanges per network per 10 minutes, so repeated
-#   code guessing or replay is cut off quickly while a normal exchange (and a
-#   few retries) stays reliable.
+#   and at most 20 failed exchanges per 10 minutes, so repeated code guessing
+#   or replay is cut off quickly while a normal exchange (and a few retries)
+#   stays reliable. Failures are counted per network for requests without
+#   confidential client authentication and per (network, client) for those
+#   with it, so a shared provider egress network cannot be locked out by
+#   someone who lacks the client secret.
 # * register: dynamic registration is disabled (always 400); strictest limit.
 # * discovery / jwks: cheap, cacheable documents; protected from flooding.
 MCP_OAUTH_RATE_LIMITS: dict[str, tuple[Bucket, ...]] = {
@@ -78,8 +81,19 @@ MCP_OAUTH_RATE_LIMITS: dict[str, tuple[Bucket, ...]] = {
         Bucket("client", 600, 60),
         Bucket("global", 3000, 60),
     ),
+    # The two failure buckets are peeked by the token endpoint's client gate
+    # (after client authentication), never in the route's pre phase:
+    # * failures: per network, for requests that did NOT pass confidential
+    #   client authentication (bad or missing secret, unknown client, public
+    #   clients, malformed requests). An attacker without the secret who
+    #   shares a provider's egress network can only lock out further
+    #   unauthenticated attempts, which also throttles secret guessing.
+    # * client_failures: per (network, client), for requests that passed
+    #   confidential client authentication (only the secret holder can fill
+    #   it, e.g. a provider retrying bad codes).
     "token": (
         Bucket("failures", 20, 600, peek=True),
+        Bucket("client_failures", 20, 600, peek=True),
         Bucket("network", 30, 60),
         Bucket("client", 300, 60),
         Bucket("global", 1500, 60),
@@ -109,6 +123,8 @@ MCP_OAUTH_RATE_LIMITS: dict[str, tuple[Bucket, ...]] = {
 # Per-window limit of the single shared bucket for unknown/malformed clients.
 UNKNOWN_CLIENT_LIMITS = {"authorize": 60, "token": 30, "refresh": 30}
 TOKEN_FAILURE_BUCKET = Bucket("failures", 20, 600)
+TOKEN_CLIENT_FAILURE_BUCKET = Bucket("client_failures", 20, 600)
+FAILURE_DIMENSIONS = frozenset({"failures", "client_failures"})
 
 
 class RateLimitStoreUnavailable(RuntimeError):
@@ -304,16 +320,24 @@ def _is_trusted(address, trusted_proxies) -> bool:
     )
 
 
-def _client_address(forwarded_for: str | None, peer_host: str | None, trusted_proxies) -> str:
+def _client_address(forwarded_for: str | list[str] | tuple[str, ...] | None, peer_host: str | None, trusted_proxies) -> str:
     """The raw (unparsed) client address to bucket on.
 
     With no trusted proxies configured this is the historical rule: the
-    right-most ``X-Forwarded-For`` entry, from any peer. With trusted proxies
-    the header is honoured only when the direct peer is one of them; it is
-    then walked right to left, skipping trusted hops, and the first untrusted
-    (or unparseable) entry is the client. If every hop is trusted, the
-    left-most one is used.
+    right-most ``X-Forwarded-For`` entry, from any peer (across every header
+    line, so a proxy that adds its own line is still the one honoured). With
+    trusted proxies the header is honoured only when the direct peer is one
+    of them, and only as ONE line: more than one line from a trusted proxy is
+    ambiguous (the MCP server's rule) and yields no address (the shared
+    ``invalid`` bucket). The line is walked right to left, skipping trusted
+    hops, and the first untrusted (or unparseable) entry is the client. If
+    every hop is trusted, the left-most one is used.
     """
+    if isinstance(forwarded_for, (list, tuple)):
+        lines = [line for line in forwarded_for if isinstance(line, str)]
+        if trusted_proxies and len(lines) > 1 and _is_trusted(_parse_address(peer_host), trusted_proxies):
+            return ""
+        forwarded_for = ",".join(lines) if lines else None
     if not trusted_proxies:
         return (forwarded_for.split(",")[-1] if forwarded_for else (peer_host or "")).strip()
     if not _is_trusted(_parse_address(peer_host), trusted_proxies):
@@ -335,11 +359,16 @@ def warn_if_forwarded_for_untrusted(settings) -> None:
         "TRUSTED_PROXY_CIDRS is not set: X-Forwarded-For is trusted from any peer for MCP OAuth rate "
         "limiting. Set it to the reverse proxy CIDRs so clients cannot choose their own bucket."
     )
+    if getattr(settings, "MCP_OAUTH_ENABLED", False) is True:
+        logger.warning(
+            "MCP OAuth is enabled and TRUSTED_PROXY_CIDRS is empty: provider source-network checks and session "
+            "fingerprints see only the direct peer (the proxy) behind a reverse proxy."
+        )
 
 
 def client_network(
     *,
-    forwarded_for: str | None,
+    forwarded_for: str | list[str] | tuple[str, ...] | None,
     peer_host: str | None,
     trusted_proxies: tuple | None = None,
 ) -> str:
@@ -377,7 +406,11 @@ def client_bucket(client_id: object, approved_provider_by_client: dict[str, str]
 
 def _bucket_key(settings, key: bytes, endpoint: str, bucket: Bucket, *, network: str, client: str) -> str:
     environment = _digest(key, "issuer:" + str(getattr(settings, "MCP_OAUTH_ISSUER", "") or ""))[:16]
-    if bucket.dimension in {"network", "failures"}:
+    if bucket.dimension == "client_failures":
+        # ``client`` is the authenticated client ID here; only its keyed
+        # digest is used (never the ID itself).
+        value = _digest(key, "network-client:" + network + "\x00" + client)[:40]
+    elif bucket.dimension in {"network", "failures"}:
         value = _digest(key, "network:" + network)[:40]
     elif bucket.dimension == "client":
         value = client
@@ -400,6 +433,8 @@ def build_checks(
     key = _hash_key(settings)
     checks: list[Check] = []
     for bucket in MCP_OAUTH_RATE_LIMITS[endpoint]:
+        if bucket.dimension in FAILURE_DIMENSIONS:
+            continue  # peeked after client authentication (failure_peek_check)
         needs_client = bucket.dimension in {"client", "global"}
         if phase == "pre" and needs_client:
             continue
@@ -417,18 +452,37 @@ def build_checks(
     return checks
 
 
-def failure_check(settings, *, network: str) -> Check:
-    """Counter incremented after a failed token exchange.
+def _failure_bucket(authenticated_client: str | None) -> Bucket:
+    dimension = "client_failures" if authenticated_client else "failures"
+    default = TOKEN_CLIENT_FAILURE_BUCKET if authenticated_client else TOKEN_FAILURE_BUCKET
+    return next((item for item in MCP_OAUTH_RATE_LIMITS["token"] if item.dimension == dimension), default)
 
-    Uses the same key as the token policy's peeked ``failures`` bucket; it is
-    only ever incremented here, never denied.
+
+def failure_peek_check(settings, *, network: str, authenticated_client: str | None = None) -> Check:
+    """The failure bucket that judges one token request (peek, never counts).
+
+    ``authenticated_client``: the client ID when the request passed
+    CONFIDENTIAL client authentication (per network and client bucket);
+    ``None`` for everything else (per network bucket).
     """
     key = _hash_key(settings)
-    bucket = next(
-        (item for item in MCP_OAUTH_RATE_LIMITS["token"] if item.dimension == "failures"), TOKEN_FAILURE_BUCKET,
-    )
+    bucket = _failure_bucket(authenticated_client)
     return Check(
-        key=_bucket_key(settings, key, "token", bucket, network=network, client="unknown"),
+        key=_bucket_key(settings, key, "token", bucket, network=network, client=authenticated_client or "unknown"),
+        limit=bucket.limit, window=bucket.window, peek=True,
+    )
+
+
+def failure_check(settings, *, network: str, authenticated_client: str | None = None) -> Check:
+    """Counter incremented after a failed token exchange.
+
+    Uses the same key as ``failure_peek_check`` for the same request kind;
+    it is only ever incremented here, never denied.
+    """
+    key = _hash_key(settings)
+    bucket = _failure_bucket(authenticated_client)
+    return Check(
+        key=_bucket_key(settings, key, "token", bucket, network=network, client=authenticated_client or "unknown"),
         limit=2**31 - 1, window=bucket.window,
     )
 
@@ -454,6 +508,7 @@ __all__ = [
     "MCP_OAUTH_RATE_LIMITS",
     "RateLimitStore",
     "RateLimitStoreUnavailable",
+    "TOKEN_CLIENT_FAILURE_BUCKET",
     "TOKEN_FAILURE_BUCKET",
     "UNAVAILABLE_RETRY_AFTER_SECONDS",
     "UNKNOWN_CLIENT_LIMITS",
@@ -464,5 +519,6 @@ __all__ = [
     "client_network",
     "evaluate",
     "failure_check",
+    "failure_peek_check",
     "is_local_issuer",
 ]

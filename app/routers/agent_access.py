@@ -21,7 +21,7 @@ from app.services.access_visibility_service import list_visible_nodes, resolve_v
 from app.services.agent_identity import AgentIdentity, require_agent_identity
 from app.services import mcp_oauth_hardening as hardening
 from app.services import mcp_oauth_rate_limit as rate_limit
-from app.services.mcp_access_policy import EXTERNAL_PROVIDERS, admit_client, load_approved_clients
+from app.services.mcp_access_policy import EXTERNAL_PROVIDERS, EXTERNAL_TOOL_NAMES, admit_client, load_approved_clients
 from app.services.rbac_graph_service import RbacClosures, held_assignments
 from app.services.user_db_service import find_user_by_email
 
@@ -70,6 +70,11 @@ def _signed_in_hub_user(db: Session, email: str):
     # merge) still has no grants worth resolving, same as before.
     hub_user = find_user_by_email(db, email)
     if hub_user is None or not hub_user.has_signed_in:
+        hardening.audit(
+            "agent_acl_denied", level=logging.WARNING, category="identity",
+            reason="unknown_user" if hub_user is None else "not_signed_in",
+            user=hardening.user_ref(str(hub_user.id)) if hub_user is not None else "-",
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Agent identity has not signed in to the Hub yet.",
@@ -196,26 +201,73 @@ def _require_mcp_client_admission(db: Session, client_id: str, tool: str | None 
     state = db.get(BotConfigurationStateV2, 1)
     version = db.get(BotConfigurationVersionV2, state.active_version_id) if state else None
     active = version.settings if version and isinstance(version.settings, dict) else {}
+    settings = get_settings()
     decision = admit_client(
-        active_settings=active, client_id=client_id, approved=load_approved_clients(get_settings()), tool=tool,
+        active_settings=active, client_id=client_id, approved=load_approved_clients(settings), tool=tool,
     )
     if decision.reason in ("tool_disabled", "tool_unknown", "tool_unspecified"):
         hardening.audit(
             "mcp_tool_denied", level=logging.WARNING, category="tool", reason=decision.reason,
-            client_kind=decision.client_kind, client_id=client_id,
+            client_kind=decision.client_kind, client_id=client_id, tool=_tool_label(tool),
+        )
+    elif not decision.allowed or decision.client_kind is None:
+        # external_disabled, provider_disabled, unknown_client,
+        # not_configured, hub_ai_disabled: every denial is visible.
+        hardening.audit(
+            "mcp_client_denied", level=logging.WARNING, category="admission", reason=decision.reason,
+            client_kind=decision.client_kind or "unknown", client_id=client_id, tool=_tool_label(tool),
         )
     if not decision.allowed or decision.client_kind is None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=_MCP_DENIED_DETAIL,
         )
+    if decision.client_kind in EXTERNAL_PROVIDERS and hardening.configuration_errors(settings):
+        # Invalid MCP OAuth configuration: external clients fail closed
+        # (start-up logged the settings once at ERROR). The Hub Agent is
+        # unaffected here.
+        hardening.audit(
+            "mcp_client_denied", level=logging.WARNING, category="admission", reason="configuration_invalid",
+            client_kind=decision.client_kind, client_id=client_id, tool=_tool_label(tool),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="MCP access is temporarily unavailable.",
+            headers={"Retry-After": str(rate_limit.UNAVAILABLE_RETRY_AFTER_SECONDS), "Cache-Control": "no-store"},
+        )
     return decision.client_kind
 
 
-def _mcp_session_denied(reason: str, client_kind: str, client_id: str) -> HTTPException:
+def _tool_label(tool: object) -> str:
+    """The tool name for log lines: a known data tool, ``none`` or ``other``
+    (an arbitrary caller-supplied value is never logged)."""
+    if tool is None:
+        return "none"
+    return tool if isinstance(tool, str) and tool in EXTERNAL_TOOL_NAMES else "other"
+
+
+def _user_digest(db: Session, email: str) -> str:
+    """``user=`` digest of the Hub user (same keyed digest of the user id as
+    every other MCP OAuth audit line); ``-`` when the user is unknown."""
+    try:
+        hub_user = find_user_by_email(db, email)
+    except Exception:
+        db.rollback()
+        return "-"
+    return hardening.user_ref(str(hub_user.id)) if hub_user is not None else "-"
+
+
+def _session_fields(sid: object) -> dict[str, str]:
+    """``family=`` (keyed) and ``session=`` (unkeyed, shared with the MCP
+    server) references; ``-`` for a missing or malformed sid."""
+    if not hardening.is_valid_sid(sid):
+        return {"family": "-", "session": "-"}
+    return {"family": hardening.family_ref(sid), "session": hardening.session_ref(sid)}
+
+
+def _mcp_session_denied(reason: str, client_kind: str, client_id: str, *, user: str = "-", sid: object = None) -> HTTPException:
     hardening.audit(
         "mcp_session_denied", level=logging.WARNING, category="session", reason=reason,
-        client_kind=client_kind, client_id=client_id,
+        client_kind=client_kind, client_id=client_id, user=user, **_session_fields(sid),
     )
     # Exactly the admission denial: the Agent maps 403 to PermissionError.
     return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_MCP_DENIED_DETAIL)
@@ -290,7 +342,8 @@ def _require_live_mcp_session(
 
     * Anomaly: over the daily limit -> revoke this family (``anomaly``),
       call the notification hook, deny.
-    * ``MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED``: the forwarded ``sid`` must
+    * Live session check (always on while refresh tokens are on, see
+      ``hardening.session_live_check_enabled``): the forwarded ``sid`` must
       name a live family of this client and user (one indexed lookup);
       revoked, expired, unknown, malformed or missing -> deny. This endpoint
       knows the caller is an external client from the verified ``client_id``
@@ -306,27 +359,29 @@ def _require_live_mcp_session(
             revoke_session_family(db, sid=sid, client_id=client_id, email=email, reason="anomaly")
         except Exception:
             db.rollback()
-            logger.warning("MCP anomaly revocation failed; the call is still denied.")
-        subject_digest = hardening.audit_digest("user-email", email.strip().lower())
+            logger.warning(
+                "MCP anomaly revocation failed; the call is still denied: session=%s", hardening.session_ref(sid),
+            )
+        user = _user_digest(db, email)
         hardening.audit(
             "anomaly_limit_exceeded", level=logging.WARNING, category="anomaly",
-            client_kind=client_kind, client_id=client_id, family=hardening.family_ref(sid), user_email=subject_digest,
+            client_kind=client_kind, client_id=client_id, user=user, **_session_fields(sid),
         )
-        hardening.notify_user_of_anomaly(provider=client_kind, subject_digest=subject_digest, family_digest=hardening.family_ref(sid))
-        raise _mcp_session_denied("anomaly", client_kind, client_id)
+        hardening.notify_user_of_anomaly(provider=client_kind, subject_digest=user, family_digest=hardening.family_ref(sid))
+        raise _mcp_session_denied("anomaly", client_kind, client_id, user=user, sid=sid)
     if not hardening.session_live_check_enabled(get_settings()):
         return
     if sid is None:
-        raise _mcp_session_denied("sid_missing", client_kind, client_id)
+        raise _mcp_session_denied("sid_missing", client_kind, client_id, user=_user_digest(db, email))
     if not hardening.is_valid_sid(sid):
-        raise _mcp_session_denied("sid_malformed", client_kind, client_id)
+        raise _mcp_session_denied("sid_malformed", client_kind, client_id, user=_user_digest(db, email))
     try:
         live = session_is_live(db, sid=sid, client_id=client_id, email=email)
     except Exception:
         db.rollback()
         live = False  # fail closed
     if not live:
-        raise _mcp_session_denied("session_not_live", client_kind, client_id)
+        raise _mcp_session_denied("session_not_live", client_kind, client_id, user=_user_digest(db, email), sid=sid)
 
 
 @router.get("/verified-granted-nodes", include_in_schema=False)
@@ -349,7 +404,7 @@ def get_verified_granted_nodes(
     Hub AI is on; Claude/ChatGPT/Gemini while enabled and exactly mapped).
     Direct Hub Agent retrieval keeps its existing signed identity contract.
 
-    External clients are also subject to the opt-in session checks
+    External clients are also subject to the session checks
     (``X-RenPhil-MCP-Sid``; see ``_require_live_mcp_session``).
     """
     tool_name = tool if isinstance(tool, str) else None  # a direct call passes FastAPI's Query default

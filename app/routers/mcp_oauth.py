@@ -153,6 +153,37 @@ def _temporarily_unavailable() -> OAuthErrorResponse:
     )
 
 
+def _audit_refusal(endpoint: str, reason: str, *, client_kind: object = None, level: int = logging.WARNING, **fields: object) -> None:
+    """One ``oauth_request_refused`` audit line per refused MCP OAuth request.
+
+    Only safe fields: the endpoint, a fixed reason, the client kind (provider
+    name, ``hub_agent`` or ``unknown``) and, for storage errors, exception
+    type names. Never a secret, code, token, email or address.
+    """
+    hardening.audit(
+        "oauth_request_refused", level=level, category="oauth", endpoint=endpoint, reason=reason,
+        client_kind=client_kind or "-", **fields,
+    )
+
+
+def _error_type(exc: BaseException) -> dict[str, str]:
+    """Exception type names only (never messages, which may carry details)."""
+    fields = {"error": type(exc).__name__}
+    if exc.__cause__ is not None:
+        fields["cause"] = type(exc.__cause__).__name__
+    return fields
+
+
+def _forwarded_for(request: Request | None) -> list[str]:
+    """Every ``X-Forwarded-For`` header line (a trusted proxy must send one)."""
+    if request is None:
+        return []
+    try:
+        return list(request.headers.getlist("x-forwarded-for"))
+    except Exception:
+        return []
+
+
 def _client_bucket(settings, client_id: object) -> str:
     """Approved provider name or the shared ``unknown`` bucket; never raises."""
     try:
@@ -209,7 +240,7 @@ def _strict_caller_address(request: Request | None, settings):
     if request is None:
         return None
     return hardening.strict_client_address(
-        forwarded_for=request.headers.get("x-forwarded-for"),
+        forwarded_for=_forwarded_for(request),
         peer_host=request.client.host if request.client else None,
         trusted_proxies=hardening.trusted_proxies(settings),
     )
@@ -241,10 +272,12 @@ def _refresh_network_limit(request: Request, settings) -> int | None:
     return limit if hardening.in_any_provider_network(settings, address) else None
 
 
-async def _record_token_failure(store, settings, network: str) -> None:
-    """Count a failed exchange toward the per-network failure budget."""
+async def _record_token_failure(store, settings, network: str, authenticated_client: str | None = None) -> None:
+    """Count a failed exchange toward its failure budget: per (network,
+    client) when the request passed confidential client authentication,
+    otherwise per network."""
     try:
-        await store.evaluate([rate_limit.failure_check(settings, network=network)])
+        await store.evaluate([rate_limit.failure_check(settings, network=network, authenticated_client=authenticated_client)])
     except rate_limit.RateLimitStoreUnavailable:
         # The response is already decided; the next request fails closed.
         logger.warning("MCP OAuth failure not recorded: endpoint=token category=rate_limit_store_unavailable")
@@ -270,8 +303,13 @@ class McpOAuthRateLimitedRoute(APIRoute):
             if not getattr(settings, "MCP_OAUTH_ENABLED", False):
                 # Disabled MCP OAuth keeps its existing 404/400 behaviour.
                 return await original(request)
+            if hardening.configuration_errors(settings):
+                # Invalid configuration fails closed (start-up logged which
+                # settings, once, at ERROR); Hub itself keeps running.
+                _audit_refusal(endpoint, "configuration_invalid")
+                return _oauth_error(503, _UNAVAILABLE, rate_limit.UNAVAILABLE_RETRY_AFTER_SECONDS)
             network = rate_limit.client_network(
-                forwarded_for=request.headers.get("x-forwarded-for"),
+                forwarded_for=_forwarded_for(request),
                 peer_host=request.client.host if request.client else None,
             )
             store = _rate_limit_store(settings)
@@ -319,6 +357,7 @@ class McpOAuthRateLimitedRoute(APIRoute):
                 logger.warning("MCP OAuth request denied: endpoint=%s category=rate_limit_store_unavailable", endpoint)
                 return _oauth_error(503, _UNAVAILABLE, rate_limit.UNAVAILABLE_RETRY_AFTER_SECONDS)
             if not decision.allowed:
+                _audit_refusal(endpoint, "throttled", bucket=decision.dimension or "-")
                 return _oauth_error(429, _THROTTLED, decision.retry_after_seconds)
             if endpoint != "token":
                 return await original(request)
@@ -331,13 +370,21 @@ class McpOAuthRateLimitedRoute(APIRoute):
                 return _oauth_error(503, _UNAVAILABLE, rate_limit.UNAVAILABLE_RETRY_AFTER_SECONDS)
             except Exception:
                 if not refresh_grant:
-                    await _record_token_failure(store, settings, network)
+                    await _record_token_failure(store, settings, network, _confidential_client(request))
                 raise
-            if response.status_code >= 400 and not refresh_grant:
-                await _record_token_failure(store, settings, network)
+            # A 429 from the client gate is not itself a failed exchange.
+            if response.status_code >= 400 and response.status_code != 429 and not refresh_grant:
+                await _record_token_failure(store, settings, network, _confidential_client(request))
             return response
 
         return limited
+
+
+def _confidential_client(request: Request) -> str | None:
+    """Client ID that passed confidential client authentication at /token
+    (set by ``_gate_token_client``), else ``None``."""
+    value = getattr(getattr(request, "state", None), "mcp_token_confidential_client", None)
+    return value if isinstance(value, str) and value else None
 
 
 router = APIRouter(prefix="/mcp/oauth", tags=["MCP OAuth"], route_class=McpOAuthRateLimitedRoute)
@@ -432,13 +479,14 @@ def _invalid_token_request() -> OAuthErrorResponse:
     return _bad_request("invalid_request", "The token request is missing a required parameter or is malformed.")
 
 
-def _oauth_service() -> PersistentMcpOAuthService:
+def _oauth_service(endpoint: str = "-") -> PersistentMcpOAuthService:
     """``_service()`` for OAuth endpoints: an unconfigured issuer is the
     RFC 6749 ``temporarily_unavailable`` error; disabled stays a plain 404."""
     try:
         return _service()
     except HTTPException as exc:
         if exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
+            _audit_refusal(endpoint, "not_configured")
             raise _temporarily_unavailable() from exc
         raise
 
@@ -554,6 +602,9 @@ def complete_hub_login(*, db: Session, continuation_uri: str, email: str, subjec
     prefix = f"{issuer}/continue/" if issuer else ""
     if not prefix or not continuation_uri.startswith(prefix):
         return None
+    if hardening.configuration_errors(get_settings()):
+        _audit_refusal("continue", "configuration_invalid")
+        raise McpOAuthError("MCP OAuth is temporarily unavailable.")
     service = _service()
     request_id = continuation_uri.removeprefix(prefix)
     if not request_id or "/" in request_id or "?" in request_id or "#" in request_id:
@@ -737,15 +788,18 @@ def authorize(
     if _is_agent_client(client_id):
         raise _bad_request("unauthorized_client", "This client may not use the authorization endpoint.")
     _require_valid_resource(resource)
-    if not _external_client_is_enabled(db, client_id):
+    admission = _external_admission(db, client_id)
+    if not admission.allowed:
+        _audit_refusal("authorize", admission.reason, client_kind=admission.client_kind or "unknown")
         raise OAuthErrorResponse(status.HTTP_403_FORBIDDEN, "access_denied", "External MCP access is not available for this client.")
-    service = _oauth_service()
+    service = _oauth_service("authorize")
     try:
         request_id = service.start_authorization(db,
             client_id=client_id, redirect_uri=redirect_uri, state=state,
             code_challenge=code_challenge, code_challenge_method=code_challenge_method,
         )
     except McpOAuthStorageError as exc:
+        _audit_refusal("authorize", "storage_unavailable", client_kind=admission.client_kind, **_error_type(exc))
         raise _temporarily_unavailable() from exc
     except McpOAuthError as exc:
         raise _bad_request("invalid_request", invalid_request) from exc
@@ -759,6 +813,7 @@ def authorize(
         try:
             _set_consent_cookie(response, issuer=service.issuer, request_id=request_id)
         except McpOAuthError as exc:
+            _audit_refusal("authorize", "consent_key_unavailable", client_kind=admission.client_kind, **_error_type(exc))
             raise _temporarily_unavailable() from exc
     return response
 
@@ -859,17 +914,20 @@ async def _reserve_token_dpop_proof(request: Request) -> None:
     raw = request.headers.get("dpop")
     if raw is None:
         return
-    if not raw.strip():
-        raise _bad_request("invalid_dpop_proof", "A DPoP proof is required.")
     settings = get_settings()
-    service = _oauth_service()
+    if not raw.strip():
+        _audit_refusal("token", "dpop_empty", client_kind=await _token_client_bucket(request, settings))
+        raise _bad_request("invalid_dpop_proof", "A DPoP proof is required.")
+    service = _oauth_service("token")
     try:
         proof = verify_token_request_proof(
             raw, token_endpoint=f"{service.issuer}/token", max_age_seconds=dpop_replay.PROOF_MAX_AGE_SECONDS,
         )
     except McpDPoPError:
+        _audit_refusal("token", "dpop_invalid", client_kind=await _token_client_bucket(request, settings))
         raise _bad_request("invalid_dpop_proof", "Invalid DPoP proof.") from None
     if not await dpop_replay.reserve_proof(_rate_limit_store(settings), settings, proof):
+        _audit_refusal("token", "dpop_replayed", client_kind=await _token_client_bucket(request, settings))
         raise _bad_request("invalid_dpop_proof", "Invalid DPoP proof.")
     request.state.mcp_dpop_jkt = proof.jkt
 
@@ -923,7 +981,7 @@ async def _charge_refresh_client(request: Request) -> None:
     if store is None:
         raise rate_limit.RateLimitStoreUnavailable("rate-limit store not configured")
     network = rate_limit.client_network(
-        forwarded_for=request.headers.get("x-forwarded-for"),
+        forwarded_for=_forwarded_for(request),
         peer_host=request.client.host if request.client else None,
     )
     try:
@@ -940,6 +998,73 @@ async def _charge_refresh_client(request: Request) -> None:
         "refresh",
     )
     if not decision.allowed:
+        _audit_refusal("token", "throttled", client_kind=_client_bucket(settings, client_id), grant="refresh_token",
+                       bucket=decision.dimension or "-")
+        raise OAuthErrorResponse(
+            status.HTTP_429_TOO_MANY_REQUESTS, _THROTTLED["error"], _THROTTLED["error_description"],
+            headers={"Retry-After": str(decision.retry_after_seconds)},
+        )
+
+
+async def _gate_token_client(request: Request) -> None:
+    """Code exchanges: judge the request by the failure budget that matches
+    its client authentication (red-team: /token lockout as cross-tenant DoS).
+
+    A request that passes CONFIDENTIAL client authentication (registry entry
+    with a secret hash, correct secret) is judged, and later charged, only by
+    its own per-(network, client) failure bucket. Everything else (no or a
+    wrong secret, unknown or malformed client, public clients, which have no
+    secret to tell them apart) uses the per-network failure bucket. So a
+    caller without the secret who shares a provider's egress network cannot
+    lock that provider out, while secret guessing and code guessing are
+    still throttled. Runs first (before DPoP reservation), so a throttled
+    request consumes nothing. Refresh grants have their own budget
+    (``_charge_refresh_client``). Store failures raise
+    ``RateLimitStoreUnavailable`` (503, fail closed). A confidential
+    authentication is remembered on ``request.state`` so the handler does
+    not hash the secret twice.
+    """
+    request.state.mcp_token_confidential_client = None
+    request.state.mcp_token_client_authenticated = None
+    settings = get_settings()
+    if not getattr(settings, "MCP_OAUTH_ENABLED", False):
+        return
+    try:
+        form = await request.form()
+    except Exception:
+        form = {}
+    grant_type = form.get("grant_type")
+    if grant_type == "refresh_token":
+        return
+    store = _rate_limit_store(settings)
+    if store is None:
+        raise rate_limit.RateLimitStoreUnavailable("rate-limit store not configured")
+    network = rate_limit.client_network(
+        forwarded_for=_forwarded_for(request),
+        peer_host=request.client.host if request.client else None,
+    )
+    confidential: str | None = None
+    form_client_id, form_secret = form.get("client_id"), form.get("client_secret")
+    if isinstance(form_client_id, (str, type(None))) and isinstance(form_secret, (str, type(None))):
+        try:
+            service = _service()
+            client_id, client_secret = _token_client_credentials(request.headers.get("authorization"), form_client_id, form_secret)
+        except HTTPException:
+            service, client_id, client_secret = None, None, None
+        client = service.clients.get(client_id) if service is not None and isinstance(client_id, str) else None
+        if client is not None and client.is_confidential and client_secret is not None:
+            if await run_in_threadpool(authenticate_client, service.clients, client_id, client_secret):
+                confidential = client_id
+    request.state.mcp_token_confidential_client = confidential
+    request.state.mcp_token_client_authenticated = confidential
+    decision = await rate_limit.evaluate(
+        store, [rate_limit.failure_peek_check(settings, network=network, authenticated_client=confidential)], "token",
+    )
+    if not decision.allowed:
+        _audit_refusal(
+            "token", "throttled", client_kind=_client_bucket(settings, confidential) if confidential else "unknown",
+            grant=grant_type if grant_type == "authorization_code" else "-", bucket=decision.dimension or "-",
+        )
         raise OAuthErrorResponse(
             status.HTTP_429_TOO_MANY_REQUESTS, _THROTTLED["error"], _THROTTLED["error_description"],
             headers={"Retry-After": str(decision.retry_after_seconds)},
@@ -975,7 +1100,7 @@ def _token_lifetimes(service, client_kind: str | None):
     )
 
 
-@router.post("/token", dependencies=[Depends(_reserve_token_dpop_proof), Depends(_charge_refresh_client)])
+@router.post("/token", dependencies=[Depends(_gate_token_client), Depends(_reserve_token_dpop_proof), Depends(_charge_refresh_client)])
 def token(
     grant_type: Annotated[str | None, Form()] = None,
     code: Annotated[str | None, Form()] = None,
@@ -997,12 +1122,18 @@ def token(
     refresh_grant = grant_type == "refresh_token" and _refresh_tokens_enabled()
     if grant_type != "authorization_code" and not refresh_grant:
         raise _bad_request("unsupported_grant_type", "This grant type is not supported.")
-    client_id, client_secret = _token_client_credentials(authorization, client_id, client_secret)
+    try:
+        client_id, client_secret = _token_client_credentials(authorization, client_id, client_secret)
+    except OAuthErrorResponse as exc:
+        if exc.body.get("error") == "invalid_client":
+            _audit_refusal("token", "client_credentials_malformed", client_kind=_client_bucket(get_settings(), client_id), grant=grant_type)
+        raise
     if _is_agent_client(client_id):
         raise _bad_request("unauthorized_client", "This client may not use the token endpoint.")
     _require_valid_resource(resource)
     decision = _external_admission(db, client_id)
     if not decision.allowed:
+        _audit_refusal("token", decision.reason, client_kind=decision.client_kind or "unknown", grant=grant_type)
         if refresh_grant and isinstance(refresh_token, str):
             # External AI, the provider switch or the client mapping changed:
             # the presented family can never be used again. Only the
@@ -1018,13 +1149,16 @@ def token(
                 except McpOAuthError:
                     pass  # the live admission check still refuses every refresh
         raise OAuthErrorResponse(status.HTTP_403_FORBIDDEN, "unauthorized_client", "External MCP access is not available for this client.")
-    service = _oauth_service()
+    service = _oauth_service("token")
     # Confidential clients (registry entry with client_secret_hash) must
     # authenticate; public clients must not send a secret (PKCE only). The
-    # same authentication applies to both grants. A refresh whose client
-    # _charge_refresh_client already authenticated is not hashed again.
-    pre_authenticated = getattr(getattr(request, "state", None), "mcp_refresh_client_authenticated", None)
-    if not (refresh_grant and _same(pre_authenticated, client_id)) and not authenticate_client(service.clients, client_id, client_secret):
+    # same authentication applies to both grants. A client that
+    # _charge_refresh_client (refresh) or _gate_token_client (code exchange)
+    # already authenticated is not hashed again.
+    state = getattr(request, "state", None)
+    pre_authenticated = getattr(state, "mcp_refresh_client_authenticated" if refresh_grant else "mcp_token_client_authenticated", None)
+    if not _same(pre_authenticated, client_id) and not authenticate_client(service.clients, client_id, client_secret):
+        _audit_refusal("token", "client_auth_failed", client_kind=decision.client_kind, grant=grant_type)
         raise _invalid_client()
     # Provider source networks (opt-in): same answer as a failed client
     # authentication; the specific reason is only logged.
@@ -1048,6 +1182,7 @@ def token(
     # MCP_OAUTH_BEARER_PROVIDERS that sent no DPoP header at all; a header
     # that is sent is always validated and binds the token (no downgrade).
     if dpop_jkt is None and not unbound_allowed:
+        _audit_refusal("token", "dpop_required", client_kind=decision.client_kind, grant=grant_type)
         raise _bad_request("invalid_dpop_proof", "A DPoP proof is required.")
     try:
         return service.exchange_code(
@@ -1057,9 +1192,11 @@ def token(
             fingerprint=fingerprint,
         )
     except McpOAuthStorageError as exc:
+        _audit_refusal("token", "storage_unavailable", client_kind=decision.client_kind, grant=grant_type, **_error_type(exc))
         raise _temporarily_unavailable() from exc
     except McpOAuthError as exc:
         # Unknown, used or expired code, wrong redirect URI or PKCE verifier.
+        _audit_refusal("token", "invalid_grant", client_kind=decision.client_kind, grant=grant_type)
         raise _bad_request("invalid_grant", "The authorization code is invalid or expired.") from exc
 
 
@@ -1102,12 +1239,16 @@ def _refresh_grant(db: Session, service, *, refresh_token, scope, client_id: str
             fingerprint=fingerprint,
         )
     except McpOAuthDPoPBindingError as exc:
+        _audit_refusal("token", "dpop_binding_mismatch", client_kind=client_kind, grant="refresh_token")
         raise _bad_request("invalid_dpop_proof", "A DPoP proof for this refresh token is required.") from exc
     except McpOAuthInvalidGrant as exc:
+        _audit_refusal("token", "invalid_grant", client_kind=client_kind, grant="refresh_token")
         raise _invalid_grant() from exc
     except McpOAuthStorageError as exc:
+        _audit_refusal("token", "storage_unavailable", client_kind=client_kind, grant="refresh_token", **_error_type(exc))
         raise _temporarily_unavailable() from exc
     except McpOAuthError as exc:
+        _audit_refusal("token", "invalid_request", client_kind=client_kind, grant="refresh_token")
         raise _invalid_token_request() from exc
 
 
@@ -1129,15 +1270,22 @@ def revoke(
     while the provider is switched off, so users can always disconnect.
     """
     del token_type_hint  # a hint only; every token is looked up as a refresh token
-    client_id, client_secret = _token_client_credentials(authorization, client_id, client_secret)
-    service = _oauth_service()
+    try:
+        client_id, client_secret = _token_client_credentials(authorization, client_id, client_secret)
+    except OAuthErrorResponse as exc:
+        if exc.body.get("error") == "invalid_client":
+            _audit_refusal("revoke", "client_credentials_malformed", client_kind=_client_bucket(get_settings(), client_id))
+        raise
+    service = _oauth_service("revoke")
     if not authenticate_client(service.clients, client_id, client_secret):
+        _audit_refusal("revoke", "client_auth_failed", client_kind=_client_bucket(get_settings(), client_id))
         raise _invalid_client()
     if not isinstance(token, str) or not token:
         raise _bad_request("invalid_request", "The token parameter is required.")
     try:
         service.revoke_refresh_token(db, token, client_id=client_id)
     except McpOAuthStorageError as exc:
+        _audit_refusal("revoke", "storage_unavailable", client_kind=_client_bucket(get_settings(), client_id), **_error_type(exc))
         raise _temporarily_unavailable() from exc
     return Response(status_code=status.HTTP_200_OK, headers=_NO_STORE)
 
@@ -1186,6 +1334,10 @@ async def _limit_agent_token(current: CurrentHubUser = Depends(get_current_hub_u
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="MCP delegated authorization is unavailable.",
         headers={"Retry-After": str(rate_limit.UNAVAILABLE_RETRY_AFTER_SECONDS), "Cache-Control": "no-store"},
     )
+    if hardening.configuration_errors(settings):
+        # Same fail-closed posture as every other MCP OAuth endpoint.
+        _audit_refusal("agent-token", "configuration_invalid", client_kind="hub_agent")
+        raise unavailable
     secret = str(getattr(settings, "JWT_SECRET_KEY", "") or "")
     store = _rate_limit_store(settings)
     if store is None or not secret:
@@ -1204,6 +1356,7 @@ async def _limit_agent_token(current: CurrentHubUser = Depends(get_current_hub_u
         logger.warning("MCP OAuth request denied: endpoint=agent-token category=rate_limit_store_unavailable")
         raise unavailable from None
     if not decision.allowed:
+        _audit_refusal("agent-token", "throttled", client_kind="hub_agent", bucket="user")
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Too many MCP delegation token requests. Retry later.",
             headers={"Retry-After": str(decision.retry_after_seconds), "Cache-Control": "no-store"},
@@ -1232,6 +1385,7 @@ def agent_token(
     )
     if not decision.allowed:
         # Hub AI is switched off: the Hub Agent receives no MCP token.
+        _audit_refusal("agent-token", decision.reason, client_kind="hub_agent")
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Hub AI is disabled.")
     normalized_model_key = (model_key or "").strip().lower() or None
     if normalized_model_key and not re.fullmatch(r"[a-z0-9][a-z0-9_.:-]{0,127}", normalized_model_key):
@@ -1244,6 +1398,7 @@ def agent_token(
             model_key=normalized_model_key,
         )
     except McpOAuthError as exc:
+        _audit_refusal("agent-token", "service_unavailable", client_kind="hub_agent", **_error_type(exc))
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="MCP delegated authorization is unavailable.") from exc
 
 
