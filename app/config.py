@@ -83,14 +83,31 @@ class Settings(BaseSettings):
     # ── MCP OAuth authorization server ────────────────────────────────
     # Hub is the issuer. The private RS256 key is held only by Hub; MCP
     # receives the matching public JWKS document.
+    #
+    # Invalid MCP OAuth configuration (a missing or non-HTTPS issuer outside
+    # loopback, an unparsable client registry, a mapped client without valid
+    # redirect URIs, an unsafe TRUSTED_PROXY_CIDRS, or any invalid hardening
+    # setting below) never stops Hub from starting: start-up logs one ERROR
+    # naming the settings and MCP OAuth fails closed (every MCP OAuth endpoint
+    # answers 503, external MCP clients are refused). See
+    # mcp_oauth_hardening.configuration_errors.
     MCP_OAUTH_ENABLED: bool = False
     MCP_OAUTH_ISSUER: str | None = None
     MCP_OAUTH_AUDIENCE: str = "renphil-data-mcp"
     # Exact clients and exact callbacks only; wildcard redirects are rejected.
     MCP_OAUTH_CLIENTS_JSON: str = "{}"
     MCP_OAUTH_CLIENT_PROVIDERS_JSON: str = "{}"
-    MCP_OAUTH_CODE_TTL_SECONDS: int = 120
-    MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS: int = 300
+    # Authorization code lifetime, 30..600 s (out of range refuses to start).
+    MCP_OAUTH_CODE_TTL_SECONDS: int = Field(default=120, ge=30, le=600)
+    # Default access-token lifetime, 60..3600 s (out of range refuses to
+    # start; it used to be clamped silently). It must agree with the MCP
+    # server: RENPHIL_MCP_OAUTH_MAX_TOKEN_LIFETIME_SECONDS (default 3600)
+    # bounds every token, and RENPHIL_MCP_BEARER_MAX_TOKEN_LIFETIME_SECONDS
+    # (default 600) every unbound token, so any MCP_OAUTH_BEARER_PROVIDERS
+    # provider's effective lifetime (this value, or its entry in
+    # MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON) above 600 s makes MCP OAuth fail
+    # closed. Also used for the Hub Agent's delegated tokens.
+    MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS: int = Field(default=300, ge=60, le=3600)
     MCP_OAUTH_AGENT_CLIENT_ID: str = "renphil-agent"
     MCP_OAUTH_SIGNING_PRIVATE_KEY: str | None = None
     MCP_OAUTH_SIGNING_KEY_ID: str | None = None
@@ -134,9 +151,10 @@ class Settings(BaseSettings):
     # gemini). A listed provider may use /token (authorization_code and
     # refresh_token) only from inside its CIDRs; otherwise invalid_client.
     # The caller address honours X-Forwarded-For ONLY when the direct peer is
-    # in TRUSTED_PROXY_CIDRS, so behind a proxy that must be set or every
-    # request is denied. Strict CIDRs, nothing broader than /16 IPv4 or /32
-    # IPv6 (same rule as the MCP server); invalid values refuse to start.
+    # in TRUSTED_PROXY_CIDRS (and sends a single X-Forwarded-For line), so
+    # behind a proxy that must be set or every request is denied. Strict
+    # CIDRs, nothing broader than /16 IPv4 or /32 IPv6 (same rule as the MCP
+    # server); an invalid value makes MCP OAuth fail closed (see above).
     # "{}" (default): off.
     MCP_OAUTH_PROVIDER_SOURCE_CIDRS_JSON: str = "{}"
     # Per-minute, per-network refresh limit for networks inside a provider's
@@ -144,18 +162,25 @@ class Settings(BaseSettings):
     # Default: the ordinary per-network refresh limit (30).
     MCP_OAUTH_PROVIDER_NETWORK_REFRESH_LIMIT_PER_MINUTE: int = Field(default=30, ge=1, le=100_000)
     # Access tokens issued with a refresh token carry ``sid`` (the refresh
-    # family). When true, the Agent's per-tool-call live ACL check also
-    # requires a live family for that sid (X-RenPhil-MCP-Sid) for external
-    # clients: revoked, expired, unknown or missing -> 403. Requires
-    # MCP_OAUTH_REFRESH_TOKENS_ENABLED=true. Default false.
-    MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED: bool = False
+    # family). The Agent's per-tool-call live ACL check then requires a live
+    # family for that sid (X-RenPhil-MCP-Sid) for external clients: revoked,
+    # expired, unknown or missing -> 403, so /revoke, admin revocation and
+    # anomaly revocation stop already-issued access tokens. This is ALWAYS ON
+    # while MCP_OAUTH_REFRESH_TOKENS_ENABLED=true and an external client is
+    # mapped; an explicit false is ignored with a start-up WARNING. The Hub
+    # Agent's own tokens are never checked. true without refresh tokens is a
+    # configuration error (MCP OAuth fails closed). Unset (default): automatic.
+    MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED: bool | None = None
     # Comma-separated providers allowed only one live refresh family per
     # (user, client): a new code exchange revokes the older ones. Default "".
     MCP_OAUTH_SINGLE_FAMILY_PROVIDERS: str = ""
     # JSON {"<provider>": {"access_token_ttl_seconds": n,
     # "refresh_idle_seconds": n, "refresh_family_max_seconds": n}} (each
-    # optional). Values may only shorten the global lifetimes; access tokens
-    # at most 600 s. Invalid values refuse to start. "{}" (default): global.
+    # optional). The access-token lifetime replaces the global one for that
+    # provider (60..3600 s; at most 600 s for a MCP_OAUTH_BEARER_PROVIDERS
+    # provider, the MCP's bearer cap); refresh lifetimes may only be shorter
+    # than the global ones. Invalid values make MCP OAuth fail closed.
+    # "{}" (default): global.
     MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON: str = "{}"
     # JSON {"<provider>": <max tool calls per user per UTC day>}, counted on
     # the live ACL check (when a sid is forwarded) in the shared limiter
@@ -173,58 +198,20 @@ class Settings(BaseSettings):
 
         return ",".join(sorted(parse_bearer_providers(value)))
 
-    @field_validator("MCP_OAUTH_PROVIDER_SOURCE_CIDRS_JSON")
-    @classmethod
-    def _validate_provider_source_cidrs(cls, value: str) -> str:
-        from app.services.mcp_oauth_hardening import parse_provider_source_cidrs
-
-        parse_provider_source_cidrs(value)
-        return value
+    # The hardening JSON / list settings above are deliberately NOT validated
+    # here: an invalid value must not take the whole Hub down. They are
+    # checked by mcp_oauth_hardening.configuration_errors (one start-up
+    # ERROR naming the setting; MCP OAuth fails closed until fixed).
 
     @field_validator("MCP_OAUTH_SINGLE_FAMILY_PROVIDERS")
     @classmethod
-    def _validate_single_family_providers(cls, value: str) -> str:
+    def _normalize_single_family_providers(cls, value: str) -> str:
         from app.services.mcp_oauth_hardening import parse_provider_set
 
-        return ",".join(sorted(parse_provider_set(value, "MCP_OAUTH_SINGLE_FAMILY_PROVIDERS")))
-
-    @field_validator("MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON")
-    @classmethod
-    def _validate_provider_token_policy(cls, value: str) -> str:
-        from app.services.mcp_oauth_hardening import parse_provider_token_policy
-
-        parse_provider_token_policy(value)
-        return value
-
-    @field_validator("MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON")
-    @classmethod
-    def _validate_anomaly_limits(cls, value: str) -> str:
-        from app.services.mcp_oauth_hardening import parse_anomaly_limits
-
-        parse_anomaly_limits(value)
-        return value
-
-    @model_validator(mode="after")
-    def _validate_mcp_oauth_hardening(self):
-        # Cross-field checks. McpOAuthHardeningConfigError is not a
-        # ValueError, so pydantic never renders the settings in the error.
-        from app.services.mcp_oauth_hardening import (
-            McpOAuthHardeningConfigError,
-            check_provider_token_policy,
-            parse_provider_token_policy,
-        )
-
-        check_provider_token_policy(
-            parse_provider_token_policy(self.MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON),
-            access_ttl=self.MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS,
-            idle=self.MCP_OAUTH_REFRESH_TOKEN_IDLE_SECONDS,
-            family=self.MCP_OAUTH_REFRESH_FAMILY_MAX_SECONDS,
-        )
-        if self.MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED and not self.MCP_OAUTH_REFRESH_TOKENS_ENABLED:
-            raise McpOAuthHardeningConfigError(
-                "MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED requires MCP_OAUTH_REFRESH_TOKENS_ENABLED."
-            )
-        return self
+        try:
+            return ",".join(sorted(parse_provider_set(value, "MCP_OAUTH_SINGLE_FAMILY_PROVIDERS")))
+        except ValueError:
+            return value  # reported by configuration_errors; fails closed
 
     @model_validator(mode="after")
     def _validate_mcp_oauth_signing_key(self):
@@ -848,6 +835,12 @@ class Settings(BaseSettings):
     # behaviour: the right-most `X-Forwarded-For` entry from ANY peer, which
     # a client that can reach the API directly can spoof; a startup warning
     # is logged outside local/debug. An invalid entry fails validation.
+    # With MCP OAuth enabled the list must also be precise (same rule as the
+    # MCP server's RENPHIL_MCP_TRUSTED_PROXY_CIDRS): strict CIDRs (host bits
+    # set is an error) no broader than /16 IPv4 or /48 IPv6, loopback
+    # exempt; otherwise MCP OAuth fails closed with a start-up ERROR (the
+    # rest of Hub is unaffected). A trusted proxy must send ONE combined
+    # X-Forwarded-For line: more than one line means "address unknown".
     TRUSTED_PROXY_CIDRS: str = ""
 
     @field_validator("TRUSTED_PROXY_CIDRS")

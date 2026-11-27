@@ -47,7 +47,7 @@ from app.routers import (
     threads,
     view_as,
 )
-from app.services import mcp_oauth_rate_limit
+from app.services import mcp_oauth_hardening, mcp_oauth_rate_limit
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +66,9 @@ async def lifespan(app: FastAPI):
     for name in ("requests_oauthlib", "oauthlib"):
         logging.getLogger(name).setLevel(logging.WARNING)
     mcp_oauth_rate_limit.warn_if_forwarded_for_untrusted(settings)
+    # Invalid MCP OAuth configuration never stops Hub: one ERROR naming the
+    # settings, and MCP OAuth fails closed until it is fixed.
+    mcp_oauth_hardening.log_startup_configuration(settings)
     logger.info("Starting %s …", settings.APP_NAME)
     await init_http_client()
     yield

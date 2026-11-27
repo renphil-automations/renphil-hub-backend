@@ -1,6 +1,8 @@
-"""Opt-in hardening for external MCP OAuth clients (Claude first).
+"""Hardening for external MCP OAuth clients (Claude first).
 
-Everything here is off by default; an empty setting changes nothing.
+Everything here is off by default (an empty setting changes nothing), except
+the live session check, which is on whenever refresh tokens are on for an
+external client (see ``session_live_check_enabled``).
 
 * Provider source networks (``MCP_OAUTH_PROVIDER_SOURCE_CIDRS_JSON``): a
   provider listed there may only use ``/token`` (code exchange and refresh)
@@ -10,8 +12,11 @@ Everything here is off by default; an empty setting changes nothing.
   malformed hop or an all-trusted chain yields no address (deny). The CIDR
   rules match the MCP server's ``network.py``: strict parsing (host bits set
   is an error) and nothing broader than /16 (IPv4) or /32 (IPv6).
-* Per-provider token lifetimes (``MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON``),
-  only ever shorter than the global ones.
+* Per-provider token lifetimes (``MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON``):
+  the access-token lifetime may differ from the global one (at most 3600 s,
+  and at most 600 s for a ``MCP_OAUTH_BEARER_PROVIDERS`` provider, the MCP
+  server's ``RENPHIL_MCP_BEARER_MAX_TOKEN_LIFETIME_SECONDS`` default); the
+  refresh lifetimes may only be shorter than the global ones.
 * One active refresh family per (user, client)
   (``MCP_OAUTH_SINGLE_FAMILY_PROVIDERS``).
 * Daily tool-call anomaly limits (``MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON``),
@@ -24,9 +29,12 @@ Everything here is off by default; an empty setting changes nothing.
   an IP address: users and refresh families appear only as keyed HMAC
   digests under a key derived from the server-only ``JWT_SECRET_KEY``.
 
-Parsers raise ``ValueError`` (used by settings validation, so an invalid value
-refuses to start). The runtime accessors never raise: an invalid value there
-fails closed.
+Parsers raise ``ValueError``. Invalid MCP OAuth configuration never stops
+Hub from starting: ``configuration_errors`` names the invalid settings (never
+their values), start-up logs them once at ERROR
+(``log_startup_configuration``), and while any remain every MCP OAuth
+endpoint and the external-client live ACL refuse (fail closed). The runtime
+accessors never raise either: an invalid value there fails closed too.
 """
 
 from __future__ import annotations
@@ -52,8 +60,14 @@ IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 MIN_IPV4_PREFIX = 16
 MIN_IPV6_PREFIX = 32
 
-# Hard ceiling for a per-provider access-token lifetime (seconds).
-MAX_PROVIDER_ACCESS_TOKEN_TTL_SECONDS = 600
+# Hard ceiling for a per-provider access-token lifetime (seconds): the same
+# as the global MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS ceiling and the MCP
+# server's RENPHIL_MCP_OAUTH_MAX_TOKEN_LIFETIME_SECONDS default.
+MAX_PROVIDER_ACCESS_TOKEN_TTL_SECONDS = 3600
+# Ceiling for any MCP_OAUTH_BEARER_PROVIDERS provider's effective access-token
+# lifetime: the MCP server refuses longer unbound tokens by default
+# (RENPHIL_MCP_BEARER_MAX_TOKEN_LIFETIME_SECONDS=600). The two must agree.
+MAX_BEARER_ACCESS_TOKEN_TTL_SECONDS = 600
 _POLICY_FIELDS = ("access_token_ttl_seconds", "refresh_idle_seconds", "refresh_family_max_seconds")
 _POLICY_MINIMUMS = {"access_token_ttl_seconds": 60, "refresh_idle_seconds": 300, "refresh_family_max_seconds": 3600}
 
@@ -63,13 +77,17 @@ SID_HEADER = "X-RenPhil-MCP-Sid"
 _SID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 _AUDIT_KEY_LABEL = b"renphil-hub-mcp-oauth-audit-v1"
+_SESSION_REF_LABEL = b"renphil-mcp-session:"
+
+config_logger = logging.getLogger("app.services.mcp_oauth_hardening")
 
 
 class McpOAuthHardeningConfigError(RuntimeError):
-    """Invalid hardening configuration (raised at settings load).
+    """Invalid hardening configuration (a cross-field rule).
 
-    Deliberately not a ``ValueError`` when raised from a model validator, so
-    pydantic never renders the whole settings object (and its secrets).
+    Never raised at settings load (``configuration_errors`` reports it and
+    MCP OAuth fails closed). Not a ``ValueError``, so pydantic would never
+    render the settings object (and its secrets) if it ever were.
     """
 
 
@@ -150,10 +168,11 @@ class TokenLifetimes:
 
 
 def parse_provider_token_policy(raw: object) -> dict[str, dict[str, int]]:
-    """``{"claude": {"access_token_ttl_seconds": 300, ...}}``; shape only.
+    """``{"claude": {"access_token_ttl_seconds": 300, ...}}``; shape and
+    absolute bounds (access token 60..3600 s).
 
-    Upper bounds against the global settings are checked separately
-    (``check_provider_token_policy``), because they depend on other settings.
+    Rules that depend on other settings are checked separately
+    (``check_provider_token_policy``, ``configuration_errors``).
     """
     setting = "MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON"
     parsed: dict[str, dict[str, int]] = {}
@@ -174,11 +193,21 @@ def parse_provider_token_policy(raw: object) -> dict[str, dict[str, int]]:
 
 
 def check_provider_token_policy(policy: dict[str, dict[str, int]], *, access_ttl: int, idle: int, family: int) -> None:
-    """Every per-provider value must be <= the global one (never longer)."""
-    globals_ = {"access_token_ttl_seconds": access_ttl, "refresh_idle_seconds": idle, "refresh_family_max_seconds": family}
+    """Per-provider refresh lifetimes must be <= the global ones.
+
+    The access-token lifetime is deliberately not coupled to the global
+    MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS. That coupling only made the policy
+    "shorten only"; it bounded nothing the MCP server relies on (the MCP
+    enforces its own maximum, 3600 s, and 600 s for bearer tokens), and
+    revocation no longer waits for expiry (live session check). The
+    absolute ceilings (3600 s; 600 s for bearer providers) keep it safe.
+    ``access_ttl`` is accepted for compatibility and unused.
+    """
+    del access_ttl
+    globals_ = {"refresh_idle_seconds": idle, "refresh_family_max_seconds": family}
     for provider, entry in policy.items():
         for field, value in entry.items():
-            if value > globals_[field]:
+            if field in globals_ and value > globals_[field]:
                 raise McpOAuthHardeningConfigError(
                     f"MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON: {provider}.{field} may not exceed the global value."
                 )
@@ -229,10 +258,12 @@ def anomaly_limit(settings: Any, provider: str | None) -> int | None | _Invalid:
 
 
 def token_lifetimes(settings: Any, provider: str | None, *, access_ttl: int, idle: int, family: int) -> TokenLifetimes:
-    """Effective lifetimes for ``provider``: the global ones (as already
-    clamped by the service), shortened by that provider's policy. An invalid
-    policy (start-up validation normally refuses it) uses the shortest safe
-    values."""
+    """Effective lifetimes for ``provider``: the global ones with that
+    provider's policy applied. The policy's access-token lifetime replaces
+    the global one (60..3600 s by the parser; at most 600 s for a bearer
+    provider, enforced by ``configuration_errors``); refresh lifetimes are
+    only ever shortened. An invalid policy (MCP OAuth refuses every request
+    then anyway) uses the shortest safe values."""
     base = TokenLifetimes(access_ttl, idle, family)
     try:
         policy = parse_provider_token_policy(getattr(settings, "MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON", "") or "")
@@ -242,15 +273,55 @@ def token_lifetimes(settings: Any, provider: str | None, *, access_ttl: int, idl
     if not entry:
         return base
     family_value = min(family, entry.get("refresh_family_max_seconds", family))
+    access_value = entry.get("access_token_ttl_seconds", access_ttl)
     return TokenLifetimes(
-        access_token_ttl_seconds=min(access_ttl, entry.get("access_token_ttl_seconds", access_ttl)),
+        access_token_ttl_seconds=max(60, min(int(access_value), MAX_PROVIDER_ACCESS_TOKEN_TTL_SECONDS)),
         refresh_idle_seconds=min(idle, entry.get("refresh_idle_seconds", idle), family_value),
         refresh_family_max_seconds=family_value,
     )
 
 
+def _external_clients_mapped(settings: Any) -> bool:
+    try:
+        from app.services.mcp_access_policy import load_approved_clients
+
+        return bool(load_approved_clients(settings).provider_by_client)
+    except Exception:
+        return True  # unknown: assume external clients exist (check stays on)
+
+
 def session_live_check_enabled(settings: Any) -> bool:
-    return getattr(settings, "MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED", False) is True
+    """Whether external access tokens need a live refresh family (``sid``).
+
+    ON whenever ``MCP_OAUTH_REFRESH_TOKENS_ENABLED`` is on and at least one
+    external client is mapped, so RFC 7009 /revoke, the admin "revoke
+    sessions", a provider switch-off and anomaly revocation stop
+    already-issued access tokens on their next tool call instead of at
+    expiry. ``MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED=false`` cannot turn it
+    off (start-up logs a WARNING that it is ignored): with refresh tokens
+    on, every external access token carries a ``sid``, so there is no safe
+    reason to skip it. Without refresh tokens there are no sessions to check
+    (and ``true`` is a configuration error, see ``configuration_errors``).
+    The Hub Agent's own tokens are never checked (see agent_access).
+    """
+    if getattr(settings, "MCP_OAUTH_REFRESH_TOKENS_ENABLED", False) is not True:
+        return False
+    return _external_clients_mapped(settings)
+
+
+def session_ref(sid: object) -> str:
+    """Short, UNKEYED reference to a refresh family (``sid``) for log lines.
+
+    ``sha256(b"renphil-mcp-session:" + sid)[:16]``: the MCP server, which has
+    no Hub secret, logs the same value, so its token-theft and quota lines
+    can be joined to Hub's (``scripts/mcp_session_lookup.py`` maps it to a
+    person). Unkeyed on purpose: ``sid`` is a 128-bit random value, so the
+    hash reveals nothing and cannot be reversed by guessing.
+    """
+    text = str(sid or "")
+    if not text:
+        return "none"
+    return hashlib.sha256(_SESSION_REF_LABEL + text.encode("utf-8")).hexdigest()[:16]
 
 
 def is_valid_sid(value: object) -> bool:
@@ -281,16 +352,24 @@ def _inside(address: IPAddress | None, networks) -> bool:
     return address is not None and any(address.version == network.version and address in network for network in networks)
 
 
-def strict_client_address(*, forwarded_for: str | None, peer_host: str | None, trusted_proxies) -> IPAddress | None:
+def strict_client_address(*, forwarded_for: str | list[str] | tuple[str, ...] | None, peer_host: str | None, trusted_proxies) -> IPAddress | None:
     """Caller address, or ``None`` when it cannot be determined safely.
 
     Unlike the rate limiter's bucketing rule, ``X-Forwarded-For`` is never
     used unless the direct peer is a configured trusted proxy.
+    ``forwarded_for`` may be every ``X-Forwarded-For`` header line (a list,
+    ``request.headers.getlist``): a trusted proxy must send exactly one
+    combined line, so more than one is ambiguous and yields ``None`` (deny),
+    the MCP server's rule (``resolve_caller_network``).
     """
     trusted = tuple(trusted_proxies or ())
     peer = _address(peer_host)
     if peer is None or not trusted or not _inside(peer, trusted):
         return peer
+    if isinstance(forwarded_for, (list, tuple)):
+        if len(forwarded_for) > 1:
+            return None
+        forwarded_for = forwarded_for[0] if forwarded_for else None
     hops = [hop.strip() for hop in str(forwarded_for or "").split(",") if hop.strip()]
     for hop in reversed(hops):
         address = _address(hop)
@@ -316,6 +395,197 @@ def trusted_proxies(settings: Any) -> tuple:
 
 def address_in(address: IPAddress | None, networks) -> bool:
     return _inside(address, networks)
+
+
+# Trusted proxies are listed precisely (same rule as the MCP server's
+# RENPHIL_MCP_TRUSTED_PROXY_CIDRS): the load balancer's own subnet, never a
+# whole VPC or cluster range, since any other workload in that range could
+# connect directly and forge X-Forwarded-For. Loopback is exempt (local).
+MIN_TRUSTED_PROXY_IPV4_PREFIX = 16
+MIN_TRUSTED_PROXY_IPV6_PREFIX = 48
+
+
+def trusted_proxy_cidrs_problem(raw: object) -> str | None:
+    """Why ``TRUSTED_PROXY_CIDRS`` is unsafe for MCP OAuth, or ``None``.
+
+    Strict parsing (host bits set is an error, never silently widened) and
+    nothing broader than /16 (IPv4) or /48 (IPv6) except loopback. The value
+    is never part of the answer. Malformed entries already fail settings
+    validation, as before."""
+    for entry in str(raw or "").split(","):
+        value = entry.strip()
+        if not value:
+            continue
+        try:
+            network = ipaddress.ip_network(value, strict=True)
+        except ValueError:
+            return "invalid_or_host_bits_set"
+        if network.is_loopback:
+            continue
+        minimum = MIN_TRUSTED_PROXY_IPV4_PREFIX if network.version == 4 else MIN_TRUSTED_PROXY_IPV6_PREFIX
+        if network.prefixlen < minimum:
+            return "too_broad"
+    return None
+
+
+# ── Configuration check (fail closed, never crash Hub) ────────────────────
+
+
+_CONFIG_FIELDS = (
+    "MCP_OAUTH_ENABLED", "MCP_OAUTH_ISSUER", "MCP_OAUTH_CLIENTS_JSON", "MCP_OAUTH_CLIENT_PROVIDERS_JSON",
+    "MCP_OAUTH_AGENT_CLIENT_ID", "MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS", "MCP_OAUTH_REFRESH_TOKEN_IDLE_SECONDS",
+    "MCP_OAUTH_REFRESH_FAMILY_MAX_SECONDS", "MCP_OAUTH_REFRESH_TOKENS_ENABLED", "MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED",
+    "MCP_OAUTH_BEARER_PROVIDERS", "MCP_OAUTH_PROVIDER_SOURCE_CIDRS_JSON", "MCP_OAUTH_SINGLE_FAMILY_PROVIDERS",
+    "MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON", "MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON", "TRUSTED_PROXY_CIDRS",
+)
+
+
+def _int_setting(settings: Any, name: str, default: int) -> int:
+    value = getattr(settings, name, default)
+    return value if isinstance(value, int) and not isinstance(value, bool) else default
+
+
+def _issuer_problem(issuer: object) -> bool:
+    from urllib.parse import urlsplit
+
+    text = str(issuer or "").strip()
+    if not text:
+        return True
+    try:
+        parts = urlsplit(text)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return True
+    if not host:
+        return True
+    if parts.scheme == "https":
+        return False
+    loopback = host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".localhost")
+    return not (parts.scheme == "http" and loopback)
+
+
+def _oauth_core_problems(settings: Any) -> list[str]:
+    """MCP OAuth essentials (only checked while MCP_OAUTH_ENABLED)."""
+    problems: list[str] = []
+    if _issuer_problem(getattr(settings, "MCP_OAUTH_ISSUER", None)):
+        problems.append("MCP_OAUTH_ISSUER")
+    from app.services.mcp_access_policy import load_approved_clients
+    from app.services.mcp_oauth_service import LocalMcpOAuthService, McpOAuthError
+
+    try:
+        clients = LocalMcpOAuthService.parse_clients(getattr(settings, "MCP_OAUTH_CLIENTS_JSON", "") or "{}")
+    except McpOAuthError:
+        clients = None
+        problems.append("MCP_OAUTH_CLIENTS_JSON")
+    if load_approved_clients(settings).problem is not None:
+        problems.append("MCP_OAUTH_CLIENT_PROVIDERS_JSON")
+    elif clients is not None:
+        # A mapped client that is not registered with exact, valid callbacks
+        # would otherwise be silently unusable (per-request denials only).
+        try:
+            mapping = json.loads(getattr(settings, "MCP_OAUTH_CLIENT_PROVIDERS_JSON", "") or "{}")
+        except (TypeError, ValueError):
+            mapping = {}
+        if isinstance(mapping, dict) and any(client_id not in clients for client_id in mapping):
+            problems.append("MCP_OAUTH_CLIENTS_JSON")
+    if trusted_proxy_cidrs_problem(getattr(settings, "TRUSTED_PROXY_CIDRS", "") or "") is not None:
+        problems.append("TRUSTED_PROXY_CIDRS")
+    return problems
+
+
+def _hardening_problems(settings: Any) -> list[str]:
+    problems: list[str] = []
+    if isinstance(provider_source_networks(settings), _Invalid):
+        problems.append("MCP_OAUTH_PROVIDER_SOURCE_CIDRS_JSON")
+    try:
+        parse_provider_set(getattr(settings, "MCP_OAUTH_SINGLE_FAMILY_PROVIDERS", "") or "", "MCP_OAUTH_SINGLE_FAMILY_PROVIDERS")
+    except ValueError:
+        problems.append("MCP_OAUTH_SINGLE_FAMILY_PROVIDERS")
+    if isinstance(anomaly_limit(settings, None), _Invalid):
+        problems.append("MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON")
+    access_ttl = _int_setting(settings, "MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS", 300)
+    try:
+        policy = parse_provider_token_policy(getattr(settings, "MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON", "") or "")
+        check_provider_token_policy(
+            policy, access_ttl=access_ttl,
+            idle=_int_setting(settings, "MCP_OAUTH_REFRESH_TOKEN_IDLE_SECONDS", 7 * 24 * 3600),
+            family=_int_setting(settings, "MCP_OAUTH_REFRESH_FAMILY_MAX_SECONDS", 30 * 24 * 3600),
+        )
+    except (ValueError, McpOAuthHardeningConfigError):
+        policy = None
+        problems.append("MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON")
+    if policy is not None:
+        from app.services.mcp_access_policy import bearer_providers
+
+        # An unbound (bearer) token living longer than the MCP server accepts
+        # would be issued and then refused on every call: refuse up front.
+        for provider in sorted(bearer_providers(settings)):
+            own = policy.get(provider, {}).get("access_token_ttl_seconds")
+            effective = own if own is not None else access_ttl
+            if effective > MAX_BEARER_ACCESS_TOKEN_TTL_SECONDS:
+                name = "MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON" if own is not None else "MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS"
+                if name not in problems:
+                    problems.append(name)
+    if getattr(settings, "MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED", None) is True and getattr(settings, "MCP_OAUTH_REFRESH_TOKENS_ENABLED", False) is not True:
+        # Without refresh families no external token carries a sid.
+        problems.append("MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED")
+    return problems
+
+
+def _compute_configuration_errors(settings: Any) -> tuple[str, ...]:
+    try:
+        problems = _hardening_problems(settings)
+        if getattr(settings, "MCP_OAUTH_ENABLED", False) is True:
+            problems += _oauth_core_problems(settings)
+    except Exception:  # an unexpected shape is itself a configuration error
+        return ("MCP_OAUTH_CONFIGURATION",)
+    return tuple(dict.fromkeys(problems))
+
+
+_CONFIG_CACHE: dict[tuple, tuple[str, ...]] = {}
+
+
+def configuration_errors(settings: Any) -> tuple[str, ...]:
+    """Names of invalid MCP OAuth settings (never their values); ``()`` when
+    the configuration is usable. While non-empty, MCP OAuth fails closed:
+    every MCP OAuth endpoint answers 503 and external clients are refused on
+    the live ACL. Never raises. Cached per configuration (settings are
+    re-read on every request)."""
+    try:
+        key = tuple((name, getattr(settings, name, None)) for name in _CONFIG_FIELDS)
+        hash(key)
+    except TypeError:
+        return _compute_configuration_errors(settings)
+    cached = _CONFIG_CACHE.get(key)
+    if cached is None:
+        cached = _compute_configuration_errors(settings)
+        if len(_CONFIG_CACHE) >= 16:
+            _CONFIG_CACHE.clear()
+        _CONFIG_CACHE[key] = cached
+    return cached
+
+
+def log_startup_configuration(settings: Any) -> None:
+    """Start-up: one ERROR naming every invalid MCP OAuth setting (no values),
+    and a WARNING when ``MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED=false`` is set
+    but ignored. Never raises: Hub keeps starting either way."""
+    try:
+        problems = configuration_errors(settings)
+        if problems:
+            config_logger.error(
+                "MCP OAuth configuration is invalid; every MCP OAuth endpoint and external MCP client is refused "
+                "(fail closed) until it is fixed: settings=%s", ",".join(problems),
+            )
+        if (
+            getattr(settings, "MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED", None) is False
+            and getattr(settings, "MCP_OAUTH_REFRESH_TOKENS_ENABLED", False) is True
+        ):
+            config_logger.warning(
+                "MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED=false is ignored: with MCP_OAUTH_REFRESH_TOKENS_ENABLED the live "
+                "session check is always on, so revoked sessions stop on their next tool call."
+            )
+    except Exception:
+        pass
 
 
 def in_any_provider_network(settings: Any, address: IPAddress | None) -> bool:
@@ -390,7 +660,10 @@ def family_ref(family_id: object) -> str:
 
 def audit_family_revoked(*, family_id: str, reason: str, client_id: str | None = None, subject: object = None, rows: int | None = None) -> None:
     level = logging.WARNING if reason in {"reuse", "anomaly"} else logging.INFO
-    fields: dict[str, object] = {"reason": reason, "client_id": client_id, "family": family_ref(family_id), "user": user_ref(subject)}
+    fields: dict[str, object] = {
+        "reason": reason, "client_id": client_id, "family": family_ref(family_id), "session": session_ref(family_id),
+        "user": user_ref(subject),
+    }
     if rows is not None:
         fields["rows"] = rows
     audit("family_revoked", level=level, **fields)
@@ -501,8 +774,8 @@ def audit_fingerprint_changed(*, family_id: str, subject: object, client_id: str
             return
         audit(
             "session_fingerprint_changed", level=logging.WARNING, category="session", reason="+".join(reasons),
-            client_kind=client_kind, client_id=client_id, family=family_ref(family_id), user=user_ref(subject),
-            previous_network=network_label(settings, previous_ip) or "-", current_network=network_label(settings, current.ip) or "-",
+            client_kind=client_kind, client_id=client_id, family=family_ref(family_id), session=session_ref(family_id),
+            user=user_ref(subject), previous_network=network_label(settings, previous_ip) or "-", current_network=network_label(settings, current.ip) or "-",
             previous_agent=user_agent_product(previous_user_agent) or "-", current_agent=user_agent_product(current.user_agent) or "-",
         )
     except Exception:  # evidence only: never break a token response
@@ -518,6 +791,7 @@ def notify_user_of_anomaly(*, provider: str, subject_digest: str, family_digest:
 
 __all__ = [
     "INVALID",
+    "MAX_BEARER_ACCESS_TOKEN_TTL_SECONDS",
     "MAX_PROVIDER_ACCESS_TOKEN_TTL_SECONDS",
     "MAX_USER_AGENT_CHARS",
     "McpOAuthHardeningConfigError",
@@ -533,10 +807,12 @@ __all__ = [
     "audit_fingerprint_changed",
     "check_provider_token_policy",
     "clean_user_agent",
+    "configuration_errors",
     "family_ref",
     "fingerprint_changes",
     "in_any_provider_network",
     "is_valid_sid",
+    "log_startup_configuration",
     "network_label",
     "notify_user_of_anomaly",
     "parse_anomaly_limits",
@@ -546,10 +822,12 @@ __all__ = [
     "provider_source_networks",
     "session_fingerprint",
     "session_live_check_enabled",
+    "session_ref",
     "single_family_providers",
     "strict_client_address",
     "token_lifetimes",
     "trusted_proxies",
+    "trusted_proxy_cidrs_problem",
     "user_agent_product",
     "user_ref",
 ]

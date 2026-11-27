@@ -55,6 +55,7 @@ from app.services.mcp_oauth_hardening import (
     audit_family_revoked,
     audit_fingerprint_changed,
     family_ref,
+    session_ref,
     user_ref,
 )
 from app.services.mcp_oauth_keys import HubMcpSigningKey
@@ -940,15 +941,17 @@ class PersistentMcpOAuthService:
             audit_family_revoked(family_id=old_family, reason="superseded", client_id=client_id, subject=subject)
         if superseded:
             audit("session_replaced", level=logging.WARNING, category="session", client_kind=kind, client_id=client_id,
-                  user=user_ref(subject), family=family_ref(family_id), revoked=len(superseded))
+                  user=user_ref(subject), family=family_ref(family_id), session=session_ref(family_id), revoked=len(superseded))
         audit("token_issued", grant="authorization_code", client_kind=kind, client_id=client_id,
-              family=family_ref(family_id), user=user_ref(subject))
+              family=family_ref(family_id), session=session_ref(family_id), user=user_ref(subject))
         return response
 
     def _issue(self, *, subject: str, email: str, client_id: str, kind: str, confirmation: dict, dpop_jkt: str | None, refresh_token: str | None, now: datetime,
                access_ttl: int | None = None, sid: str | None = None) -> dict[str, object]:
         issued_at = int(now.timestamp())
-        ttl = min(int(access_ttl), self.access_token_ttl_seconds) if access_ttl else self.access_token_ttl_seconds
+        # A per-provider lifetime may differ from the global one (bounded to
+        # 60..3600 s; bearer providers to 600 s by configuration_errors).
+        ttl = max(60, min(int(access_ttl), 3600)) if access_ttl else self.access_token_ttl_seconds
         claims: dict[str, object] = {
             "iss": self.issuer, "aud": self.audience, "sub": subject,
             "email": email, "client_id": client_id, "iat": issued_at,
@@ -1087,7 +1090,7 @@ class PersistentMcpOAuthService:
                     # A rotated token (or one presented by another client) is
                     # being replayed: the family is treated as compromised.
                     audit("refresh_reuse_detected", level=logging.WARNING, category="refresh_reuse",
-                          client_id=client_id, issued_client_id=row.client_id, family=family_ref(family_id),
+                          client_id=client_id, issued_client_id=row.client_id, family=family_ref(family_id), session=session_ref(family_id),
                           user=user_ref(row.user_subject))
                 self._revoke_family(db, family_id, now, reason="reuse" if reused else "revoked_token_presented",
                                     client_id=row.client_id, subject=row.user_subject)
@@ -1146,7 +1149,7 @@ class PersistentMcpOAuthService:
             db.rollback()
             raise McpOAuthStorageError("OAuth token issuance is unavailable.") from exc
         audit("refresh_rotated", grant="refresh_token", client_kind=kind, client_id=client_id,
-              family=family_ref(family_id), user=user_ref(subject))
+              family=family_ref(family_id), session=session_ref(family_id), user=user_ref(subject))
         audit_fingerprint_changed(family_id=family_id, subject=subject, client_id=client_id, client_kind=kind,
                                   previous_ip=previous_ip, previous_user_agent=previous_user_agent, current=fingerprint)
         return response

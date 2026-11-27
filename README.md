@@ -113,14 +113,21 @@ and every other Hub route are not limited.
 - Limits per 60 s unless noted: authorize 60/network, 600/approved client
   (60 shared for all unknown/malformed client IDs), 3000 global; token
   30/network, 300/approved client (30 unknown), 1500 global, plus at most 20
-  failed exchanges per network per 10 minutes; registration 5/network, 60
-  global; discovery and JWKS 120/network, 6000 global each.
+  failed code exchanges per 10 minutes: per network for requests without
+  confidential client authentication (wrong/missing secret, unknown or public
+  clients), and per network and client for requests that authenticated with
+  the client secret, so someone without the secret on a provider's shared
+  egress network cannot lock the provider out (secret guessing is still
+  throttled); registration 5/network, 60 global; discovery and JWKS
+  120/network, 6000 global each.
 - Over the limit: `429` with `Retry-After`, `Cache-Control: no-store` and
   `{"error": "temporarily_unavailable", ...}`. Store unavailable (or not
   configured) outside local development: `503` with `Retry-After: 5`. No
   in-memory fallback except for a loopback issuer without Upstash.
 - Networks (IPv4 address or IPv6 /64, from the right-most
-  `X-Forwarded-For` entry added by the hosting proxy) are stored only as an
+  `X-Forwarded-For` entry added by the hosting proxy; with
+  `TRUSTED_PROXY_CIDRS`, a proxy must send ONE combined line, and more than
+  one line counts as an unknown address) are stored only as an
   HMAC keyed from `JWT_SECRET_KEY`; client buckets are the approved provider
   name or `unknown`. No IP, email, code, token, PKCE verifier, redirect URI,
   client ID or body is written to Redis, logs or responses.
@@ -161,9 +168,32 @@ return no data; responses are `Cache-Control: no-store`):
 - `POST /v2/bot-management/mcp/users/{user_id}/revoke-sessions` (optional
   `{"client_kind": ...}`) revokes all of one user's external sessions.
 
+The live session check is always on while `MCP_OAUTH_REFRESH_TOKENS_ENABLED`
+is on (and an external client is mapped): every external tool call must carry
+the token's `sid` (`X-RenPhil-MCP-Sid`, forwarded by the Agent) naming a live
+family, so revoking a session (RFC 7009 `/revoke`, Bot Management, a provider
+switch-off, the anomaly guard) stops its access tokens on the next call.
+`MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED=false` is ignored with a start-up
+WARNING. The Hub Agent's own tokens are never checked.
+
+Invalid MCP OAuth configuration (a missing or non-HTTPS issuer outside
+loopback, an unparsable `MCP_OAUTH_CLIENTS_JSON`, a mapped client without
+valid redirect URIs, an imprecise `TRUSTED_PROXY_CIDRS`, any invalid
+hardening JSON, or a `MCP_OAUTH_BEARER_PROVIDERS` provider whose access-token
+lifetime exceeds 600 s) never stops Hub from starting. Start-up logs one
+ERROR (logger `app.services.mcp_oauth_hardening`, `MCP OAuth configuration
+is invalid ... settings=<names>`, never values), and until it is fixed every
+MCP OAuth endpoint answers `503` and external clients are refused on the live
+ACL (`reason=configuration_invalid`). Only the numeric bounds
+(`MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS` 60..3600, `MCP_OAUTH_CODE_TTL_SECONDS`
+30..600, the refresh lifetimes and rate limits) still refuse to start.
+
 Audit lines (logger `app.services.mcp_oauth_audit`, `MCP OAuth audit:
 event=... category=...`) contain digests only: never a token, code, email,
-client ID or IP address.
+client ID or IP address. Lines about a session carry `family=` (keyed
+digest) and `session=` (unkeyed `sha256("renphil-mcp-session:" + sid)[:16]`,
+the same value the MCP server logs) and `user=` (keyed digest of the Hub
+user id).
 
 | Event | Category | Level | When |
 | --- | --- | --- | --- |
@@ -174,6 +204,29 @@ client ID or IP address.
 | `anomaly_limit_exceeded` | `anomaly` | WARNING | `MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON` passed; that session is revoked |
 | `refresh_reuse_detected` | `refresh_reuse` | WARNING | A rotated refresh token was replayed; the family is revoked |
 | `source_network_denied` | `source_network` | WARNING | `/token` from outside the provider's source networks |
+| `family_revoked` | - | INFO (WARNING for `reuse`/`anomaly`) | A session was revoked (`reason=`, `rows=`) |
+| `oauth_request_refused` | `oauth` | WARNING | Any refused Hub OAuth request: `endpoint=` (`authorize`, `token`, `revoke`, `agent-token`, ...), `reason=` (`throttled`, `client_auth_failed`, `invalid_grant`, `dpop_required`/`dpop_invalid`/`dpop_replayed`, `storage_unavailable` with `error=` type names only, `configuration_invalid`, or an admission reason such as `provider_disabled`), `client_kind=` |
+| `mcp_client_denied` | `admission` | WARNING | A tool call refused by client admission (`external_disabled`, `provider_disabled`, `unknown_client`, `not_configured`, `hub_ai_disabled`, `configuration_invalid`) |
+| `mcp_tool_denied` | `tool` | WARNING | A tool switched off in Bot Management, unknown or unnamed (`tool=`) |
+| `agent_acl_denied` | `identity` | WARNING | Live ACL refused a user who has not signed in to Hub |
+
+### Monitoring: from a log line to a person
+
+Hub and MCP log lines name no one. To act on an MCP line such as
+`category=token_freshness`, `category=subject_binding` or
+`category=daily_quota_exceeded`, or a Hub `refresh_reuse` / `anomaly` /
+`session` line, take its `session=` (or Hub's `family=`) value and run, in
+the backend with that environment's normal settings:
+
+```bash
+python scripts/mcp_session_lookup.py <session-or-family-value>
+```
+
+It is read-only (scans `mcp_oauth_refresh_tokens` family ids and hashes each)
+and prints the session's client, provider, user email and its created /
+last-used / revoked / expiry timestamps; never a token, hash, IP or user
+agent. A family that has expired and been purged is not found. Revoke from
+Bot Management (Connected AI sessions), not from the script.
 
 `MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON` is the high abuse trip-wire (for
 example `{"claude": 1000}`); the normal daily quota (warn at 200, block at

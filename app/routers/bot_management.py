@@ -782,20 +782,24 @@ def _revoke_mcp_refresh_families(db: Session, active_settings: dict) -> None:
 
     values = normalized_mcp_settings(active_settings)
     approved = load_approved_clients(app_settings)
-    client_ids = [
-        approved.client_by_provider[provider]
+    switched_off = [
+        provider
         for provider in EXTERNAL_PROVIDERS
         if provider in approved.client_by_provider
         and not (values["mcp_external_connections_enabled"] and values[f"mcp_{provider}_enabled"])
     ]
-    try:
-        revoked = revoke_refresh_families_for_clients(db, client_ids)
-    except Exception:
-        db.rollback()
-        logger.warning("MCP refresh-token revocation after a Bot Management change failed; refreshes stay refused by the live provider check.")
-        return
-    if revoked:
-        logger.info("MCP refresh tokens revoked after a Bot Management change: rows=%d", revoked)
+    for provider in switched_off:
+        try:
+            revoked = revoke_refresh_families_for_clients(db, [approved.client_by_provider[provider]])
+        except Exception:
+            db.rollback()
+            logger.warning(
+                "MCP refresh-token revocation after a Bot Management change failed; refreshes stay refused by the "
+                "live provider check: provider=%s", provider,
+            )
+            continue
+        if revoked:
+            logger.info("MCP refresh tokens revoked after a Bot Management change: provider=%s rows=%d", provider, revoked)
 
 
 @router.get("/models")

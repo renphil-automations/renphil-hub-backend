@@ -43,6 +43,7 @@ ALL_ON = {
 def _config(**overrides) -> SimpleNamespace:
     values = dict(
         MCP_OAUTH_ENABLED=True, MCP_OAUTH_AGENT_CLIENT_ID="renphil-agent",
+        MCP_OAUTH_ISSUER="https://hub.example/mcp/oauth",
         MCP_OAUTH_CLIENTS_JSON=REGISTRY, MCP_OAUTH_CLIENT_PROVIDERS_JSON=MAPPING,
     )
     values.update(overrides)

@@ -196,7 +196,7 @@ class PersistentServicePkceCharsetTests(unittest.TestCase):
 
     def test_routes_answer_malformed_pkce_with_the_existing_400(self):
         with patch.object(mcp_oauth_router, "_service", return_value=self.service), \
-                patch.object(mcp_oauth_router, "_external_client_is_enabled", return_value=True):
+                patch.object(mcp_oauth_router, "_external_admission", return_value=type("Decision", (), {"allowed": True, "client_kind": "claude"})()):
             with self.assertRaises(HTTPException) as caught:
                 self._resolve_noawait(mcp_oauth_router.authorize(
                     response_type="code", client_id="client", redirect_uri=REDIRECT, state="s",
