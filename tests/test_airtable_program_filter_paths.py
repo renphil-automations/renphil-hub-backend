@@ -1663,11 +1663,47 @@ class ProgramFilterHttpTests(_AirtableCacheFixture):
                     self.assertFalse(body["row_data_included"])
                     self.assertEqual(body["reason"], "personalized_live_only")
                     self.assertTrue(body["personalize_enabled"])
+                    self.assertTrue(body["available"])
             self.assertEqual(log, [], "a withheld snapshot must not fetch rows")
             control = self.client.get("/data/airtable/component/pf3-idx-off/index-snapshot",
                                       headers={"X-Sync-Token": AGENT_TOKEN})
         self.assertEqual(control.json()["reason"], "shared_rows")
         self.assertEqual(len(control.json()["rows"]), 6)
+
+    def test_index_snapshot_withheld_without_a_token_is_still_available(self) -> None:
+        # `available=false` makes the Agent KEEP its previous rows, which can be
+        # the unfiltered rows indexed before a filter was turned on. A withheld
+        # snapshot is complete without any Airtable read, so it is always
+        # available, token or not (PF-6 open item 1). Both filters, Table + Chart.
+        self._widget("pf6-idx-nopat", pat=None)
+        self._widget("pf6-idx-nopat-chart", widget_type=AIRTABLE_CHART_WIDGET_TYPE,
+                     groupField="Name", aggregation="count", pat=None)
+        self._seed_widget("pf6-idx-nopat-email", extra_data={
+            "pat": None, "personalizeEnabled": True, "personalizeColumn": "Owner"})
+        self._seed_widget("pf6-idx-nopat-off", extra_data={"pat": None})
+        log: list = []
+        with self._agent_settings(), mock.patch(
+            "app.services.airtable_service.Api", make_formula_api(RECORDS, log)
+        ), mock.patch(
+            "app.services.airtable_service.get_cache_service", return_value=FakeCacheService()
+        ):
+            for link in ("pf6-idx-nopat", "pf6-idx-nopat-chart", "pf6-idx-nopat-email"):
+                with self.subTest(link=link):
+                    resp = self.client.get(f"/data/airtable/component/{link}/index-snapshot",
+                                           headers={"X-Sync-Token": AGENT_TOKEN})
+                    self.assertEqual(resp.status_code, 200, resp.text)
+                    body = resp.json()
+                    self.assertEqual(body["rows"], [])
+                    self.assertFalse(body["row_data_included"])
+                    self.assertEqual(body["reason"], "personalized_live_only")
+                    self.assertTrue(body["available"])
+            # Control: no filter and no token still says "keep what you have".
+            control = self.client.get("/data/airtable/component/pf6-idx-nopat-off/index-snapshot",
+                                      headers={"X-Sync-Token": AGENT_TOKEN})
+        self.assertEqual(log, [], "no token: nothing may be fetched")
+        self.assertEqual(control.status_code, 200, control.text)
+        self.assertFalse(control.json()["available"])
+        self.assertEqual(control.json()["reason"], "source_credentials_unavailable")
 
     def test_personal_context_is_per_user(self) -> None:
         self._widget("pf3-pc-table", selectedColumns=["Name"])
