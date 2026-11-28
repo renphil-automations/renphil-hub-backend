@@ -1722,13 +1722,18 @@ async def get_airtable_component_index_snapshot(
     # Personalized (email or program filtered) row data is viewer-specific.
     # The index gets only the component's shared configuration/schema
     # context; no caller identity is supplied and no row fetch is performed.
+    # Always `available=True`, token or not: this answer needs no Airtable
+    # read, and it is complete ("no shareable rows"). `available=False` tells
+    # the Agent to KEEP its previous rows, which may be the unfiltered rows
+    # indexed before the filter was turned on (filter on, token cleared
+    # before the Agent re-indexed). PF-6 handoff, open item 1.
     if viewer_specific:
         return AirtableWidgetIndexSnapshotResponse(
             **common,
             fields=selected_columns,
             rows=[],
             row_data_included=False,
-            available=pat_available,
+            available=True,
             reason="personalized_live_only",
         )
 
