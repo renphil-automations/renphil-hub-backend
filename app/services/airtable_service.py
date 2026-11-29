@@ -28,6 +28,7 @@ from fastapi import HTTPException, status as _http_status
 from app.config import Settings, get_settings
 from app.helpers import airtable_formulas as af
 from app.helpers import airtable_ordering as ao
+from app.helpers.airtable_field_ids import FieldList
 from app.helpers.airtable_program_filter import (
     program_filter_field_usable,
     program_unmatched_entries,
@@ -1267,10 +1268,87 @@ class AirtableService:
             if isinstance(cached, dict):
                 # No field-name list on a cache hit; only the force_live
                 # (preview) path needs it, and that path skips this shortcut.
-                return cached, [], True, None
+                return self._schema_cache_hints(cached), [], True, None
             if await cache.get(f"{cache_key}{self._SCHEMA_NEGATIVE_CACHE_SUFFIX}") is not None:
                 return {}, [], False, None
 
+        table_schema, _status = await self._read_table_schema_live(
+            cache, cache_key, base_id=base_id, table_id=table_id, api_key=api_key
+        )
+        if table_schema is None:
+            return {}, [], False, None
+
+        hints = self._hints_from_schema_fields(table_schema.fields)
+        # Full ordered field-name list from the SAME schema read, so a caller
+        # that needs every column (the editor preview's dropdowns) doesn't pay
+        # for a second Metadata call.
+        field_names = [f.name for f in table_schema.fields]
+        # The program filter's field picker (D7, plan_airtable_program_filter
+        # §5.3), also from the SAME read: the raw types are only known here.
+        program_fields = [
+            f.name for f in table_schema.fields if program_filter_field_usable(f)
+        ]
+        return hints, field_names, True, program_fields
+
+    # ── field list cache (plan_airtable_field_ids_2026-11-26.md §4.2) ──────
+    #
+    # The `widget_schema` entry (same key as before) now holds the table's
+    # full field list `[{id, name, type, result_type}]` next to the render
+    # hints derived from it:
+    #
+    #   {"field_list_v": 1, "hints": {name: hint}, "fields": [...]}
+    #
+    # An entry written before this change is the bare hints dict. Both shapes
+    # serve the hints; only the new one serves a field list. The two can't be
+    # confused: a hints dict's values are strings, `field_list_v` is an int.
+    #
+    # The entry is shared per table by every token (schema is a fact about
+    # the table). Token rule (§4.2, owner 2026-11-28): a widget uses a field
+    # list only if ITS OWN token read the schema successfully. That is
+    # recorded per component by the callers (FI-2 / FI-5); these methods
+    # don't decide it.
+    _FIELD_LIST_CACHE_VERSION = 1
+
+    @staticmethod
+    def _hints_from_schema_fields(schema_fields: Iterable[Any]) -> dict[str, str]:
+        return {
+            f.name: hint
+            for f in schema_fields
+            if (hint := _FIELD_TYPE_HINTS.get(f.type))
+        }
+
+    @classmethod
+    def _is_field_list_entry(cls, cached: Any) -> bool:
+        return (
+            isinstance(cached, dict)
+            and cached.get("field_list_v") == cls._FIELD_LIST_CACHE_VERSION
+            and isinstance(cached.get("hints"), dict)
+            and isinstance(cached.get("fields"), list)
+        )
+
+    @classmethod
+    def _schema_cache_hints(cls, cached: dict[str, Any]) -> dict[str, str]:
+        """The render hints from either cached shape."""
+        if cls._is_field_list_entry(cached):
+            return dict(cached["hints"])
+        return cached
+
+    async def _read_table_schema_live(
+        self,
+        cache: CacheService,
+        cache_key: str,
+        *,
+        base_id: str,
+        table_id: str,
+        api_key: str,
+    ) -> tuple[Any | None, str]:
+        """ONE live Metadata read of the table with `api_key`, and the shared
+        cache write either way (the full entry on success, the negative
+        marker on failure). Returns `(table_schema, "ok")`, or `(None,
+        "no_permission")` when Airtable refused it (401/403/404: no
+        `schema.bases:read`, a revoked token, a base it doesn't reach), or
+        `(None, "failed")` for anything else (network, rate limit, 5xx, a
+        table id the schema doesn't list). Never raises."""
         try:
             api = Api(api_key.strip(), retry_strategy=_WIDGET_RETRY_STRATEGY)
             table_schema = await asyncio.to_thread(
@@ -1283,7 +1361,10 @@ class AirtableService:
                 base_id, table_id, exc,
             )
             await self._mark_schema_unavailable(cache, cache_key, reason="fetch_failed")
-            return {}, [], False, None
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+            if isinstance(exc, HTTPError) and status_code in self._SCHEMA_DENIED_STATUSES:
+                return None, "no_permission"
+            return None, "failed"
         except Exception:
             # `BaseSchema.table(id)` raises a bare KeyError (NOT
             # RequestException) for a stale/renamed table_id — `_find` ends
@@ -1294,28 +1375,76 @@ class AirtableService:
                 base_id, table_id,
             )
             await self._mark_schema_unavailable(cache, cache_key, reason="unexpected_error")
-            return {}, [], False, None
+            return None, "failed"
 
-        hints = {
-            f.name: hint
-            for f in table_schema.fields
-            if (hint := _FIELD_TYPE_HINTS.get(f.type))
-        }
-        # Full ordered field-name list from the SAME schema read, so a caller
-        # that needs every column (the editor preview's dropdowns) doesn't pay
-        # for a second Metadata call.
-        field_names = [f.name for f in table_schema.fields]
-        # The program filter's field picker (D7, plan_airtable_program_filter
-        # §5.3), also from the SAME read: the raw types are only known here.
-        program_fields = [
-            f.name for f in table_schema.fields if program_filter_field_usable(f)
-        ]
+        fields = list(table_schema.fields)
         await cache.set(
             cache_key,
-            hints,
+            {
+                "field_list_v": self._FIELD_LIST_CACHE_VERSION,
+                "hints": self._hints_from_schema_fields(fields),
+                "fields": FieldList.from_schema_fields(fields).to_cache(),
+            },
             ttl_seconds=self._settings.AIRTABLE_SCHEMA_CACHE_TTL_SECONDS,
         )
-        return hints, field_names, True, program_fields
+        return table_schema, "ok"
+
+    async def get_field_list(
+        self, *, base_id: str, table_id: str, api_key: str
+    ) -> tuple[FieldList | None, str]:
+        """The table's field list, from the shared cache when it holds one,
+        else one live read (`refresh_field_list`). Returns `(list, "ok")`,
+        or `(None, status)`:
+
+        * `"cache_disabled"`: no cache, no Airtable call (same dampener as
+          `fetch_table_field_hints`: a per-viewer path must not fire a live
+          schema read per request while the cache is down);
+        * `"unavailable"`: a recent read failed (the schema negative marker),
+          no Airtable call;
+        * `"no_permission"` / `"failed"`: from the live read.
+
+        An entry written before the field list existed (bare hints) counts
+        as a miss. The list is token-agnostic: callers apply §4.2's token
+        rule.
+        """
+        cache = get_cache_service()
+        if not cache.enabled:
+            return None, "cache_disabled"
+        cache_key = cache.build_key(
+            "widget_schema", {"base_id": base_id, "table_id": table_id}
+        )
+        cached = await cache.get(cache_key)
+        if self._is_field_list_entry(cached):
+            field_list = FieldList.from_cache(cached["fields"])
+            if field_list is not None:
+                return field_list, "ok"
+        if await cache.get(f"{cache_key}{self._SCHEMA_NEGATIVE_CACHE_SUFFIX}") is not None:
+            return None, "unavailable"
+        return await self.refresh_field_list(
+            base_id=base_id, table_id=table_id, api_key=api_key
+        )
+
+    async def refresh_field_list(
+        self, *, base_id: str, table_id: str, api_key: str
+    ) -> tuple[FieldList | None, str]:
+        """One live schema read with THIS `api_key`, bypassing the cache, and
+        the cache rewritten from it (§4.2). Returns `(list, "ok")`, `(None,
+        "no_permission")` or `(None, "failed")`.
+
+        For: at most once per request when Airtable rejected a field
+        reference or a row carries an unknown ID (FI-3), and the sync
+        endpoint on every run (FI-5). "Deleted" (§4.4) may only be decided
+        from a list this returned with `"ok"`."""
+        cache = get_cache_service()
+        cache_key = cache.build_key(
+            "widget_schema", {"base_id": base_id, "table_id": table_id}
+        )
+        table_schema, status = await self._read_table_schema_live(
+            cache, cache_key, base_id=base_id, table_id=table_id, api_key=api_key
+        )
+        if table_schema is None:
+            return None, status
+        return FieldList.from_schema_fields(table_schema.fields), "ok"
 
     def _base_lock_retry_delay(self) -> float:
         """One `patient` per-base-lock retry interval: the shared base

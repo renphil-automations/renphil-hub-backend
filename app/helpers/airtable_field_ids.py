@@ -1,0 +1,525 @@
+"""Airtable field IDs for widget settings (plan_airtable_field_ids_2026-11-26.md).
+
+Every Airtable widget saves the fields it uses by NAME (§3 of the plan). This
+module is the pure part of making those settings survive a rename in
+Airtable: no I/O, no Airtable call, no DB. FI-1 adds it; nothing calls it
+from a read path yet (FI-2 and FI-3 do).
+
+* `FieldList`: one table's fields as read from Airtable's schema, id ↔
+  current name.
+* `resolve_settings`: translate every saved field reference to the current
+  name of its field ID, fill the name → ID map, report renames and fields
+  that are gone (§4.3).
+* `relabel_rows`: rows read with `returnFieldsByFieldId`, relabelled with
+  current names (F8).
+* `translate_names`: the canvas save's map-only translation (F12).
+
+The map (`fieldIds` in the component's data, F1) is `{name: fldId}`. Keyed by
+name so an old name can stay as an alias of its ID while a setting still uses
+that ID (§4.5). Which name is CURRENT is never stored in the map; it comes from
+the field list (`resolve_settings`) or from the stored settings
+(`stored_current_names`, used by `translate_names`).
+"""
+
+from __future__ import annotations
+
+import copy
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+# ── reference roles ────────────────────────────────────────────────────────
+#
+# One per kind of saved reference (§3). FI-4 uses the role to decide what a
+# deleted field does (§4.4): `drilldown_detail` and `drilldown_title` don't
+# block, `sort` and `group` are ignored, every other role blocks.
+ROLE_FILTER = "filter"  # `filters`, each condition's `field`, nested groups
+ROLE_PERSONALIZE = "personalize"  # `personalizeColumn` (the email filter)
+ROLE_PROGRAM = "program"  # `programFilterColumn`
+ROLE_COLUMN = "column"  # Table `selectedColumns`
+ROLE_SORT = "sort"  # Table `defaultSort.field`
+ROLE_GROUP = "group"  # Table `defaultGroup.field`
+ROLE_SUM = "sum"  # Metric / Chart `sumField`
+ROLE_COUNT = "count"  # Metric / Chart `countField`
+ROLE_GROUP_FIELD = "group_field"  # Chart `groupField`
+ROLE_DRILLDOWN_TITLE = "drilldown_title"  # `drilldownTitleField`
+ROLE_DRILLDOWN_DETAIL = "drilldown_detail"  # `drilldownFields`
+
+# Scalar settings holding one field name, in the order they're walked.
+_SCALAR_KEYS: tuple[tuple[str, str], ...] = (
+    ("personalizeColumn", ROLE_PERSONALIZE),
+    ("programFilterColumn", ROLE_PROGRAM),
+    ("sumField", ROLE_SUM),
+    ("countField", ROLE_COUNT),
+    ("groupField", ROLE_GROUP_FIELD),
+    ("drilldownTitleField", ROLE_DRILLDOWN_TITLE),
+)
+# `{field, direction}` settings.
+_ORDER_KEYS: tuple[tuple[str, str], ...] = (
+    ("defaultSort", ROLE_SORT),
+    ("defaultGroup", ROLE_GROUP),
+)
+# Lists of field names. A list never keeps the same field twice (two saved
+# names resolving to one ID collapse to the first).
+_LIST_KEYS: tuple[tuple[str, str], ...] = (
+    ("selectedColumns", ROLE_COLUMN),
+    ("drilldownFields", ROLE_DRILLDOWN_DETAIL),
+)
+
+# Every settings key that can hold a field reference (§3). The FI-1 check
+# against `routers/airtable.py` found no other.
+FIELD_REFERENCE_KEYS: tuple[str, ...] = (
+    ("filters",)
+    + tuple(k for k, _ in _SCALAR_KEYS)
+    + tuple(k for k, _ in _ORDER_KEYS)
+    + tuple(k for k, _ in _LIST_KEYS)
+)
+
+
+# ── field list ─────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class FieldInfo:
+    """One Airtable field. `result_type` is `options.result.type` for a
+    formula, rollup or lookup (None otherwise). FI-0: a rollup reported
+    `singleLineText` while its aggregation was unknown, so don't base type
+    decisions on a rollup's `result_type` without checking."""
+
+    id: str
+    name: str
+    type: str | None = None
+    result_type: str | None = None
+
+    def to_cache(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "type": self.type,
+            "result_type": self.result_type,
+        }
+
+
+def _enum_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    return str(getattr(value, "value", value))
+
+
+def _schema_result_type(field_schema: Any) -> str | None:
+    """`options.result.type` of a pyairtable field schema (or a plain dict
+    some test fakes pass), None when absent. Same reading as the program
+    filter's `_result_type`."""
+    options = getattr(field_schema, "options", None)
+    if isinstance(options, dict):
+        result = options.get("result")
+    else:
+        result = getattr(options, "result", None)
+    kind = result.get("type") if isinstance(result, dict) else getattr(result, "type", None)
+    return _enum_str(kind)
+
+
+class FieldList:
+    """One table's fields, in table order: id → current name, name → id.
+
+    Airtable field IDs (`fld…`) never change; names can. Names are unique
+    within a table. A field without an id (only some test fakes have those)
+    is left out."""
+
+    def __init__(self, fields: Iterable[FieldInfo]) -> None:
+        self._fields: list[FieldInfo] = []
+        self._by_id: dict[str, FieldInfo] = {}
+        self._by_name: dict[str, FieldInfo] = {}
+        for info in fields:
+            if not info.id or info.id in self._by_id:
+                continue
+            self._fields.append(info)
+            self._by_id[info.id] = info
+            self._by_name.setdefault(info.name, info)
+
+    @classmethod
+    def from_schema_fields(cls, schema_fields: Iterable[Any]) -> "FieldList":
+        """From pyairtable's `TableSchema.fields`."""
+        return cls(
+            FieldInfo(
+                id=str(getattr(f, "id", "") or ""),
+                name=str(getattr(f, "name", "") or ""),
+                type=_enum_str(getattr(f, "type", None)),
+                result_type=_schema_result_type(f),
+            )
+            for f in schema_fields
+        )
+
+    @classmethod
+    def from_cache(cls, entries: Any) -> "FieldList | None":
+        """From `to_cache()`'s output; None when `entries` isn't that shape."""
+        if not isinstance(entries, list):
+            return None
+        infos = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                return None
+            infos.append(
+                FieldInfo(
+                    id=str(entry.get("id") or ""),
+                    name=str(entry.get("name") or ""),
+                    type=entry.get("type"),
+                    result_type=entry.get("result_type"),
+                )
+            )
+        return cls(infos)
+
+    def to_cache(self) -> list[dict[str, Any]]:
+        return [info.to_cache() for info in self._fields]
+
+    @property
+    def fields(self) -> list[FieldInfo]:
+        return list(self._fields)
+
+    def name_of(self, field_id: str) -> str | None:
+        info = self._by_id.get(field_id)
+        return info.name if info else None
+
+    def id_of(self, name: str) -> str | None:
+        info = self._by_name.get(name)
+        return info.id if info else None
+
+    def has_id(self, field_id: str) -> bool:
+        return field_id in self._by_id
+
+    def __len__(self) -> int:
+        return len(self._fields)
+
+
+# ── walking the saved references ───────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class FieldRef:
+    """One saved field reference, in document order."""
+
+    name: str
+    role: str
+    key: str  # the settings key it lives under, e.g. "filters"
+
+
+_Rewrite = Callable[[FieldRef], str]
+
+
+def _is_name(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _walk_filter_node(node: Any, rewrite: _Rewrite) -> None:
+    """Rewrite each condition's `field` in place: a legacy flat list or a
+    root group with nested groups (`airtable_formulas.normalize_filter_tree`'s
+    shapes). Malformed nodes are left alone; the compiler drops them."""
+    if isinstance(node, list):
+        for item in node:
+            _walk_filter_node(item, rewrite)
+        return
+    if not isinstance(node, dict):
+        return
+    kind = node.get("type")
+    if kind == "group":
+        _walk_filter_node(node.get("items"), rewrite)
+        return
+    if kind is not None and kind != "condition":
+        return
+    name = node.get("field")
+    if _is_name(name):
+        node["field"] = rewrite(FieldRef(name=name, role=ROLE_FILTER, key="filters"))
+
+
+def _rewrite_settings(settings: Mapping[str, Any] | None, rewrite: _Rewrite) -> dict[str, Any]:
+    """A deep copy of `settings` with every field reference of §3 passed
+    through `rewrite`. Nothing else changes; the input is never mutated (it
+    is hashed raw into the widget cache fingerprint)."""
+    out: dict[str, Any] = copy.deepcopy(dict(settings)) if isinstance(settings, Mapping) else {}
+
+    if "filters" in out:
+        _walk_filter_node(out["filters"], rewrite)
+
+    for key, role in _SCALAR_KEYS:
+        name = out.get(key)
+        if _is_name(name):
+            out[key] = rewrite(FieldRef(name=name, role=role, key=key))
+
+    for key, role in _ORDER_KEYS:
+        level = out.get(key)
+        if isinstance(level, dict) and _is_name(level.get("field")):
+            level["field"] = rewrite(FieldRef(name=level["field"], role=role, key=key))
+
+    for key, role in _LIST_KEYS:
+        names = out.get(key)
+        if not isinstance(names, list):
+            continue
+        rewritten: list[Any] = []
+        renamed_into: set[str] = set()
+        for item in names:
+            if _is_name(item):
+                new_item = rewrite(FieldRef(name=item, role=role, key=key))
+                # Only a collision the rewrite created is collapsed; a list
+                # saved with a duplicate stays as saved.
+                if new_item in rewritten and (new_item != item or new_item in renamed_into):
+                    continue
+                if new_item != item:
+                    renamed_into.add(new_item)
+                item = new_item
+            rewritten.append(item)
+        out[key] = rewritten
+
+    return out
+
+
+def field_references(settings: Mapping[str, Any] | None) -> list[FieldRef]:
+    """Every saved field reference of §3, in document order."""
+    refs: list[FieldRef] = []
+
+    def _collect(ref: FieldRef) -> str:
+        refs.append(ref)
+        return ref.name
+
+    _rewrite_settings(settings, _collect)
+    return refs
+
+
+# ── resolving ──────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class MissingField:
+    """A saved reference whose field is gone: its ID isn't in the field list
+    (`field_id` set), or, unmapped, its name isn't (`field_id` None).
+
+    `active` says whether the setting is in use: a disabled email or program
+    filter, a sum field while counting, a count field while summing, or a
+    click-through field while the click-through is off are inactive. FI-4
+    blocks only on active references (§4.4); the field is still reported."""
+
+    name: str
+    role: str
+    key: str
+    field_id: str | None
+    active: bool
+
+
+@dataclass
+class ResolveResult:
+    settings: dict[str, Any]
+    field_ids: dict[str, str]
+    renames: dict[str, str] = field(default_factory=dict)
+    missing: list[MissingField] = field(default_factory=list)
+    # True when the map gained, lost or changed an entry.
+    map_changed: bool = False
+
+    @property
+    def changed(self) -> bool:
+        """Anything to write back (FI-2's `sync_field_names` step 2)."""
+        return bool(self.renames) or self.map_changed
+
+
+def _role_active(role: str, settings: Mapping[str, Any]) -> bool:
+    if role == ROLE_PERSONALIZE:
+        return bool(settings.get("personalizeEnabled"))
+    if role == ROLE_PROGRAM:
+        return bool(settings.get("programFilterEnabled"))
+    aggregation = str(settings.get("aggregation") or "count").strip().lower()
+    if role == ROLE_SUM:
+        return aggregation == "sum"
+    if role == ROLE_COUNT:
+        return aggregation != "sum"
+    if role in (ROLE_DRILLDOWN_TITLE, ROLE_DRILLDOWN_DETAIL):
+        return settings.get("clickAction") == "modal"
+    return True
+
+
+def _clean_map(field_ids: Mapping[str, Any] | None) -> dict[str, str]:
+    """The stored map with anything that isn't `str → non-empty str` dropped."""
+    if not isinstance(field_ids, Mapping):
+        return {}
+    return {
+        name: fid
+        for name, fid in field_ids.items()
+        if isinstance(name, str) and name and isinstance(fid, str) and fid
+    }
+
+
+def resolve_settings(
+    settings: Mapping[str, Any] | None,
+    field_ids: Mapping[str, Any] | None,
+    field_list: FieldList | None,
+) -> ResolveResult:
+    """Translate every saved reference (§3) to the current name of its field.
+
+    * A name in the map resolves through its ID (F6: always by ID, so a new
+      field that took an old name is never picked up by a stale reference).
+      A new name for the ID is a rename: `renames[old] = new`.
+    * A name not in the map resolves by name, and is added to the map.
+    * An ID the list doesn't have, or an unmapped name the list doesn't have,
+      is `missing`; the reference is left as saved.
+
+    The returned map holds, for every ID a reference uses: its current name,
+    plus any old name (alias) that no current name of a referenced field has
+    taken. Entries for IDs no reference uses are dropped. A missing field
+    keeps its entry, so it keeps being reported as missing.
+
+    `field_list` None (no permission, or the read failed): nothing is
+    resolved, the settings and the map come back unchanged.
+    """
+    stored_map = _clean_map(field_ids)
+    if field_list is None:
+        return ResolveResult(
+            settings=copy.deepcopy(dict(settings)) if isinstance(settings, Mapping) else {},
+            field_ids=dict(stored_map),
+        )
+
+    renames: dict[str, str] = {}
+    missing: list[MissingField] = []
+    seen_missing: set[tuple[str, str]] = set()
+    current: dict[str, str] = {}  # id → current name, for every referenced live id
+    used_ids: set[str] = set()
+    source = settings if isinstance(settings, Mapping) else {}
+
+    def _report_missing(ref: FieldRef, field_id: str | None) -> None:
+        marker = (ref.name, ref.role)
+        if marker in seen_missing:
+            return
+        seen_missing.add(marker)
+        missing.append(
+            MissingField(
+                name=ref.name,
+                role=ref.role,
+                key=ref.key,
+                field_id=field_id,
+                active=_role_active(ref.role, source),
+            )
+        )
+
+    def _resolve(ref: FieldRef) -> str:
+        field_id = stored_map.get(ref.name)
+        if field_id is None:
+            field_id = field_list.id_of(ref.name)
+            if field_id is None:
+                _report_missing(ref, None)
+                return ref.name
+        used_ids.add(field_id)
+        name = field_list.name_of(field_id)
+        if name is None:
+            _report_missing(ref, field_id)
+            return ref.name
+        current[field_id] = name
+        if name != ref.name:
+            renames.setdefault(ref.name, name)
+        return name
+
+    resolved = _rewrite_settings(settings, _resolve)
+
+    current_names = set(current.values())
+    new_map: dict[str, str] = {
+        alias: fid
+        for alias, fid in stored_map.items()
+        if fid in used_ids and alias not in current_names
+    }
+    for fid, name in current.items():
+        new_map[name] = fid
+
+    return ResolveResult(
+        settings=resolved,
+        field_ids=new_map,
+        renames=renames,
+        missing=missing,
+        map_changed=new_map != stored_map,
+    )
+
+
+# ── relabelling rows read by ID (F8) ───────────────────────────────────────
+
+
+def relabel_rows(
+    rows: Iterable[Mapping[str, Any]], field_list: FieldList
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Rows read with `returnFieldsByFieldId` (`{"id", "fields": {fldID: v}}`)
+    → the same rows with `fields` keyed by current names.
+
+    A key the list doesn't know (a field added since the list was read) is
+    left out of the row and returned in the second value, so the caller can
+    refresh the list once (§4.2). Every other key of a row is kept as is.
+    Rows omit empty cells, so a field absent from a row says nothing.
+    """
+    unknown: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        new_row = dict(row)
+        by_id = row.get("fields")
+        if isinstance(by_id, Mapping):
+            labelled: dict[str, Any] = {}
+            for fid, value in by_id.items():
+                name = field_list.name_of(fid)
+                if name is None:
+                    unknown.add(fid)
+                    continue
+                labelled[name] = value
+            new_row["fields"] = labelled
+        out.append(new_row)
+    return out, unknown
+
+
+# ── the canvas save's translation (F12) ────────────────────────────────────
+
+
+def stored_current_names(
+    stored_settings: Mapping[str, Any] | None, field_ids: Mapping[str, Any] | None
+) -> dict[str, str]:
+    """id → the name the STORED settings use for it (first in document
+    order). The map alone can't say which of a field's names is current (an
+    alias and the current name both map to the ID); the stored settings can,
+    since the server keeps them on current names (§4.5)."""
+    stored_map = _clean_map(field_ids)
+    out: dict[str, str] = {}
+    for ref in field_references(stored_settings):
+        fid = stored_map.get(ref.name)
+        if fid is not None:
+            out.setdefault(fid, ref.name)
+    return out
+
+
+def translate_names(
+    data: Mapping[str, Any] | None,
+    field_ids: Mapping[str, Any] | None,
+    current_names: Mapping[str, str],
+    picks: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """The canvas save's translation, with no Airtable call (F12).
+
+    Each incoming reference whose name is in the stored map is replaced by
+    the stored settings' name for that ID (`current_names`, from
+    `stored_current_names`). So an old open tab resaving "Status" after the
+    server renamed it to "State" writes "State", and the save doesn't change
+    the widget's signature.
+
+    Left as sent: a name not in the map, an ID the stored settings don't use,
+    and a name whose incoming pick (F9, `picks`, untrusted) names another ID
+    than the map's. The server verifies those against the field list later
+    (FI-2's `sync_field_names` step 1).
+
+    Returns the translated copy and `{old: new}` for what was translated.
+    """
+    stored_map = _clean_map(field_ids)
+    clean_picks = _clean_map(picks)
+    translated: dict[str, str] = {}
+
+    def _translate(ref: FieldRef) -> str:
+        fid = stored_map.get(ref.name)
+        if fid is None:
+            return ref.name
+        pick = clean_picks.get(ref.name)
+        if pick is not None and pick != fid:
+            return ref.name
+        name = current_names.get(fid)
+        if not name or name == ref.name:
+            return ref.name
+        translated.setdefault(ref.name, name)
+        return name
+
+    return _rewrite_settings(data, _translate), translated
