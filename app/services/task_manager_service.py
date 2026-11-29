@@ -317,7 +317,7 @@ def list_tasks(
     verdict = _require_component_view(db, access, component_id)
     is_editor = bool(verdict.edit)
     subject_id = None if anonymous else caller_id
-    query = db.query(TaskV2).filter(TaskV2.component_id == component_id)
+    query = db.query(TaskV2).filter(TaskV2.component_id == component_id, TaskV2.flow_id.is_(None))
     if not is_editor:
         if subject_id is None:
             query = query.filter(false())
@@ -458,7 +458,8 @@ def update_task(
     follow the task's settings AFTER this update, and are written in the same
     commit. Returns the updated task, then any copies, in assignee order.
     """
-    task = db.query(TaskV2).filter(TaskV2.id == task_id).first()
+    # Task Flow tasks are managed by the Task Flow endpoints.
+    task = db.query(TaskV2).filter(TaskV2.id == task_id, TaskV2.flow_id.is_(None)).first()
     if task is None:
         raise TaskManagerError(404, "Task not found", "TASK_NOT_FOUND")
 
@@ -622,7 +623,11 @@ def delete_tasks(
     assignees are notified when the task wasn't Closed and its
     ``notify_on_create_and_delete`` is true."""
     unique_ids = list(dict.fromkeys(task_ids))
-    tasks = {t.id: t for t in db.query(TaskV2).filter(TaskV2.id.in_(unique_ids)).all()} if unique_ids else {}
+    tasks = (
+        {t.id: t for t in db.query(TaskV2).filter(TaskV2.id.in_(unique_ids), TaskV2.flow_id.is_(None)).all()}
+        if unique_ids
+        else {}
+    )
     check = _cached(can_edit_component)
 
     deleted: list[int] = []
