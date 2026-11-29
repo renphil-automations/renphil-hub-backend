@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import unittest
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest import mock
 
@@ -157,6 +158,19 @@ class FieldListTests(unittest.TestCase):
         self.assertIsNone(FieldList.from_cache({"Website": "url"}))
         self.assertIsNone(FieldList.from_cache(["fldA"]))
         self.assertIsNone(FieldList.from_cache(None))
+
+    def test_read_at_survives_the_cache_as_an_iso_string(self) -> None:
+        when = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+        fl = FieldList([FieldInfo("fldA", "A")], read_at=when)
+        self.assertEqual(fl.read_at, when)
+        again = FieldList.from_cache(fl.to_cache(), read_at=when.isoformat())
+        self.assertEqual(again.read_at, when)
+
+    def test_read_at_unknown_or_unreadable_is_none(self) -> None:
+        self.assertIsNone(FieldList([FieldInfo("fldA", "A")]).read_at)
+        for bad in (None, "not a time", 5, {}):
+            with self.subTest(bad=bad):
+                self.assertIsNone(FieldList.from_cache([], read_at=bad).read_at)
 
     def test_duplicate_id_keeps_the_first(self) -> None:
         fl = FieldList([FieldInfo("fldA", "One"), FieldInfo("fldA", "Two")])
@@ -383,16 +397,171 @@ class ResolveSettingsTests(unittest.TestCase):
             ({"programFilterEnabled": True, "programFilterColumn": "P"}, True),
             ({"aggregation": "count", "sumField": "S"}, False),
             ({"aggregation": "sum", "sumField": "S"}, True),
-            ({"countField": "C"}, True),  # no aggregation = count
-            ({"aggregation": "sum", "countField": "C"}, False),
+            # The count field is only read for Count with a dedupe flag on.
+            ({"countField": "C"}, False),
+            ({"countField": "C", "countDistinct": True}, True),  # no aggregation = count
+            ({"countField": "C", "countIgnoreEmpty": True}, True),
+            ({"aggregation": "count", "countField": "C", "countDistinct": False}, False),
+            ({"aggregation": "sum", "countField": "C", "countDistinct": True}, False),
             ({"drilldownTitleField": "T"}, False),
-            ({"clickAction": "modal", "drilldownFields": ["D"]}, True),
+            ({"clickAction": "modal", "drilldownTitleField": "T"}, True),
             ({"filters": [{"field": "F", "operator": "eq", "value": 1}]}, True),
         ]
         for settings, active in cases:
             with self.subTest(settings=settings):
                 result = resolve_settings(settings, None, fl)
                 self.assertEqual([m.active for m in result.missing], [active])
+
+    def test_chart_count_field_equal_to_the_group_field_is_inactive(self) -> None:
+        # `_chart_count_field` ignores a count field that is the group field.
+        settings = {"groupField": "G", "countField": " G ", "countDistinct": True}
+        result = resolve_settings(settings, None, _list(Name="fldA"))
+        self.assertEqual(
+            {(m.role, m.active) for m in result.missing},
+            {(ROLE_GROUP_FIELD, True), (ROLE_COUNT, False)},
+        )
+        other = {"groupField": "G", "countField": "C", "countDistinct": True}
+        result = resolve_settings(other, None, _list(G="fldG"))
+        self.assertEqual([(m.role, m.active) for m in result.missing], [(ROLE_COUNT, True)])
+
+    def test_detail_fields_need_the_click_through_and_a_title(self) -> None:
+        fl = _list(Title="fldT")
+        cases = [
+            ({"drilldownFields": ["D"]}, False),
+            ({"clickAction": "modal", "drilldownFields": ["D"]}, False),
+            ({"clickAction": "modal", "drilldownTitleField": "  ", "drilldownFields": ["D"]}, False),
+            ({"clickAction": "modal", "drilldownTitleField": "Title", "drilldownFields": ["D"]}, True),
+        ]
+        for settings, active in cases:
+            with self.subTest(settings=settings):
+                result = resolve_settings(settings, None, fl)
+                self.assertEqual(
+                    [(m.role, m.active) for m in result.missing],
+                    [(ROLE_DRILLDOWN_DETAIL, active)],
+                )
+
+    def test_filter_rows_the_compiler_drops_are_inactive(self) -> None:
+        fl = _list(Name="fldA")
+
+        def cond(**extra):
+            return {"field": "Gone", "operator": "eq", "value": "x", **extra}
+
+        def nested(levels: int, leaf: dict) -> dict:
+            node: dict = leaf
+            for _ in range(levels):
+                node = {"type": "group", "conjunction": "and", "items": [node]}
+            return node
+
+        cases = [
+            ("kept: flat list", [cond()], True),
+            ("kept: root group", nested(1, cond()), True),
+            ("kept: deepest allowed group", nested(3, cond()), True),
+            ("kept: no value needed", [cond(operator="is_empty", value="")], True),
+            ("kept: fails the read (not a number)", [cond(operator="gt", value="abc")], True),
+            ("dropped: unknown operator", [cond(operator="between")], False),
+            ("dropped: eq with no value", [cond(value="")], False),
+            ("dropped: neq with an empty list", [cond(operator="neq", value=[])], False),
+            ("dropped: nested too deep", nested(4, cond()), False),
+            (
+                "dropped: unknown conjunction",
+                {"type": "group", "conjunction": "xor", "items": [cond()]},
+                False,
+            ),
+            (
+                "dropped: under a group with an unknown conjunction",
+                {"type": "group", "conjunction": "and", "items": [
+                    {"type": "group", "conjunction": "", "items": [cond()]},
+                ]},
+                False,
+            ),
+            ("dropped: root is a bare condition", cond(), False),
+        ]
+        for label, filters, active in cases:
+            with self.subTest(label):
+                result = resolve_settings({"filters": filters}, None, fl)
+                self.assertEqual([(m.name, m.active) for m in result.missing], [("Gone", active)])
+
+    def test_filter_in_use_agrees_with_the_compiler(self) -> None:
+        # The same trees through the real compiler: a clause exactly when the
+        # resolver calls the row in use (the rejected one raises instead).
+        from app.helpers import airtable_formulas as af
+
+        fl = _list(Name="fldA")
+        trees = [
+            [{"field": "Gone", "operator": "eq", "value": "x"}],
+            [{"field": "Gone", "operator": "between", "value": "x"}],
+            [{"field": "Gone", "operator": "eq", "value": ""}],
+            {"type": "group", "conjunction": "xor", "items": [
+                {"field": "Gone", "operator": "eq", "value": "x"},
+            ]},
+            {"field": "Gone", "operator": "eq", "value": "x"},
+        ]
+        for tree in trees:
+            with self.subTest(tree=tree):
+                compiled = af.widget_filters_clause(tree) is not None
+                result = resolve_settings({"filters": tree}, None, fl)
+                self.assertEqual([m.active for m in result.missing], [compiled])
+
+    def test_conditions_past_the_compiler_limit_are_inactive(self) -> None:
+        from app.helpers.airtable_formulas import MAX_FILTER_CONDITIONS
+
+        filters = [
+            {"field": f"F{i}", "operator": "eq", "value": "x"}
+            for i in range(MAX_FILTER_CONDITIONS + 2)
+        ]
+        # A row with no field still spends the compiler's budget.
+        filters.insert(0, {"field": "", "operator": "eq", "value": "x"})
+        result = resolve_settings({"filters": filters}, None, _list(Name="fldA"))
+        active = [m.name for m in result.missing if m.active]
+        inactive = [m.name for m in result.missing if not m.active]
+        self.assertEqual(len(active), MAX_FILTER_CONDITIONS - 1)
+        self.assertEqual(
+            inactive,
+            [f"F{i}" for i in range(MAX_FILTER_CONDITIONS - 1, MAX_FILTER_CONDITIONS + 2)],
+        )
+
+    def test_dropped_filter_rows_are_still_renamed(self) -> None:
+        settings = {"filters": [{"field": "Status", "operator": "between", "value": 1}]}
+        result = resolve_settings(settings, {"Status": "fldS"}, _fl([("fldS", "State")]))
+        self.assertEqual(result.settings["filters"][0]["field"], "State")
+        self.assertEqual(result.renames, {"Status": "State"})
+
+    def test_padded_name_resolves_through_the_list(self) -> None:
+        # Readers strip these names today, so padding is not "deleted".
+        settings = {
+            "aggregation": "count", "countDistinct": True, "countField": " Org ",
+            "groupField": "Status ",
+            "filters": [{"field": " Status", "operator": "eq", "value": "A"}],
+        }
+        result = resolve_settings(settings, None, _list(Org="fldO", Status="fldS"))
+        self.assertEqual(result.missing, [])
+        self.assertEqual(result.settings["countField"], "Org")
+        self.assertEqual(result.settings["groupField"], "Status")
+        self.assertEqual(result.settings["filters"][0]["field"], "Status")
+        self.assertEqual(result.field_ids, {"Org": "fldO", "Status": "fldS"})
+        self.assertEqual(
+            result.renames, {" Org ": "Org", "Status ": "Status", " Status": "Status"}
+        )
+        self.assertTrue(result.changed)
+
+    def test_padded_name_resolves_through_the_map_first(self) -> None:
+        # "Status" is an alias of fldOld (renamed "State"); a NEW field took
+        # "Status". The padded stale name still follows the map (F6).
+        fl = _fl([("fldOld", "State"), ("fldNew", "Status")])
+        result = resolve_settings({"sumField": " Status "}, {"Status": "fldOld"}, fl)
+        self.assertEqual(result.settings["sumField"], "State")
+        self.assertNotIn("fldNew", result.field_ids.values())
+
+    def test_exact_name_wins_over_the_stripped_one(self) -> None:
+        fl = _fl([("fldA", "Status"), ("fldB", " Status")])
+        result = resolve_settings({"selectedColumns": [" Status"]}, None, fl)
+        self.assertEqual(result.field_ids, {" Status": "fldB"})
+        self.assertEqual(result.renames, {})
+
+    def test_padded_name_of_a_gone_field_is_still_missing(self) -> None:
+        result = resolve_settings({"groupField": " Ghost "}, None, _list(Name="fldA"))
+        self.assertEqual([(m.name, m.field_id) for m in result.missing], [(" Ghost ", None)])
+        self.assertEqual(result.settings["groupField"], " Ghost ")
 
     def test_rename_collision_in_a_list_collapses(self) -> None:
         # An alias and the current name of the same field in one list.
@@ -519,6 +688,18 @@ class TranslateNamesTests(unittest.TestCase):
         )
         self.assertEqual(out["sumField"], "State")
 
+    def test_padded_stale_name_is_translated(self) -> None:
+        current = stored_current_names(self._stored(), self.STORED_MAP)
+        out, translated = translate_names({"sumField": " Status "}, self.STORED_MAP, current)
+        self.assertEqual(out["sumField"], "State")
+        self.assertEqual(translated, {" Status ": "State"})
+
+    def test_stored_current_names_reads_a_padded_stored_name(self) -> None:
+        self.assertEqual(
+            stored_current_names({"groupField": "State "}, self.STORED_MAP),
+            {"fldStatus": "State "},
+        )
+
     def test_no_map_is_a_copy(self) -> None:
         incoming = {"selectedColumns": ["A"]}
         out, translated = translate_names(incoming, None, {})
@@ -583,6 +764,7 @@ class FieldListCacheServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fl.name_of("fldC"), "Score")
         entry = cache.store[self._key(cache)]
         self.assertEqual(entry["field_list_v"], 1)
+        self.assertEqual(entry["read_at"], fl.read_at.isoformat())
         self.assertEqual(entry["hints"], {"Website": "url", "Status": "select"})
         self.assertEqual(
             entry["fields"],
@@ -640,6 +822,47 @@ class FieldListCacheServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fl.id_of("Status"), "fldB")
         self.assertEqual(cache.store[self._key(cache)]["field_list_v"], 1)
 
+    async def test_read_at_is_the_time_of_the_read_and_survives_the_cache(self) -> None:
+        settings, cache, _api, cache_patch = self._patched([])
+        before = datetime.now(timezone.utc)
+        with mock.patch("app.services.airtable_service.Api", _schema_api(SCHEMA)), cache_patch:
+            service = AirtableService(settings)
+            fresh, _ = await service.refresh_field_list(**IDS)
+            cached, _ = await service.get_field_list(**IDS)
+        after = datetime.now(timezone.utc)
+        self.assertIsNotNone(fresh.read_at.tzinfo)
+        self.assertTrue(before <= fresh.read_at <= after)
+        # A cache hit reports when the list was READ, not when it was served.
+        self.assertEqual(cached.read_at, fresh.read_at)
+
+    async def test_a_later_refresh_moves_read_at_forward(self) -> None:
+        settings, cache, _api, cache_patch = self._patched([])
+        with mock.patch("app.services.airtable_service.Api", _schema_api(SCHEMA)), cache_patch:
+            service = AirtableService(settings)
+            first, _ = await service.refresh_field_list(**IDS)
+            cache.store[self._key(cache)]["read_at"] = (
+                first.read_at - timedelta(hours=2)
+            ).isoformat()
+            old, _ = await service.get_field_list(**IDS)
+            second, _ = await service.refresh_field_list(**IDS)
+        self.assertEqual(old.read_at, first.read_at - timedelta(hours=2))
+        self.assertGreater(second.read_at, old.read_at)
+
+    async def test_entry_without_read_at_still_serves_the_list(self) -> None:
+        settings, cache, _api, cache_patch = self._patched([])
+        with mock.patch("app.services.airtable_service.Api", _schema_api(SCHEMA)), cache_patch:
+            service = AirtableService(settings)
+            await service.refresh_field_list(**IDS)
+            del cache.store[self._key(cache)]["read_at"]
+
+            def _boom(*a, **k):
+                raise AssertionError("must be served from the cache")
+
+            with mock.patch("app.services.airtable_service.Api", _boom):
+                fl, status = await service.get_field_list(**IDS)
+        self.assertEqual(status, "ok")
+        self.assertIsNone(fl.read_at)
+
     async def test_refresh_bypasses_a_cached_list(self) -> None:
         settings, cache, _api, cache_patch = self._patched([])
         renamed = [SimpleNamespace(id="fldB", name="State", type="singleSelect", options=None)]
@@ -693,6 +916,102 @@ class FieldListCacheServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, ["appFAKE00000000AA"])
         self.assertEqual(fresh_status, "ok")
         self.assertIsNotNone(fresh)
+
+    def _marker(self, cache) -> dict:
+        return cache.store[f"{self._key(cache)}:schema_negative"]
+
+    async def test_marker_records_status_and_a_token_fingerprint(self) -> None:
+        for error, status in (
+            (_http_error(403), "no_permission"),
+            (_http_error(429), "failed"),
+            (KeyError("tbl"), "failed"),
+        ):
+            with self.subTest(error=repr(error)):
+                settings, cache, _api, cache_patch = self._patched([])
+                with mock.patch("app.services.airtable_service.Api", _schema_api(error=error)), cache_patch:
+                    service = AirtableService(settings)
+                    await service.refresh_field_list(**IDS)
+                marker = self._marker(cache)
+                self.assertEqual(marker["status"], status)
+                self.assertEqual(marker["token"], AirtableService._token_fingerprint("pat"))
+                self.assertNotIn("pat", str(marker["token"]))
+                self.assertIn("reason", marker)
+
+    def test_token_fingerprint(self) -> None:
+        fp = AirtableService._token_fingerprint
+        self.assertEqual(fp("patSECRET"), fp("  patSECRET  "))
+        self.assertNotEqual(fp("patSECRET"), fp("patOTHER"))
+        self.assertNotIn("SECRET", fp("patSECRET"))
+        self.assertEqual(len(fp("patSECRET")), 16)
+        self.assertIsNone(fp(""))
+        self.assertIsNone(fp(None))
+
+    async def test_another_tokens_refusal_does_not_stop_this_token(self) -> None:
+        settings, cache, _api, cache_patch = self._patched([])
+        with cache_patch:
+            with mock.patch("app.services.airtable_service.Api", _schema_api(error=_http_error(403))):
+                service = AirtableService(settings)
+                _, refused = await service.get_field_list(**{**IDS, "api_key": "pat-no-schema"})
+            self.assertEqual(refused, "no_permission")
+            calls: list = []
+            with mock.patch("app.services.airtable_service.Api", _schema_api(SCHEMA, calls=calls)):
+                fl, status = await service.get_field_list(**{**IDS, "api_key": "pat-good"})
+        self.assertEqual(status, "ok")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(fl.id_of("Status"), "fldB")
+
+    async def test_the_same_tokens_refusal_stops_it_without_a_call(self) -> None:
+        settings, cache, _api, cache_patch = self._patched([])
+        with cache_patch:
+            with mock.patch("app.services.airtable_service.Api", _schema_api(error=_http_error(403))):
+                service = AirtableService(settings)
+                await service.get_field_list(**IDS)
+            calls: list = []
+            with mock.patch("app.services.airtable_service.Api", _schema_api(SCHEMA, calls=calls)):
+                # Same token, surrounding whitespace aside.
+                fl, status = await service.get_field_list(**{**IDS, "api_key": " pat "})
+        self.assertEqual((fl, status), (None, "unavailable"))
+        self.assertEqual(calls, [])
+
+    async def test_another_tokens_failed_read_still_stops_this_token(self) -> None:
+        # A rate limit or an outage is about the table, not the token.
+        for error in (_http_error(429), RequestException("network"), KeyError("tbl")):
+            with self.subTest(error=repr(error)):
+                settings, cache, _api, cache_patch = self._patched([])
+                with cache_patch:
+                    with mock.patch("app.services.airtable_service.Api", _schema_api(error=error)):
+                        service = AirtableService(settings)
+                        await service.get_field_list(**{**IDS, "api_key": "pat-a"})
+                    calls: list = []
+                    with mock.patch("app.services.airtable_service.Api", _schema_api(SCHEMA, calls=calls)):
+                        fl, status = await service.get_field_list(**{**IDS, "api_key": "pat-b"})
+                self.assertEqual((fl, status), (None, "unavailable"))
+                self.assertEqual(calls, [])
+
+    async def test_marker_without_details_is_honoured_as_before(self) -> None:
+        settings, cache, _api, cache_patch = self._patched([])
+        cache.store[f"{self._key(cache)}:schema_negative"] = {
+            "reason": "fetch_failed", "checked_at": "2026-11-29T00:00:00+00:00",
+        }
+        calls: list = []
+        with mock.patch("app.services.airtable_service.Api", _schema_api(SCHEMA, calls=calls)), cache_patch:
+            service = AirtableService(settings)
+            fl, status = await service.get_field_list(**IDS)
+        self.assertEqual((fl, status), (None, "unavailable"))
+        self.assertEqual(calls, [])
+
+    async def test_hints_path_still_honours_any_marker(self) -> None:
+        # Unchanged: another token's refusal still means "no hints" there.
+        settings, cache, _api, cache_patch = self._patched([])
+        with cache_patch:
+            with mock.patch("app.services.airtable_service.Api", _schema_api(error=_http_error(403))):
+                service = AirtableService(settings)
+                await service.refresh_field_list(**{**IDS, "api_key": "pat-no-schema"})
+            calls: list = []
+            with mock.patch("app.services.airtable_service.Api", _schema_api(SCHEMA, calls=calls)):
+                hints = await service.fetch_table_field_hints(**{**IDS, "api_key": "pat-good"})
+        self.assertEqual(hints, {})
+        self.assertEqual(calls, [])
 
     async def test_disabled_cache_get_makes_no_call(self) -> None:
         settings, cache, _api, cache_patch = self._patched([], cache_enabled=False)

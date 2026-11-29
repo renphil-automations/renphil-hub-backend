@@ -26,7 +26,10 @@ from __future__ import annotations
 import copy
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
+
+from app.helpers import airtable_formulas as af
 
 # ── reference roles ────────────────────────────────────────────────────────
 #
@@ -124,9 +127,18 @@ class FieldList:
 
     Airtable field IDs (`fld…`) never change; names can. Names are unique
     within a table. A field without an id (only some test fakes have those)
-    is left out."""
+    is left out.
 
-    def __init__(self, fields: Iterable[FieldInfo]) -> None:
+    `read_at` is when Airtable was asked for this list (UTC), None when
+    unknown. `relabel_rows` can't tell a field added since the list was read
+    from one deleted since the rows were cached: both are "an ID the list
+    doesn't know". FI-3 compares `read_at` with the time the rows were read
+    to decide whether a refresh can teach it anything."""
+
+    def __init__(
+        self, fields: Iterable[FieldInfo], *, read_at: datetime | None = None
+    ) -> None:
+        self.read_at: datetime | None = read_at
         self._fields: list[FieldInfo] = []
         self._by_id: dict[str, FieldInfo] = {}
         self._by_name: dict[str, FieldInfo] = {}
@@ -138,23 +150,37 @@ class FieldList:
             self._by_name.setdefault(info.name, info)
 
     @classmethod
-    def from_schema_fields(cls, schema_fields: Iterable[Any]) -> "FieldList":
+    def from_schema_fields(
+        cls, schema_fields: Iterable[Any], *, read_at: datetime | None = None
+    ) -> "FieldList":
         """From pyairtable's `TableSchema.fields`."""
         return cls(
-            FieldInfo(
-                id=str(getattr(f, "id", "") or ""),
-                name=str(getattr(f, "name", "") or ""),
-                type=_enum_str(getattr(f, "type", None)),
-                result_type=_schema_result_type(f),
-            )
-            for f in schema_fields
+            (
+                FieldInfo(
+                    id=str(getattr(f, "id", "") or ""),
+                    name=str(getattr(f, "name", "") or ""),
+                    type=_enum_str(getattr(f, "type", None)),
+                    result_type=_schema_result_type(f),
+                )
+                for f in schema_fields
+            ),
+            read_at=read_at,
         )
 
     @classmethod
-    def from_cache(cls, entries: Any) -> "FieldList | None":
-        """From `to_cache()`'s output; None when `entries` isn't that shape."""
+    def from_cache(cls, entries: Any, *, read_at: Any = None) -> "FieldList | None":
+        """From `to_cache()`'s output; None when `entries` isn't that shape.
+        `read_at` is the cached ISO timestamp (or a datetime); anything
+        unreadable becomes None."""
         if not isinstance(entries, list):
             return None
+        if isinstance(read_at, str):
+            try:
+                read_at = datetime.fromisoformat(read_at)
+            except ValueError:
+                read_at = None
+        elif not isinstance(read_at, datetime):
+            read_at = None
         infos = []
         for entry in entries:
             if not isinstance(entry, dict):
@@ -167,7 +193,7 @@ class FieldList:
                     result_type=entry.get("result_type"),
                 )
             )
-        return cls(infos)
+        return cls(infos, read_at=read_at)
 
     def to_cache(self) -> list[dict[str, Any]]:
         return [info.to_cache() for info in self._fields]
@@ -201,6 +227,9 @@ class FieldRef:
     name: str
     role: str
     key: str  # the settings key it lives under, e.g. "filters"
+    # False for a filter condition the compiler drops (see
+    # `_walk_filters`): still renamed, never a reason to block.
+    in_use: bool = True
 
 
 _Rewrite = Callable[[FieldRef], str]
@@ -210,25 +239,76 @@ def _is_name(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def _walk_filter_node(node: Any, rewrite: _Rewrite) -> None:
+def _condition_compiles(node: Mapping[str, Any]) -> bool:
+    """Does `airtable_formulas.widget_filter_clause` emit a clause for this
+    condition? It returns None for an unknown operator and for `eq` / `neq`
+    with no value. A condition it REJECTS (a field name it can't embed, a
+    non-number for `gt` / `lt`) fails the read, so it counts as in use."""
+    try:
+        clause = af.widget_filter_clause(
+            node.get("field", ""), str(node.get("operator") or ""), node.get("value", "")
+        )
+    except Exception:
+        return True
+    return clause is not None
+
+
+def _walk_filters(raw: Any, rewrite: _Rewrite) -> None:
     """Rewrite each condition's `field` in place: a legacy flat list or a
-    root group with nested groups (`airtable_formulas.normalize_filter_tree`'s
-    shapes). Malformed nodes are left alone; the compiler drops them."""
-    if isinstance(node, list):
-        for item in node:
-            _walk_filter_node(item, rewrite)
-        return
-    if not isinstance(node, dict):
-        return
-    kind = node.get("type")
-    if kind == "group":
-        _walk_filter_node(node.get("items"), rewrite)
-        return
-    if kind is not None and kind != "condition":
-        return
-    name = node.get("field")
-    if _is_name(name):
-        node["field"] = rewrite(FieldRef(name=name, role=ROLE_FILTER, key="filters"))
+    root group with nested groups.
+
+    Every condition is rewritten, so a rename reaches rows the compiler
+    ignores too. `FieldRef.in_use` says whether the compiler
+    (`airtable_formulas.normalize_filter_tree` + `_filter_node_clause`)
+    would turn the condition into a clause. It is False, as there, for: a
+    root that is neither a list nor a group, a group with an unknown
+    conjunction or nested past `MAX_FILTER_DEPTH` (and everything under
+    it), a condition past `MAX_FILTER_CONDITIONS`, an unknown operator, and
+    `eq` / `neq` with no value."""
+    budget = [af.MAX_FILTER_CONDITIONS]
+
+    def _condition(node: dict[str, Any], live: bool) -> None:
+        if live:
+            # The compiler spends the budget before it looks at the field.
+            if budget[0] <= 0:
+                live = False
+            else:
+                budget[0] -= 1
+        name = node.get("field")
+        if not _is_name(name):
+            return
+        in_use = live and _condition_compiles(node)
+        node["field"] = rewrite(
+            FieldRef(name=name, role=ROLE_FILTER, key="filters", in_use=in_use)
+        )
+
+    def _items(items: Any, depth: int, live: bool) -> None:
+        if not isinstance(items, list):
+            return
+        for child in items:
+            if isinstance(child, list):
+                # Not a shape the compiler reads; renamed all the same.
+                _items(child, depth, False)
+            elif isinstance(child, dict):
+                kind = child.get("type")
+                if kind is None or kind == "condition":
+                    _condition(child, live)
+                elif kind == "group":
+                    _group(child, depth + 1, live)
+
+    def _group(node: dict[str, Any], depth: int, live: bool) -> None:
+        conjunction = node.get("conjunction")
+        valid = isinstance(conjunction, str) and conjunction.strip().lower() in ("and", "or")
+        _items(node.get("items"), depth, live and valid and depth <= af.MAX_FILTER_DEPTH)
+
+    if isinstance(raw, list):
+        _items(raw, 1, True)
+    elif isinstance(raw, dict):
+        if raw.get("type") == "group":
+            _group(raw, 1, True)
+        elif raw.get("type") in (None, "condition"):
+            # A bare condition as the whole value: the compiler ignores it.
+            _condition(raw, False)
 
 
 def _rewrite_settings(settings: Mapping[str, Any] | None, rewrite: _Rewrite) -> dict[str, Any]:
@@ -238,7 +318,7 @@ def _rewrite_settings(settings: Mapping[str, Any] | None, rewrite: _Rewrite) -> 
     out: dict[str, Any] = copy.deepcopy(dict(settings)) if isinstance(settings, Mapping) else {}
 
     if "filters" in out:
-        _walk_filter_node(out["filters"], rewrite)
+        _walk_filters(out["filters"], rewrite)
 
     for key, role in _SCALAR_KEYS:
         name = out.get(key)
@@ -292,10 +372,10 @@ class MissingField:
     """A saved reference whose field is gone: its ID isn't in the field list
     (`field_id` set), or, unmapped, its name isn't (`field_id` None).
 
-    `active` says whether the setting is in use: a disabled email or program
-    filter, a sum field while counting, a count field while summing, or a
-    click-through field while the click-through is off are inactive. FI-4
-    blocks only on active references (§4.4); the field is still reported."""
+    `active` says whether the widget reads the field today (`_role_active`,
+    and for a filter condition whether the compiler keeps it,
+    `_walk_filters`). FI-4 blocks only on active references (§4.4); an
+    inactive one is still reported."""
 
     name: str
     role: str
@@ -319,7 +399,22 @@ class ResolveResult:
         return bool(self.renames) or self.map_changed
 
 
+def _stripped(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
 def _role_active(role: str, settings: Mapping[str, Any]) -> bool:
+    """Does the widget read this setting today? Mirrors the readers:
+
+    * email / program field: only while that filter is on;
+    * `sumField`: only for Sum;
+    * `countField`: only for Count with `countDistinct` or
+      `countIgnoreEmpty` on (the router's `_metric_count_options` and the
+      service's dedupe), and not when it is the Chart's group field
+      (`_chart_count_field` ignores it then);
+    * click-through fields: only with `clickAction == "modal"`; the detail
+      fields also need a title field (the drill-down route's own gate).
+    """
     if role == ROLE_PERSONALIZE:
         return bool(settings.get("personalizeEnabled"))
     if role == ROLE_PROGRAM:
@@ -328,9 +423,17 @@ def _role_active(role: str, settings: Mapping[str, Any]) -> bool:
     if role == ROLE_SUM:
         return aggregation == "sum"
     if role == ROLE_COUNT:
-        return aggregation != "sum"
-    if role in (ROLE_DRILLDOWN_TITLE, ROLE_DRILLDOWN_DETAIL):
+        if aggregation == "sum":
+            return False
+        if not (settings.get("countDistinct") or settings.get("countIgnoreEmpty")):
+            return False
+        return _stripped(settings.get("countField")) != _stripped(settings.get("groupField"))
+    if role == ROLE_DRILLDOWN_TITLE:
         return settings.get("clickAction") == "modal"
+    if role == ROLE_DRILLDOWN_DETAIL:
+        return settings.get("clickAction") == "modal" and bool(
+            _stripped(settings.get("drilldownTitleField"))
+        )
     return True
 
 
@@ -345,6 +448,30 @@ def _clean_map(field_ids: Mapping[str, Any] | None) -> dict[str, str]:
     }
 
 
+def _map_get(mapping: Mapping[str, str], name: str) -> str | None:
+    """`mapping[name]`, else `mapping[name.strip()]`. Several readers strip a
+    saved name before using it (`countField`, `groupField`, the click-through
+    fields, the email and program fields, and every filter field through
+    `validate_field_name`), so a name saved with stray whitespace works today
+    and must not look like a deleted field."""
+    value = mapping.get(name)
+    if value is None:
+        stripped = name.strip()
+        if stripped != name:
+            value = mapping.get(stripped)
+    return value
+
+
+def _list_id_of(field_list: FieldList, name: str) -> str | None:
+    """`field_list.id_of(name)`, else by the stripped name (see `_map_get`)."""
+    field_id = field_list.id_of(name)
+    if field_id is None:
+        stripped = name.strip()
+        if stripped != name:
+            field_id = field_list.id_of(stripped)
+    return field_id
+
+
 def resolve_settings(
     settings: Mapping[str, Any] | None,
     field_ids: Mapping[str, Any] | None,
@@ -356,6 +483,10 @@ def resolve_settings(
       field that took an old name is never picked up by a stale reference).
       A new name for the ID is a rename: `renames[old] = new`.
     * A name not in the map resolves by name, and is added to the map.
+    * A name found only once its surrounding whitespace is stripped (map
+      first, then list) resolves the same way; the settings then hold the
+      field's exact name and `renames` records it like any other rename, so
+      the next write cleans the saved string.
     * An ID the list doesn't have, or an unmapped name the list doesn't have,
       is `missing`; the reference is left as saved.
 
@@ -392,14 +523,14 @@ def resolve_settings(
                 role=ref.role,
                 key=ref.key,
                 field_id=field_id,
-                active=_role_active(ref.role, source),
+                active=ref.in_use and _role_active(ref.role, source),
             )
         )
 
     def _resolve(ref: FieldRef) -> str:
-        field_id = stored_map.get(ref.name)
+        field_id = _map_get(stored_map, ref.name)
         if field_id is None:
-            field_id = field_list.id_of(ref.name)
+            field_id = _list_id_of(field_list, ref.name)
             if field_id is None:
                 _report_missing(ref, None)
                 return ref.name
@@ -478,7 +609,7 @@ def stored_current_names(
     stored_map = _clean_map(field_ids)
     out: dict[str, str] = {}
     for ref in field_references(stored_settings):
-        fid = stored_map.get(ref.name)
+        fid = _map_get(stored_map, ref.name)
         if fid is not None:
             out.setdefault(fid, ref.name)
     return out
@@ -510,10 +641,10 @@ def translate_names(
     translated: dict[str, str] = {}
 
     def _translate(ref: FieldRef) -> str:
-        fid = stored_map.get(ref.name)
+        fid = _map_get(stored_map, ref.name)
         if fid is None:
             return ref.name
-        pick = clean_picks.get(ref.name)
+        pick = _map_get(clean_picks, ref.name)
         if pick is not None and pick != fid:
             return ref.name
         name = current_names.get(fid)
