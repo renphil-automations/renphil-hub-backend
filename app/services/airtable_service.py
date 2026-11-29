@@ -10,6 +10,7 @@ worker thread to remain compatible with FastAPI's async event loop.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import random
@@ -1136,14 +1137,41 @@ class AirtableService:
     # Self-heals in AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS (60s). Not worth
     # keying on the token, which would multiply the entry per widget. Largely
     # moot once the PAT is rotated to hold `schema.bases:read`.
+    #
+    # The marker also records WHY the read failed (`status`: `no_permission`
+    # or `failed`) and a fingerprint of the token that made it. The hints
+    # path ignores both (any marker = no hints, as before). `get_field_list`
+    # uses them: a refusal is a fact about one token, so it must not stop a
+    # widget on the same table whose own token can read the schema.
     async def _mark_schema_unavailable(
-        self, cache: CacheService, cache_key: str, *, reason: str
+        self,
+        cache: CacheService,
+        cache_key: str,
+        *,
+        reason: str,
+        status: str = "failed",
+        api_key: str | None = None,
     ) -> None:
         await cache.set(
             f"{cache_key}{self._SCHEMA_NEGATIVE_CACHE_SUFFIX}",
-            {"reason": reason, "checked_at": datetime.now(timezone.utc).isoformat()},
+            {
+                "reason": reason,
+                "status": status,
+                "token": self._token_fingerprint(api_key),
+                "checked_at": datetime.now(timezone.utc).isoformat(),
+            },
             ttl_seconds=self._settings.AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS,
         )
+
+    @staticmethod
+    def _token_fingerprint(api_key: str | None) -> str | None:
+        """A short one-way fingerprint of a token, only to tell "the same
+        token" from "another token" in the schema negative marker. Never the
+        token itself."""
+        token = (api_key or "").strip()
+        if not token:
+            return None
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
 
     async def fetch_table_field_hints_with_status(
         self, *, base_id: str, table_id: str, api_key: str
@@ -1272,7 +1300,7 @@ class AirtableService:
             if await cache.get(f"{cache_key}{self._SCHEMA_NEGATIVE_CACHE_SUFFIX}") is not None:
                 return {}, [], False, None
 
-        table_schema, _status = await self._read_table_schema_live(
+        table_schema, _status, _read_at = await self._read_table_schema_live(
             cache, cache_key, base_id=base_id, table_id=table_id, api_key=api_key
         )
         if table_schema is None:
@@ -1296,7 +1324,11 @@ class AirtableService:
     # full field list `[{id, name, type, result_type}]` next to the render
     # hints derived from it:
     #
-    #   {"field_list_v": 1, "hints": {name: hint}, "fields": [...]}
+    #   {"field_list_v": 1, "hints": {name: hint}, "fields": [...],
+    #    "read_at": "<UTC ISO time Airtable was asked>"}
+    #
+    # `read_at` travels with the list (`FieldList.read_at`) so FI-3 can tell
+    # whether a refresh could explain an ID the list doesn't know.
     #
     # An entry written before this change is the bare hints dict. Both shapes
     # serve the hints; only the new one serves a field list. The two can't be
@@ -1341,14 +1373,17 @@ class AirtableService:
         base_id: str,
         table_id: str,
         api_key: str,
-    ) -> tuple[Any | None, str]:
+    ) -> tuple[Any | None, str, datetime]:
         """ONE live Metadata read of the table with `api_key`, and the shared
         cache write either way (the full entry on success, the negative
-        marker on failure). Returns `(table_schema, "ok")`, or `(None,
-        "no_permission")` when Airtable refused it (401/403/404: no
-        `schema.bases:read`, a revoked token, a base it doesn't reach), or
-        `(None, "failed")` for anything else (network, rate limit, 5xx, a
-        table id the schema doesn't list). Never raises."""
+        marker on failure). Returns `(table_schema, "ok", read_at)`, or
+        `(None, "no_permission", read_at)` when Airtable refused it
+        (401/403/404: no `schema.bases:read`, a revoked token, a base it
+        doesn't reach), or `(None, "failed", read_at)` for anything else
+        (network, rate limit, 5xx, a table id the schema doesn't list).
+        `read_at` is taken BEFORE the call, so the list is never claimed to
+        be newer than it is. Never raises."""
+        read_at = datetime.now(timezone.utc)
         try:
             api = Api(api_key.strip(), retry_strategy=_WIDGET_RETRY_STRATEGY)
             table_schema = await asyncio.to_thread(
@@ -1360,11 +1395,15 @@ class AirtableService:
                 "Airtable schema fetch failed (base=%s table=%s): %s — no type hints",
                 base_id, table_id, exc,
             )
-            await self._mark_schema_unavailable(cache, cache_key, reason="fetch_failed")
             status_code = getattr(getattr(exc, "response", None), "status_code", None)
-            if isinstance(exc, HTTPError) and status_code in self._SCHEMA_DENIED_STATUSES:
-                return None, "no_permission"
-            return None, "failed"
+            refused = (
+                isinstance(exc, HTTPError) and status_code in self._SCHEMA_DENIED_STATUSES
+            )
+            outcome = "no_permission" if refused else "failed"
+            await self._mark_schema_unavailable(
+                cache, cache_key, reason="fetch_failed", status=outcome, api_key=api_key
+            )
+            return None, outcome, read_at
         except Exception:
             # `BaseSchema.table(id)` raises a bare KeyError (NOT
             # RequestException) for a stale/renamed table_id — `_find` ends
@@ -1374,8 +1413,10 @@ class AirtableService:
                 "Unexpected error building Airtable field hints (base=%s table=%s)",
                 base_id, table_id,
             )
-            await self._mark_schema_unavailable(cache, cache_key, reason="unexpected_error")
-            return None, "failed"
+            await self._mark_schema_unavailable(
+                cache, cache_key, reason="unexpected_error", api_key=api_key
+            )
+            return None, "failed", read_at
 
         fields = list(table_schema.fields)
         await cache.set(
@@ -1384,10 +1425,11 @@ class AirtableService:
                 "field_list_v": self._FIELD_LIST_CACHE_VERSION,
                 "hints": self._hints_from_schema_fields(fields),
                 "fields": FieldList.from_schema_fields(fields).to_cache(),
+                "read_at": read_at.isoformat(),
             },
             ttl_seconds=self._settings.AIRTABLE_SCHEMA_CACHE_TTL_SECONDS,
         )
-        return table_schema, "ok"
+        return table_schema, "ok", read_at
 
     async def get_field_list(
         self, *, base_id: str, table_id: str, api_key: str
@@ -1400,7 +1442,11 @@ class AirtableService:
           `fetch_table_field_hints`: a per-viewer path must not fire a live
           schema read per request while the cache is down);
         * `"unavailable"`: a recent read failed (the schema negative marker),
-          no Airtable call;
+          no Airtable call. The marker stops the call when the failure says
+          something about the table or about THIS token: any `failed` read
+          (rate limit, network, 5xx), or a refusal of this same token. A
+          refusal of ANOTHER token says nothing about this one, so it is
+          ignored and this token gets its own live read;
         * `"no_permission"` / `"failed"`: from the live read.
 
         An entry written before the field list existed (bare hints) counts
@@ -1415,14 +1461,27 @@ class AirtableService:
         )
         cached = await cache.get(cache_key)
         if self._is_field_list_entry(cached):
-            field_list = FieldList.from_cache(cached["fields"])
+            field_list = FieldList.from_cache(
+                cached["fields"], read_at=cached.get("read_at")
+            )
             if field_list is not None:
                 return field_list, "ok"
-        if await cache.get(f"{cache_key}{self._SCHEMA_NEGATIVE_CACHE_SUFFIX}") is not None:
+        marker = await cache.get(f"{cache_key}{self._SCHEMA_NEGATIVE_CACHE_SUFFIX}")
+        if marker is not None and not self._marker_is_another_tokens_refusal(marker, api_key):
             return None, "unavailable"
         return await self.refresh_field_list(
             base_id=base_id, table_id=table_id, api_key=api_key
         )
+
+    @classmethod
+    def _marker_is_another_tokens_refusal(cls, marker: Any, api_key: str) -> bool:
+        """True only for a marker that records `no_permission` for a token
+        other than `api_key`. A marker without these details (written before
+        they existed) is honoured as before."""
+        if not isinstance(marker, dict) or marker.get("status") != "no_permission":
+            return False
+        marked_by = marker.get("token")
+        return bool(marked_by) and marked_by != cls._token_fingerprint(api_key)
 
     async def refresh_field_list(
         self, *, base_id: str, table_id: str, api_key: str
@@ -1439,12 +1498,12 @@ class AirtableService:
         cache_key = cache.build_key(
             "widget_schema", {"base_id": base_id, "table_id": table_id}
         )
-        table_schema, status = await self._read_table_schema_live(
+        table_schema, status, read_at = await self._read_table_schema_live(
             cache, cache_key, base_id=base_id, table_id=table_id, api_key=api_key
         )
         if table_schema is None:
             return None, status
-        return FieldList.from_schema_fields(table_schema.fields), "ok"
+        return FieldList.from_schema_fields(table_schema.fields, read_at=read_at), "ok"
 
     def _base_lock_retry_delay(self) -> float:
         """One `patient` per-base-lock retry interval: the shared base
