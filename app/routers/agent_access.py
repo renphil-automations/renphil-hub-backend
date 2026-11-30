@@ -6,9 +6,11 @@ import hashlib
 import json
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Annotated
+from typing import Annotated, Callable
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+import anyio
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -276,11 +278,12 @@ def _mcp_session_denied(reason: str, client_kind: str, client_id: str, *, user: 
 _ANOMALY_EXCEEDED = "exceeded"
 
 
-async def _count_external_mcp_call(
-    request: Request,
-    identity: AgentIdentity = Depends(require_agent_identity),
-) -> str | None:
+async def _count_external_mcp_call(sid: str | None, client_id: str | None, email: str) -> str | None:
     """Daily per-(provider, user) tool-call counter (anomaly guard).
+
+    Called only for a call that already passed client admission and the live
+    session check, so refused calls (a switched-off tool or provider, a
+    revoked session) never count towards the limit.
 
     Active only for a provider listed in
     ``MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON`` and only when the Agent
@@ -290,8 +293,6 @@ async def _count_external_mcp_call(
     closed, same posture as the OAuth limiters). Returns ``"exceeded"`` when
     the limit is passed; the endpoint then revokes the family and denies.
     """
-    sid = request.headers.get(hardening.SID_HEADER)
-    client_id = request.query_params.get("client_id")
     if not sid or not client_id:
         return None
     settings = get_settings()
@@ -321,7 +322,7 @@ async def _count_external_mcp_call(
             raise rate_limit.RateLimitStoreUnavailable("rate-limit store not configured")
         key = rate_limit._hash_key(settings)
         environment = rate_limit._digest(key, "issuer:" + str(getattr(settings, "MCP_OAUTH_ISSUER", "") or ""))[:16]
-        user = rate_limit._digest(key, "user:" + identity.email.strip().lower())[:40]
+        user = rate_limit._digest(key, "user:" + email.strip().lower())[:40]
         check = rate_limit.Check(
             key=f"renphil:mcp-oauth:rl:v1:{environment}:mcp-daily:{provider}:{user}:{now:%Y%m%d}",
             limit=limit,
@@ -335,25 +336,58 @@ async def _count_external_mcp_call(
     return None if decision.allowed else _ANOMALY_EXCEEDED
 
 
+def _count_admitted_call(sid: str | None, client_id: str | None, email: str) -> str | None:
+    """Synchronous entry to the anomaly counter for the (threadpool) endpoint.
+
+    Only a provider with a configured daily limit reaches the shared store, so
+    every other call stays free of the store round trip.
+    """
+    if not sid or not client_id:
+        return None
+    settings = get_settings()
+    try:
+        provider = load_approved_clients(settings).provider_for(client_id)
+    except Exception:
+        provider = None
+    if provider is None or hardening.anomaly_limit(settings, provider) is None:
+        return None
+    return anyio.from_thread.run(_count_external_mcp_call, sid, client_id, email)
+
+
 def _require_live_mcp_session(
-    db: Session, *, client_kind: str, client_id: str, email: str, sid: str | None, anomaly: str | None,
+    db: Session, *, client_kind: str, client_id: str, email: str, sid: str | None,
+    count_call: Callable[[], str | None],
 ) -> None:
     """Session (refresh family) checks for external MCP clients.
 
-    * Anomaly: over the daily limit -> revoke this family (``anomaly``),
-      call the notification hook, deny.
     * Live session check (always on while refresh tokens are on, see
       ``hardening.session_live_check_enabled``): the forwarded ``sid`` must
       name a live family of this client and user (one indexed lookup);
       revoked, expired, unknown, malformed or missing -> deny. This endpoint
       knows the caller is an external client from the verified ``client_id``
       the Agent already sends, so a missing ``sid`` fails closed.
+    * Anomaly (after the live check, so only admitted calls count): over the
+      daily limit -> revoke this family (``anomaly``), call the notification
+      hook, deny.
     The Hub Agent's own client is never subject to either check.
     """
     if client_kind not in EXTERNAL_PROVIDERS:
         return
     from app.services.mcp_oauth_service import revoke_session_family, session_is_live
 
+    if hardening.session_live_check_enabled(get_settings()):
+        if sid is None:
+            raise _mcp_session_denied("sid_missing", client_kind, client_id, user=_user_digest(db, email))
+        if not hardening.is_valid_sid(sid):
+            raise _mcp_session_denied("sid_malformed", client_kind, client_id, user=_user_digest(db, email))
+        try:
+            live = session_is_live(db, sid=sid, client_id=client_id, email=email)
+        except Exception:
+            db.rollback()
+            live = False  # fail closed
+        if not live:
+            raise _mcp_session_denied("session_not_live", client_kind, client_id, user=_user_digest(db, email), sid=sid)
+    anomaly = count_call()
     if anomaly == _ANOMALY_EXCEEDED and hardening.is_valid_sid(sid):
         try:
             revoke_session_family(db, sid=sid, client_id=client_id, email=email, reason="anomaly")
@@ -369,19 +403,6 @@ def _require_live_mcp_session(
         )
         hardening.notify_user_of_anomaly(provider=client_kind, subject_digest=user, family_digest=hardening.family_ref(sid))
         raise _mcp_session_denied("anomaly", client_kind, client_id, user=user, sid=sid)
-    if not hardening.session_live_check_enabled(get_settings()):
-        return
-    if sid is None:
-        raise _mcp_session_denied("sid_missing", client_kind, client_id, user=_user_digest(db, email))
-    if not hardening.is_valid_sid(sid):
-        raise _mcp_session_denied("sid_malformed", client_kind, client_id, user=_user_digest(db, email))
-    try:
-        live = session_is_live(db, sid=sid, client_id=client_id, email=email)
-    except Exception:
-        db.rollback()
-        live = False  # fail closed
-    if not live:
-        raise _mcp_session_denied("session_not_live", client_kind, client_id, user=_user_digest(db, email), sid=sid)
 
 
 @router.get("/verified-granted-nodes", include_in_schema=False)
@@ -391,7 +412,6 @@ def get_verified_granted_nodes(
     identity: AgentIdentity = Depends(require_agent_identity),
     db: Session = Depends(get_db_v2),
     mcp_sid: Annotated[str | None, Header(alias=hardening.SID_HEADER)] = None,
-    mcp_anomaly: Annotated[str | None, Depends(_count_external_mcp_call)] = None,
 ) -> dict[str, object]:
     """Private, fail-closed live authorization for Agent and MCP retrieval.
 
@@ -410,8 +430,10 @@ def get_verified_granted_nodes(
     tool_name = tool if isinstance(tool, str) else None  # a direct call passes FastAPI's Query default
     client_kind = _require_mcp_client_admission(db, client_id, tool_name) if client_id is not None else None
     if client_kind is not None:
+        sid = mcp_sid if isinstance(mcp_sid, str) else None  # a direct call passes FastAPI's Header default
         _require_live_mcp_session(
-            db, client_kind=client_kind, client_id=client_id, email=identity.email, sid=mcp_sid, anomaly=mcp_anomaly,
+            db, client_kind=client_kind, client_id=client_id, email=identity.email, sid=sid,
+            count_call=lambda: _count_admitted_call(sid, client_id, identity.email),
         )
     response = _build_verified_live_acl_response(identity, db)
     if client_kind is not None:
