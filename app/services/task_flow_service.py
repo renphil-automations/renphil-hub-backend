@@ -30,8 +30,11 @@ task. A flow on hold puts all its tasks on hold; their status can't change
 while held.
 
 Modes: ``Individual`` (exactly one assignee), ``Shared`` (one flow for every
-assignee), ``Replica`` (one ``Individual``-like flow per assignee). Only an
-``Individual`` flow may change mode.
+assignee), ``Replica`` (one ``Individual``-like flow per assignee). Any mode
+change is allowed, except that a flow becomes ``Individual`` only with a
+single assignee. Shared -> Replica keeps the flow, its tasks and their
+statuses with its earliest kept assignee (every task assigned to them) and
+creates a ``Pending`` Replica flow for each other assignee.
 
 A user can't be assigned a second flow of the same blueprint, in any
 component, while a flow of it already assigned to them isn't Completed or
@@ -1019,12 +1022,14 @@ def update_flow(
     new_mode = flow.mode
     if "mode" in changes:
         new_mode = validate_mode(changes["mode"])
-        if new_mode != flow.mode and flow.mode != MODE_INDIVIDUAL:
-            raise TaskFlowError(
-                422, "Only an Individual flow can change its mode", "INVALID_MODE_TRANSITION"
-            )
 
     current_assignees = flow_assignees(db, [flow.id])[flow.id]
+    if new_mode == MODE_INDIVIDUAL and flow.mode != MODE_INDIVIDUAL and len(current_assignees) != 1:
+        raise TaskFlowError(
+            422,
+            f"A {flow.mode} flow can only become Individual while it has a single assignee",
+            "INVALID_MODE_TRANSITION",
+        )
     wanted = current_assignees
     if "assignees" in changes:
         if changes["assignees"] is None:
@@ -1032,6 +1037,8 @@ def update_flow(
         wanted = dedupe(changes["assignees"])
     replica_users: list[int] = []
     if new_mode == MODE_REPLICA:
+        # The flow stays with its earliest kept assignee; everyone else gets a
+        # new Replica flow.
         kept = [uid for uid in current_assignees if uid in wanted]
         if current_assignees and not kept:
             raise TaskFlowError(
@@ -1039,8 +1046,10 @@ def update_flow(
                 "A Replica flow keeps its own assignee; delete the flow to unassign them",
                 "INVALID_ASSIGNEES",
             )
-        replica_users = [uid for uid in wanted if uid not in current_assignees]
-        wanted = current_assignees
+        replica_users = [*kept[1:], *(uid for uid in wanted if uid not in current_assignees)]
+        wanted = kept[:1]
+    # Shared -> Replica: every task goes to the flow's remaining assignee.
+    reassign_all = flow.mode == MODE_SHARED and new_mode == MODE_REPLICA
     _validate_assignee_count(new_mode, wanted)
     added = [uid for uid in wanted if uid not in current_assignees]
     removed = [uid for uid in current_assignees if uid not in wanted]
@@ -1060,11 +1069,13 @@ def update_flow(
         if new_mode != flow.mode:
             flow.mode = new_mode
             changed = True
-        if added or removed:
+        if added or removed or reassign_all:
             assignees_by_task = task_assignees(db, [t.id for t in tasks])
             for task in tasks:
                 current = assignees_by_task[task.id]
-                if new_mode == MODE_INDIVIDUAL:
+                if reassign_all:
+                    task_wanted = list(wanted)
+                elif new_mode == MODE_INDIVIDUAL:
                     # Swap the single assignee wherever the old one was.
                     task_wanted = [added[0] if uid in removed else uid for uid in current]
                 else:

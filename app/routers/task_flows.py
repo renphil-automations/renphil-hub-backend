@@ -223,7 +223,11 @@ def create_flows(
 Only {_MANAGERS}. Partial update; the flow's status can't be set, it
 follows its tasks:
 
-* `mode`: only an `Individual` flow can change mode.
+* `mode`: any change, but a flow becomes `Individual` only with a single
+  assignee (`INVALID_MODE_TRANSITION`). Task statuses are kept. `Shared` ->
+  `Replica`: the flow stays with its earliest assignee (after the
+  `assignees` change, if any), every task is assigned to them, and each
+  other assignee gets a new Replica flow (all tasks Pending).
 * `assignees` (replaces the list): added users are added to every task,
   removed users are removed from the flow and its tasks. `Individual`: the
   single assignee is swapped on its tasks. `Replica`: the flow keeps its

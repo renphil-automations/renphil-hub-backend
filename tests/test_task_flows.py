@@ -390,9 +390,6 @@ class FlowTests(_DbTestCase):
         [released] = update({"is_on_hold": False})
         self.assertFalse(any(t["is_on_hold"] for t in released["tasks"]))
         with self.assertRaises(svc.TaskFlowError) as ctx:
-            update({"mode": "Individual"})
-        self.assertEqual(ctx.exception.code, "INVALID_MODE_TRANSITION")
-        with self.assertRaises(svc.TaskFlowError) as ctx:
             svc.update_flow(self.db, flow["id"], caller_id=self.bob.id, is_admin=False,
                             can_edit_component=NO_EDIT, changes={"is_on_hold": True})
         self.assertEqual(ctx.exception.status_code, 403)
@@ -405,6 +402,53 @@ class FlowTests(_DbTestCase):
                                 changes={"mode": "Replica", "assignees": [self.alice.id, self.bob.id]})
         self.assertEqual(len(flows), 2)
         self.assertEqual([a["id"] for a in flows[1]["assignees"]], [self.bob.id])
+
+    def _update(self, flow_id, changes):
+        return svc.update_flow(self.db, flow_id, caller_id=self.owner.id, is_admin=False,
+                               can_edit_component=NO_EDIT, changes=changes)
+
+    def test_mode_transitions_keep_statuses(self):
+        bp_id, _ = self._blueprint()
+        [flow] = self._flow(bp_id, mode="Replica")
+        self._set_status(self._task_by_title(flow, "A")["id"], "In Progress")
+        for mode in ("Individual", "Shared", "Individual", "Replica", "Shared"):
+            [updated] = self._update(flow["id"], {"mode": mode})
+            self.assertEqual((updated["mode"], updated["status"]), (mode, "In Progress"))
+            self.assertEqual(self._task_by_title(updated, "A")["status"], "In Progress")
+        [shared] = self._update(flow["id"], {"assignees": [self.alice.id, self.bob.id]})
+        with self.assertRaises(svc.TaskFlowError) as ctx:
+            self._update(flow["id"], {"mode": "Individual"})
+        self.assertEqual(ctx.exception.code, "INVALID_MODE_TRANSITION")
+        with self.assertRaises(svc.TaskFlowError) as ctx:  # one assignee left after the change isn't enough
+            self._update(flow["id"], {"mode": "Individual", "assignees": [self.alice.id]})
+        self.assertEqual(ctx.exception.code, "INVALID_MODE_TRANSITION")
+
+    def test_shared_to_replica(self):
+        bp_id, ids = self._blueprint()
+        [flow] = self._flow(bp_id, mode="Shared", assignee_ids=[self.alice.id, self.bob.id])
+        a, b = (self._task_by_title(flow, t)["id"] for t in "AB")
+        for task_id, assignees in ((a, [self.bob.id]), (b, [])):
+            svc.update_flow_task(self.db, task_id, caller_id=self.owner.id, is_admin=False,
+                                 can_edit_component=NO_EDIT, changes={"assignees": assignees})
+        self._set_status(a, "In Progress")
+        kept, replica = self._update(flow["id"], {"mode": "Replica"})
+        self.assertEqual((kept["id"], kept["mode"], kept["status"]), (flow["id"], "Replica", "In Progress"))
+        self.assertEqual([u["id"] for u in kept["assignees"]], [self.alice.id])
+        self.assertTrue(all([u["id"] for u in t["assignees"]] == [self.alice.id] for t in kept["tasks"]))
+        self.assertEqual(self._task_by_title(kept, "A")["status"], "In Progress")
+        self.assertEqual((replica["mode"], replica["status"]), ("Replica", "Pending"))
+        self.assertEqual([u["id"] for u in replica["assignees"]], [self.bob.id])
+        self.assertTrue(all(t["status"] == "Pending" for t in replica["tasks"]))
+
+    def test_shared_to_replica_with_assignees(self):
+        bp_id, _ = self._blueprint()
+        [flow] = self._flow(bp_id, mode="Shared", assignee_ids=[self.alice.id, self.bob.id])
+        flows = self._update(flow["id"], {"mode": "Replica", "assignees": [self.owner.id, self.bob.id]})
+        self.assertEqual([[u["id"] for u in f["assignees"]] for f in flows], [[self.bob.id], [self.owner.id]])
+        self.assertEqual(flows[0]["id"], flow["id"])
+        with self.assertRaises(svc.TaskFlowError) as ctx:
+            self._update(flow["id"], {"assignees": [self.alice.id]})  # a Replica flow keeps its assignee
+        self.assertEqual(ctx.exception.code, "INVALID_ASSIGNEES")
 
     def test_task_assignee_change_in_shared_joins_flow(self):
         bp_id, _ = self._blueprint()
