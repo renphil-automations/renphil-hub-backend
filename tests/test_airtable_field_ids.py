@@ -1249,6 +1249,52 @@ class FieldListCacheServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((s1, s2, s3), ("ok", "ok", "ok"))
         self.assertEqual(len(calls), 2, "cache-first, then one forced live read")
 
+    async def test_sync_read_without_a_record_reads_live_once_per_failure(self) -> None:
+        # A widget whose token can't read the schema never gets a
+        # `fieldNames` record, so every config PUT asks for a fresh read.
+        # Without the marker check that was one live call per widget per Save.
+        for code, first in ((403, "no_permission"), (500, "failed")):
+            with self.subTest(code=code):
+                settings, cache, _api, cache_patch = self._patched([])
+                calls: list = []
+                with cache_patch, mock.patch(
+                    "app.services.airtable_service.Api",
+                    _schema_api(error=_http_error(code), calls=calls),
+                ):
+                    service = AirtableService(settings)
+                    statuses = [
+                        (await service.read_field_list_for_sync(**IDS, fresh=True))[1]
+                        for _ in range(4)
+                    ]
+                    self.assertEqual(statuses, [first] + ["unavailable"] * 3)
+                    self.assertEqual(len(calls), 1)
+                    # A token this request saved is read live all the same.
+                    _, status = await service.read_field_list_for_sync(
+                        **IDS, fresh=True, token_changed=True
+                    )
+                    self.assertEqual(status, first)
+                    self.assertEqual(len(calls), 2)
+
+    async def test_sync_read_without_a_record_ignores_another_tokens_refusal(self) -> None:
+        settings, cache, _api, cache_patch = self._patched([])
+        with cache_patch:
+            with mock.patch("app.services.airtable_service.Api", _schema_api(error=_http_error(403))):
+                service = AirtableService(settings)
+                await service.read_field_list_for_sync(
+                    **{**IDS, "api_key": "pat-no-schema"}, fresh=True
+                )
+            calls: list = []
+            with mock.patch("app.services.airtable_service.Api", _schema_api(SCHEMA, calls=calls)):
+                fl, status = await service.read_field_list_for_sync(
+                    **{**IDS, "api_key": "pat-good"}, fresh=True
+                )
+                # Never the shared cache for a token that has no record yet.
+                await service.read_field_list_for_sync(
+                    **{**IDS, "api_key": "pat-other"}, fresh=True
+                )
+        self.assertEqual(status, "ok")
+        self.assertEqual(len(calls), 2)
+
     async def test_read_field_list_for_sync_makes_no_call_with_the_cache_disabled(self) -> None:
         settings, cache, _api, cache_patch = self._patched([], cache_enabled=False)
 

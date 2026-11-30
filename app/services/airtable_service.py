@@ -1488,36 +1488,72 @@ class AirtableService:
             )
             if field_list is not None:
                 return field_list, "ok"
-        fingerprint = self._token_fingerprint(api_key)
-        if fingerprint and await cache.get(
-            self._schema_refusal_key(cache_key, fingerprint)
-        ) is not None:
-            return None, "unavailable"
-        marker = await cache.get(f"{cache_key}{self._SCHEMA_NEGATIVE_CACHE_SUFFIX}")
-        if marker is not None and not self._marker_is_a_refusal(marker):
+        if await self._schema_read_recently_failed(cache, cache_key, api_key):
             return None, "unavailable"
         return await self.refresh_field_list(
             base_id=base_id, table_id=table_id, api_key=api_key
         )
 
+    async def _schema_read_recently_failed(
+        self, cache: CacheService, cache_key: str, api_key: str
+    ) -> bool:
+        """Did a recent schema read fail in a way that concerns THIS token:
+        its own refusal (the per-token marker), or a `failed` read of the
+        table (the shared marker: rate limit, network, 5xx, or a marker
+        written before it carried details)? Another token's refusal doesn't
+        count."""
+        fingerprint = self._token_fingerprint(api_key)
+        if fingerprint and await cache.get(
+            self._schema_refusal_key(cache_key, fingerprint)
+        ) is not None:
+            return True
+        marker = await cache.get(f"{cache_key}{self._SCHEMA_NEGATIVE_CACHE_SUFFIX}")
+        return marker is not None and not self._marker_is_a_refusal(marker)
+
     async def read_field_list_for_sync(
-        self, *, base_id: str, table_id: str, api_key: str, fresh: bool
+        self,
+        *,
+        base_id: str,
+        table_id: str,
+        api_key: str,
+        fresh: bool,
+        token_changed: bool = False,
     ) -> tuple[FieldList | None, str]:
         """The field list for a per-request `sync_field_ids` trigger (the
-        config save, FI-2; a background read, FI-3): `refresh_field_list`
-        when `fresh` (this token has not been checked yet), else
-        `get_field_list`. With the cache disabled it makes no Airtable call
-        at all (`cache_disabled`), like `get_field_list`: every Save PUTs
-        the config of every Airtable widget on the canvas, so a live schema
-        read each time would multiply on exactly the degraded path. The job
-        (FI-5) refreshes on its own schedule instead."""
-        if not get_cache_service().enabled:
+        config save, FI-2; a background read, FI-3).
+
+        * not `fresh` (the widget has a `fieldNames` record): `get_field_list`,
+          cache-first;
+        * `fresh` (no record yet: this token has not been checked): one live
+          read with this token, never the shared cache (another token's list
+          proves nothing about this one, §4.2), UNLESS a recent read already
+          failed for this token or this table (`unavailable`, no call). Every
+          Save PUTs the config of every Airtable widget on the canvas, and a
+          widget whose token lacks the permission never gets a record, so
+          without this it would read live on every Save;
+        * `token_changed` (this request saved a new token): one live read
+          whatever the markers say, since the editor has just acted on it.
+
+        With the cache disabled it makes no Airtable call at all
+        (`cache_disabled`), like `get_field_list`: a live schema read per PUT
+        would multiply on exactly the degraded path. The job (FI-5)
+        refreshes on its own schedule instead."""
+        cache = get_cache_service()
+        if not cache.enabled:
             return None, "cache_disabled"
-        if fresh:
-            return await self.refresh_field_list(
+        if not fresh and not token_changed:
+            return await self.get_field_list(
                 base_id=base_id, table_id=table_id, api_key=api_key
             )
-        return await self.get_field_list(base_id=base_id, table_id=table_id, api_key=api_key)
+        if not token_changed:
+            cache_key = cache.build_key(
+                "widget_schema", {"base_id": base_id, "table_id": table_id}
+            )
+            if await self._schema_read_recently_failed(cache, cache_key, api_key):
+                return None, "unavailable"
+        return await self.refresh_field_list(
+            base_id=base_id, table_id=table_id, api_key=api_key
+        )
 
     @staticmethod
     def _marker_is_a_refusal(marker: Any) -> bool:

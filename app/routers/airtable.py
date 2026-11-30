@@ -590,8 +590,9 @@ def _sync_field_ids_after_config_save(
     current, after the config update has committed. The caller holds the
     edit lock, so the lock rule lets it run (`SyncTrigger.CONFIG_SAVE`).
 
-    The field list is read with the widget's own token: live when the
-    widget has no `fieldNames` yet or this request changed the token, else
+    The field list is read with the widget's own token: live when this
+    request changed the token; live when the widget has no `fieldNames` yet,
+    unless a recent read already failed for this token or table; else
     cache-first (every Save PUTs the config of every Airtable widget on the
     canvas, so a live read each time would cost one schema call per widget
     per Save), and never while the cache is disabled
@@ -611,6 +612,9 @@ def _sync_field_ids_after_config_save(
             functools.partial(
                 airtable_service.read_field_list_for_sync,
                 base_id=base_id, table_id=table_id, api_key=api_key, fresh=fresh,
+                # Only a token this request saved is read live past a recent
+                # failure; a widget that merely has no record yet is not.
+                token_changed=force_fresh,
             )
         )
 
