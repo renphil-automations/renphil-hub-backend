@@ -667,6 +667,37 @@ class CanvasSaveTranslationTests(_CanvasFixture):
             self._save(incoming)
         self.assertEqual(self._stored()["selectedColumns"], ["Name", "Status"])
 
+    def test_a_draft_moving_to_another_table_is_not_translated(self) -> None:
+        # The names in a draft that points at another base or table belong
+        # to the NEW table: through the old table's `fieldNames` a "Status"
+        # picked there would become the old table's ID and show as deleted.
+        self._set_stored(converted_data())
+        other_table = "https://airtable.com/appFAKE00000000AA/tblOTHER0000000BB"
+        other_base = "https://airtable.com/appOTHER0000000AA/tblFAKE00000000BB"
+        draft = {**table_data(), "selectedColumns": ["Status", "Brand New"]}
+        draft.pop("pat")
+        for url in (other_table, other_base, ""):
+            for conversion in (CONVERSION_ON, CONVERSION_OFF):
+                with self.subTest(url=url, conversion=conversion), mock.patch.dict(os.environ, conversion):
+                    self._save({**draft, "sourceUrl": url})
+                    out = self._stored()
+                    self.assertEqual(out["selectedColumns"], ["Status", "Brand New"])
+                    self.assertEqual(out["defaultSort"]["field"], "Amount")
+                    # The draft's URL is only read, never stored from here.
+                    self.assertEqual(out["sourceUrl"], URL)
+                    self.assertEqual(out[FIELD_NAMES_KEY], converted_data()[FIELD_NAMES_KEY])
+
+    def test_a_draft_on_the_same_table_or_without_a_url_is_translated(self) -> None:
+        other_view = "https://airtable.com/appFAKE00000000AA/tblFAKE00000000BB/viwOTHER0000000CC"
+        draft = table_data()
+        draft.pop("pat")
+        without_url = {k: v for k, v in draft.items() if k != "sourceUrl"}
+        for incoming in (draft, {**draft, "sourceUrl": other_view}, without_url):
+            with self.subTest(url=incoming.get("sourceUrl")), mock.patch.dict(os.environ, CONVERSION_ON):
+                self._set_stored(converted_data())
+                self._save(incoming)
+                self.assertEqual(self._stored()["selectedColumns"], [NAME, STATUS])
+
     def test_bundle_field_names(self) -> None:
         self.assertIsNone(get_airtable_component_bundle(self.db, self.LINK).field_names)
         self._set_stored(converted_data())
@@ -805,6 +836,94 @@ class ConfigRouteTests(_CanvasFixture):
         self.assertEqual(self.reader.await_args.kwargs["api_key"], "patNEW.token")
         self._put({"pat": "patNEW.token"})  # the same token again
         self.assertEqual(self.reader.await_args.kwargs["fresh"], False)
+
+    def test_only_a_changed_token_is_read_past_a_recent_failure(self) -> None:
+        self._put({"personalizeEnabled": True})  # no record yet: fresh
+        self.assertEqual(self.reader.await_args.kwargs["fresh"], True)
+        self.assertEqual(self.reader.await_args.kwargs["token_changed"], False)
+        self._put({"pat": "patNEW.token"})
+        self.assertEqual(self.reader.await_args.kwargs["token_changed"], True)
+
+    def test_a_put_of_names_keeps_the_saved_ids(self) -> None:
+        # A copy older than the conversion resends the two columns by NAME.
+        # "Email" was renamed "Work Email" and a NEW field took the old name:
+        # the email filter must stay on the original field (F6).
+        new_email = fid("NewEmail")
+        stored = converted_data(programFilterEnabled=True, programFilterColumn=STATUS)
+        stored[FIELD_NAMES_KEY][EMAIL] = ["Work Email", "Email"]
+        self.reader.return_value = (
+            field_list(
+                (NAME, "Name"), (STATUS, "Status"), (AMOUNT, "Amount"),
+                (EMAIL, "Work Email"), (new_email, "Email"),
+            ),
+            "ok",
+        )
+        for conversion in (CONVERSION_ON, CONVERSION_OFF):
+            with self.subTest(conversion=conversion), mock.patch.dict(os.environ, conversion):
+                self._set_stored(stored)
+                resp = self._put({"personalizeColumn": " Email ", "programFilterColumn": "Status"})
+                self.assertEqual(resp.status_code, 200, resp.text)
+                out = self._stored()
+                self.assertEqual(out["personalizeColumn"], EMAIL)
+                self.assertEqual(out["programFilterColumn"], STATUS)
+                self.assertEqual(resp.json()["personalizeColumn"], EMAIL)
+
+    def test_a_put_of_an_unknown_name_or_an_id_is_stored_as_sent(self) -> None:
+        self._set_stored(converted_data())
+        self.reader.return_value = (None, "failed")
+        with mock.patch.dict(os.environ, CONVERSION_ON):
+            self._put({"personalizeColumn": "Brand New"})
+            self.assertEqual(self._stored()["personalizeColumn"], "Brand New")
+            self._put({"personalizeColumn": AMOUNT})
+            self.assertEqual(self._stored()["personalizeColumn"], AMOUNT)
+            self._put({"personalizeColumn": None})
+            self.assertIsNone(self._stored()["personalizeColumn"])
+
+    def test_setting_off_a_put_of_names_creates_no_id(self) -> None:
+        # A widget still holding names keeps names while the setting is off.
+        self._set_stored(table_data(**{FIELD_NAMES_KEY: converted_data()[FIELD_NAMES_KEY]}))
+        with mock.patch.dict(os.environ, CONVERSION_OFF):
+            self._put({"personalizeColumn": "Email"})
+        self.assertEqual(self._stored()["personalizeColumn"], "Email")
+
+    def test_a_put_of_names_with_a_table_change_is_not_translated(self) -> None:
+        self._set_stored(converted_data())
+        self.reader.return_value = (None, "failed")
+        with mock.patch.dict(os.environ, CONVERSION_ON):
+            self._put({
+                "sourceUrl": "https://airtable.com/appFAKE00000000AA/tblOTHER0000000BB",
+                "personalizeColumn": "Email",
+            })
+        self.assertEqual(self._stored()["personalizeColumn"], "Email")
+
+    def test_a_new_token_drops_the_record_of_a_widget_holding_names(self) -> None:
+        # The sync gets no answer (cache off, rate limit): the old token's
+        # record must not stand for a token that has read nothing.
+        names = table_data(**{FIELD_NAMES_KEY: converted_data()[FIELD_NAMES_KEY]})
+        self.reader.return_value = (None, "failed")
+        with mock.patch.dict(os.environ, CONVERSION_OFF):
+            self._set_stored(names)
+            self._put({"pat": "patTOKEN.secret", "personalizeEnabled": True})  # the same token
+            self.assertIn(FIELD_NAMES_KEY, self._stored())
+            self._put({"pat": ""})  # "leave the token alone"
+            self.assertIn(FIELD_NAMES_KEY, self._stored())
+            self._put({"pat": "patNEW.token"})
+            self.assertNotIn(FIELD_NAMES_KEY, self._stored())
+            self._set_stored(names)
+            self._put({"pat": None})  # cleared
+            self.assertNotIn(FIELD_NAMES_KEY, self._stored())
+
+    def test_a_new_token_keeps_the_names_of_a_widget_holding_ids(self) -> None:
+        self._set_stored(converted_data())
+        self.reader.return_value = (None, "failed")
+        self._put({"pat": "patNEW.token"})
+        self.assertEqual(self._stored()[FIELD_NAMES_KEY], converted_data()[FIELD_NAMES_KEY])
+
+    def test_a_new_token_that_can_read_gets_its_record_back(self) -> None:
+        self._set_stored(table_data(**{FIELD_NAMES_KEY: converted_data()[FIELD_NAMES_KEY]}))
+        with mock.patch.dict(os.environ, CONVERSION_OFF):
+            self._put({"pat": "patNEW.token"})
+        self.assertEqual(self._stored()[FIELD_NAMES_KEY], converted_data()[FIELD_NAMES_KEY])
 
     def test_a_failed_sync_never_fails_the_save(self) -> None:
         self.reader.side_effect = RuntimeError("boom")

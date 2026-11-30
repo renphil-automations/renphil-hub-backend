@@ -710,7 +710,40 @@ def _apply_airtable_protection(
         for key, value in incoming.items()
         if key not in AIRTABLE_PROTECTED_DATA_FIELDS
     }
-    return _translate_incoming_field_names(stored, {**unprotected, **protected})
+    merged = {**unprotected, **protected}
+    # The draft's `sourceUrl` is untrusted and never stored from here (it is
+    # protected, see above); it is only read to see that the editor is moving
+    # the widget to another base or table. The names in such a draft belong
+    # to the NEW table, so they must not be translated through the OLD
+    # table's `fieldNames` (a "Status" picked on the new table would become
+    # the old table's ID and show as deleted). They stay names; the config
+    # PUT that follows changes the table and its sync resolves them there.
+    # The worst a forged value can do is leave a name a name, which any
+    # canvas save may store anyway. A draft without the key translates as
+    # usual. The frontend must keep sending `sourceUrl` in the canvas body
+    # for this to work (FI-6).
+    if "sourceUrl" in incoming and airtable_table_of(
+        incoming.get("sourceUrl")
+    ) != airtable_table_of(stored.get("sourceUrl")):
+        return merged
+    return _translate_incoming_field_names(stored, merged)
+
+
+def _translate_config_field(data: dict[str, Any], key: str, value: str | None) -> str | None:
+    """F12 for the two field settings the config PUT writes
+    (`personalizeColumn`, `programFilterColumn`): a NAME arriving from a copy
+    older than the widget's conversion (an old tab, a variant or sub-tab
+    baseline) is stored as the field's ID, through the stored `fieldNames`,
+    with the canvas save's rules (`_translate_incoming_field_names`).
+    Otherwise the name would overwrite the saved ID and the next sync would
+    re-resolve it by whoever holds that name NOW: after a rename and a new
+    field of the old name, the email filter would move to the wrong field
+    (F6). `data` is the stored blob as this update has it so far: after a
+    table change its `fieldNames` is already gone, so nothing is translated
+    (the name belongs to the new table)."""
+    if not value:
+        return value
+    return _translate_incoming_field_names(data, {key: value}).get(key)
 
 
 def _translate_incoming_field_names(
@@ -1436,14 +1469,45 @@ def update_airtable_component_config(
         if personalize_enabled is not _UNSET:
             data["personalizeEnabled"] = bool(personalize_enabled)
 
-        if personalize_column is not _UNSET:
-            data["personalizeColumn"] = (personalize_column or "").strip() or None
+        # Both columns are translated against the blob BEFORE either is
+        # written, so each sees the IDs the stored settings hold.
+        new_personalize_column = (
+            _translate_config_field(
+                data, "personalizeColumn", (personalize_column or "").strip() or None
+            )
+            if personalize_column is not _UNSET
+            else _UNSET
+        )
+        new_program_filter_column = (
+            _translate_config_field(
+                data, "programFilterColumn", (program_filter_column or "").strip() or None
+            )
+            if program_filter_column is not _UNSET
+            else _UNSET
+        )
+
+        if new_personalize_column is not _UNSET:
+            data["personalizeColumn"] = new_personalize_column
 
         if program_filter_enabled is not _UNSET:
             data["programFilterEnabled"] = bool(program_filter_enabled)
 
-        if program_filter_column is not _UNSET:
-            data["programFilterColumn"] = (program_filter_column or "").strip() or None
+        if new_program_filter_column is not _UNSET:
+            data["programFilterColumn"] = new_program_filter_column
+
+        # `fieldNames` is the record that THIS widget's token read the field
+        # list (plan_airtable_field_ids §4.2). A token that is replaced or
+        # cleared has read nothing yet, so the record goes with the old one
+        # and the config-save sync writes it again once the new token has
+        # read the list. Without this, a sync that gets no answer (cache
+        # off, rate limit) would leave the old token's record standing. A
+        # widget holding IDs keeps it: it can't go back to names, and these
+        # are its last known labels (§4.3).
+        token_replaced = pat is not _UNSET and (
+            pat is None or (str(pat).strip() and str(pat).strip() != data.get("pat"))
+        )
+        if token_replaced and not field_ids.holds_field_ids(data):
+            data.pop(field_ids.FIELD_NAMES_KEY, None)
 
         if pat is not _UNSET:
             if pat is None:
