@@ -510,6 +510,15 @@ class AirtableComponentConfigResponse(BaseModel):
         description="ISO-8601 timestamp of the last PAT change, if any.",
     )
     access_control: dict[str, Any] | None = None
+    field_names: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Read-only. Field ID → current name for every field the stored "
+            "settings reference (plan_airtable_field_ids F1, §5), so the panel "
+            "can label saved IDs without a preview. Never the older names. Empty "
+            "until the server has read this widget's field list."
+        ),
+    )
     search_updates: list[dict[str, Any]] = Field(default_factory=list)
 
 
@@ -524,6 +533,11 @@ class AirtableComponentConfigUpdate(BaseModel):
     `pat` is three-way: omit it (or send `""`) to preserve the stored token,
     send a non-empty string to replace it, or send an explicit `null` to
     clear it.
+
+    `personalizeColumn` / `programFilterColumn` hold a field name or, once
+    the widget saves by ID (plan_airtable_field_ids F9), a field ID; both are
+    plain strings here. `fieldNames` (server-only) and `field_names`
+    (read-only) are not accepted: `extra="forbid"` rejects them with a 422.
     """
 
     model_config = ConfigDict(extra="forbid")

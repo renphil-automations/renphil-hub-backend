@@ -509,6 +509,17 @@ class Settings(BaseSettings):
     # sharing one marker between both paths.
     AIRTABLE_CACHE_REFRESH_NEGATIVE_TTL_SECONDS: int = 900
 
+    # ── Airtable field IDs (plan_airtable_field_ids_2026-11-26.md F15) ──
+    # While on, the server converts a widget's saved field NAMES to field
+    # IDs (`sync_field_ids`) and the canvas save translates names from old
+    # tabs to any ID `fieldNames` knows. OFF by default and kept off until
+    # the frontend that understands IDs is deployed (§6, deploy order): the
+    # old frontend would show `fldXXX`. Off, nothing is converted, but
+    # `fieldNames` is still kept current. Turning it off again stops new
+    # conversions; it does not turn IDs back into names (F16: the reverse
+    # script, FI-5). Read where used, never captured at import.
+    AIRTABLE_FIELD_ID_CONVERSION: bool = False
+
     # ── Airtable widget lock-contention retry (no-live-fallback callers) ──
     # Metric/Chart widgets have no live fallback: a base-lock loss to a
     # sibling widget on the same base used to return `available=false` on the

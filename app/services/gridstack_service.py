@@ -45,6 +45,7 @@ from app.services.access_visibility_service import (
 from app.services.tab_service import DEFAULT_ACCESS_CONTROL
 from app.services.content_link_registry import mark_component_links_deleted, sync_component_links
 from app.services.task_manager_service import assert_no_linked_tasks
+from app.helpers import airtable_field_ids as field_ids
 
 
 # ---------------------------------------------------------
@@ -146,6 +147,14 @@ AIRTABLE_PROTECTED_DATA_FIELDS = (
     # which rows a viewer sees, so the canvas save must never write it.
     "programFilterEnabled",
     "programFilterColumn",
+    # Field IDs (plan_airtable_field_ids_2026-11-26.md F1): `{fldId: [current
+    # name, older names...]}`, written ONLY by the server (`sync_field_ids`,
+    # airtable_field_id_sync.py). It is the record that this widget's own
+    # token read the field list (§4.2) and the translation table for names
+    # arriving from old tabs (F12), so the browser must never write it. It is
+    # not in the client-facing data either (`_sanitised_component_data`): the
+    # config GET shows its current names as `field_names`.
+    "fieldNames",
 )
 
 # D9 (plan_airtable_program_filter_2026-11-25.md §4.1): the program filter can
@@ -631,6 +640,11 @@ def _sanitised_component_data(
     pat = raw.get("pat")
     data = {k: v for k, v in raw.items() if k not in AIRTABLE_COMPUTED_DATA_FIELDS}
     data.pop("pat", None)
+    # Server-only (plan_airtable_field_ids_2026-11-26.md F1, §5): the
+    # browser never sees the older names, and a key it can't write must not
+    # sit in its copy of the canvas either (it would round-trip on every
+    # save). The current names reach it as `field_names` on the config GET.
+    data.pop(field_ids.FIELD_NAMES_KEY, None)
     data["hasPat"] = bool(isinstance(pat, str) and pat.strip())
     return data
 
@@ -696,7 +710,37 @@ def _apply_airtable_protection(
         for key, value in incoming.items()
         if key not in AIRTABLE_PROTECTED_DATA_FIELDS
     }
-    return {**unprotected, **protected}
+    return _translate_incoming_field_names(stored, {**unprotected, **protected})
+
+
+def _translate_incoming_field_names(
+    stored: dict[str, Any], data: dict[str, Any]
+) -> dict[str, Any]:
+    """F12 (plan_airtable_field_ids_2026-11-26.md §4.5, "Old tabs"): names
+    arriving in a save are stored as field IDs, through the STORED
+    `fieldNames` (current and older names), with no Airtable call and no
+    query. The canvas save sends every widget of the canvas from the
+    browser's copy, so a tab opened before the widget was converted would
+    otherwise put names back, change `_component_persistence_signature` and
+    make the Agent re-index on each save.
+
+    A name `fieldNames` doesn't know stays a name (the next server pass
+    converts it). While `AIRTABLE_FIELD_ID_CONVERSION` is off, a name is
+    translated only to an ID the stored settings already hold, so the save
+    never creates an ID the server had not saved (F15: no ID anywhere while
+    the setting is off). Read here, not at import (`get_settings()` is not
+    cached)."""
+    field_names = stored.get(field_ids.FIELD_NAMES_KEY)
+    if not field_names:
+        return data
+    if get_settings().AIRTABLE_FIELD_ID_CONVERSION:
+        allowed = None
+    else:
+        allowed = field_ids.referenced_field_ids(stored)
+        if not allowed:
+            return data
+    translated, _ = field_ids.translate_names(data, field_names, allowed_ids=allowed)
+    return translated
 
 
 def _pat_hint(pat: Any) -> str | None:
@@ -1138,6 +1182,11 @@ def _airtable_config_view(
         "patHint": _pat_hint(pat),
         "patUpdatedAt": raw.get("patUpdatedAt"),
         "access_control": component.access_control,
+        # plan_airtable_field_ids_2026-11-26.md §5, recommendation h: field ID
+        # → current name, so the panel has labels while the preview loads or
+        # fails. Read-only (the config PUT's body forbids it), never the
+        # older names.
+        "field_names": field_ids.current_field_names(raw.get(field_ids.FIELD_NAMES_KEY)),
     }
 
 
@@ -1224,6 +1273,13 @@ class AirtableComponentBundle:
     widget_type: str
     #: The component ROW's own `.id` — the access-control node's node_id.
     component_id: int
+    #: The stored `fieldNames` (plan_airtable_field_ids F1), cleaned:
+    #: `{fldId: [current name, older names...]}`, or None when the server
+    #: has no record that this widget's own token read the field list
+    #: (§4.2's token rule: such a widget holding names stays on the
+    #: name-only path). Not secret, but server-only (the client-facing
+    #: `data` leaves it out), so the read paths (FI-3) take it from here.
+    field_names: dict[str, list[str]] | None = None
 
 
 def get_airtable_component_bundle(
@@ -1259,7 +1315,31 @@ def get_airtable_component_bundle(
         data=_sanitised_component_data(component, raw),
         widget_type=component.type,
         component_id=component.id,
+        field_names=(
+            field_ids.clean_field_names(raw[field_ids.FIELD_NAMES_KEY])
+            if isinstance(raw.get(field_ids.FIELD_NAMES_KEY), dict)
+            else None
+        ),
     )
+
+
+_AIRTABLE_BASE_RE = re.compile(r"app[A-Za-z0-9]{14,}")
+_AIRTABLE_TABLE_RE = re.compile(r"tbl[A-Za-z0-9]{14,}")
+
+
+def airtable_table_of(url: Any) -> tuple[str, str] | None:
+    """`(base_id, table_id)` of an Airtable share URL, None when it has no
+    base and table. The same matching as
+    `AirtableService._parse_airtable_share_url` (not imported:
+    airtable_service imports this module, so the reverse import would be
+    circular), so a URL that one parses this one parses the same way. Compared instead of the URL string, so a view
+    change or a reformatted URL is not a table change."""
+    text = url if isinstance(url, str) else ""
+    base = _AIRTABLE_BASE_RE.search(text)
+    table = _AIRTABLE_TABLE_RE.search(text)
+    if not base or not table:
+        return None
+    return base.group(0), table.group(0)
 
 
 def update_airtable_component_config(
@@ -1342,7 +1422,16 @@ def update_airtable_component_config(
                 raise ValueError(PROGRAM_FILTER_FIELD_REQUIRED_MESSAGE)
 
         if source_url is not _UNSET:
-            data["sourceUrl"] = (source_url or "").strip()
+            new_url = (source_url or "").strip()
+            # Field IDs belong to one table (plan_airtable_field_ids F11, owner
+            # 2026-11-30): on a move to another base or table the old table's
+            # names are dropped; the panel resets the field settings itself
+            # (FI-6) and the config-save sync rebuilds `fieldNames` from the
+            # new table. No schema read and no rejection here. A view change
+            # on the same table changes nothing.
+            if airtable_table_of(data.get("sourceUrl")) != airtable_table_of(new_url):
+                data.pop(field_ids.FIELD_NAMES_KEY, None)
+            data["sourceUrl"] = new_url
 
         if personalize_enabled is not _UNSET:
             data["personalizeEnabled"] = bool(personalize_enabled)

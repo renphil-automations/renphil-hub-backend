@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import hashlib
 import json
 import hmac
@@ -26,6 +27,7 @@ from email.utils import parseaddr
 from typing import Any
 from urllib.parse import parse_qs
 
+import anyio
 from sqlalchemy.orm import Session
 
 from fastapi import (
@@ -189,9 +191,11 @@ from app.services.gridstack_service import (
     _require_live_session,
     get_airtable_component_bundle,
     get_airtable_component_config,
+    get_airtable_pat_for_component,
     list_airtable_component_links,
     update_airtable_component_config,
 )
+from app.services.airtable_field_id_sync import SyncTrigger, sync_field_ids
 from app.services.rbac_graph_service import RbacClosures
 from app.services import user_db_service
 
@@ -531,6 +535,11 @@ def update_airtable_component_config_endpoint(
             db, link, body, provided,
             access=access, session=session, airtable_service=airtable_service,
         )
+        # A new token hasn't read the field list yet: the field-ID sync
+        # below must read it live with that token, not trust the cache.
+        token_changed = False
+        if "pat" in provided and (body.pat or "").strip():
+            token_changed = body.pat.strip() != (get_airtable_pat_for_component(db, link) or "")
         config = update_airtable_component_config(db, link, access=access, session=session, **updates)
     except AccessDeniedError as exc:
         raise access_denied_to_http_exception(exc)
@@ -551,6 +560,10 @@ def update_airtable_component_config_endpoint(
             detail="Airtable component not found",
         )
 
+    config = _sync_field_ids_after_config_save(
+        db, link, config, airtable_service=airtable_service, force_fresh=token_changed
+    )
+
     # Warm-on-save: an admin just changed the fields that decide the row
     # cache's fingerprint (sourceUrl / personalize settings), so the OLD
     # cached entry (if any) no longer matches what a viewer would build.
@@ -561,6 +574,64 @@ def update_airtable_component_config_endpoint(
     background_tasks.add_task(_warm_after_config_save, link)
 
     return config
+
+
+def _sync_field_ids_after_config_save(
+    db: Session,
+    link: str,
+    config: dict[str, Any],
+    *,
+    airtable_service: AirtableService,
+    force_fresh: bool,
+) -> dict[str, Any]:
+    """The config-save trigger of `sync_field_ids`
+    (plan_airtable_field_ids_2026-11-26.md §4.5, FI-2): converts the widget
+    while `AIRTABLE_FIELD_ID_CONVERSION` is on and keeps `fieldNames`
+    current, after the config update has committed. The caller holds the
+    edit lock, so the lock rule lets it run (`SyncTrigger.CONFIG_SAVE`).
+
+    The field list is read with the widget's own token: live when the
+    widget has no `fieldNames` yet or this request changed the token, else
+    cache-first (every Save PUTs the config of every Airtable widget on the
+    canvas, so a live read each time would cost one schema call per widget
+    per Save), and never while the cache is disabled
+    (`read_field_list_for_sync`). This runs in the threadpool (a sync
+    endpoint), so the async read goes back to the event loop with
+    `anyio.from_thread.run`.
+
+    Best effort: the settings are already saved, so a failure here is
+    logged and the save still succeeds. Returns the config as stored after
+    the sync (the PUT's response and the frontend's re-read then agree),
+    with the update's receipts. The update's own `upsert` receipt already
+    tells the Agent to re-index this widget, so no server push here.
+    """
+
+    def _read(base_id: str, table_id: str, api_key: str, fresh: bool):
+        return anyio.from_thread.run(
+            functools.partial(
+                airtable_service.read_field_list_for_sync,
+                base_id=base_id, table_id=table_id, api_key=api_key, fresh=fresh,
+            )
+        )
+
+    try:
+        result = sync_field_ids(
+            db,
+            link,
+            trigger=SyncTrigger.CONFIG_SAVE,
+            read_field_list=_read,
+            force_fresh=force_fresh,
+        )
+    except Exception:
+        logger.exception("Field ID sync after a config save failed (link=%s)", link)
+        return config
+    if not result.written:
+        return config
+    refreshed = get_airtable_component_config(db, link)
+    if refreshed is None:
+        return config
+    refreshed["search_updates"] = config.get("search_updates") or []
+    return refreshed
 
 
 PROGRAM_FILTER_SCHEMA_PERMISSION_MESSAGE = (
