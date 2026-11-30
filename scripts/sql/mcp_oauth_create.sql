@@ -6,9 +6,11 @@
 -- (no CI, start-up hook or deploy step may execute it). It contains no
 -- secrets and creates no data.
 --
--- Matches the ORM models in app/db_v2/models/mcp_oauth.py and the Alembic
--- revisions migrations_v2/versions/0001_mcp_oauth.py and
--- 0002_mcp_oauth_refresh_tokens.py:
+-- Matches the Alembic revisions migrations_v2/versions/0001_mcp_oauth.py
+-- and 0002_mcp_oauth_refresh_tokens.py. The session fingerprint columns the
+-- ORM model (app/db_v2/models/mcp_oauth.py) also declares come from
+-- scripts/sql/mcp_oauth_session_fingerprint.sql (Alembic 0003): run it after
+-- this script, or every code exchange and refresh fails closed with 503.
 --   * mcp_oauth_authorization_requests  (short-lived, hashed request IDs)
 --   * mcp_oauth_authorization_codes     (short-lived, hashed one-time codes)
 --   * mcp_oauth_refresh_tokens          (hashed rotating refresh tokens;
