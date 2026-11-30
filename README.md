@@ -89,13 +89,26 @@ re-checked on every MCP capability call. See `app/services/mcp_access_policy.py`
 `PUT /v2/bot-management/settings` requires `expected_version_id` (the active
 version the form was loaded from). Saves are serialized with a row lock, and a
 save based on an older version returns `409`, so a stale page can never
-silently re-enable access another administrator switched off.
+silently re-enable access another administrator switched off. The advisory
+edit lock (one admin edits at a time; its Upstash key is scoped to the
+configuration database) never blocks a save or reset that only switches
+access off: RenPhil AI, Hub search, Drive, External AI, a provider, or more
+tools on the external disabled list. Decision: switching RenPhil AI
+(`bot_enabled`) off does not stop Claude, ChatGPT or Gemini; use the External
+AI switch for that.
 
 Schema: run the V2 Alembic chain before enabling MCP OAuth:
 
 ```bash
-alembic upgrade head   # single root revision 0001_mcp_oauth
+alembic upgrade head   # root 0001_mcp_oauth -> 0002 refresh tokens -> 0003 session fingerprint
 ```
+
+Without Alembic, apply the reviewed scripts in order instead:
+`scripts/sql/mcp_oauth_create.sql`, then
+`scripts/sql/mcp_oauth_session_fingerprint.sql`. Both are additive and
+idempotent. The fingerprint columns (0003) must exist before a backend with
+the current model starts, or every code exchange and refresh fails closed
+with `503`.
 
 ### Abuse protection for the public MCP OAuth endpoints
 
@@ -103,9 +116,12 @@ alembic upgrade head   # single root revision 0001_mcp_oauth
 `/mcp/oauth/jwks.json` and the disabled registration routes
 (`/mcp/oauth/register`, `/register`) are rate limited by
 `app/services/mcp_oauth_rate_limit.py` through a route class used only by the
-MCP OAuth routers. Hub Google login (`/auth/*`), session creation, access
-checks, `/mcp/oauth/agent-token` (server-to-server, sync-token authenticated)
-and every other Hub route are not limited.
+MCP OAuth routers. `/mcp/oauth/consent` and `/mcp/oauth/revoke` count against
+the authorize per-network budget. `/mcp/oauth/agent-token` (server-to-server,
+sync-token authenticated) has its own per-Hub-user limit,
+`MCP_OAUTH_AGENT_TOKEN_RATE_LIMIT_PER_MINUTE` (default 120). Hub Google login
+(`/auth/*`), session creation, access checks and every other Hub route are
+not limited.
 
 - Shared, atomic fixed-window counters in the existing Upstash Redis (one
   `EVAL` per check; buckets are evaluated in order and a throttled caller
@@ -118,7 +134,12 @@ and every other Hub route are not limited.
   clients), and per network and client for requests that authenticated with
   the client secret, so someone without the secret on a provider's shared
   egress network cannot lock the provider out (secret guessing is still
-  throttled); registration 5/network, 60 global; discovery and JWKS
+  throttled); refresh (`grant_type=refresh_token`) has its own budget,
+  30/network (`MCP_OAUTH_PROVIDER_NETWORK_REFRESH_LIMIT_PER_MINUTE` inside a
+  provider's configured source network), 300/approved client, 1500 global,
+  and never consumes the code-exchange lockout for a valid client (a refresh
+  whose client authentication fails is recorded in the per-network failures
+  bucket); registration 5/network, 60 global; discovery and JWKS
   120/network, 6000 global each.
 - Over the limit: `429` with `Retry-After`, `Cache-Control: no-store` and
   `{"error": "temporarily_unavailable", ...}`. Store unavailable (or not
@@ -131,7 +152,15 @@ and every other Hub route are not limited.
   HMAC keyed from `JWT_SECRET_KEY`; client buckets are the approved provider
   name or `unknown`. No IP, email, code, token, PKCE verifier, redirect URI,
   client ID or body is written to Redis, logs or responses.
-- No new environment variables.
+- Settings: `TRUSTED_PROXY_CIDRS` (the hosting proxy's addresses, so
+  `X-Forwarded-For` is trusted only from them),
+  `MCP_OAUTH_PROVIDER_NETWORK_REFRESH_LIMIT_PER_MINUTE` and
+  `MCP_OAUTH_AGENT_TOKEN_RATE_LIMIT_PER_MINUTE`; see `.env.example`.
+- Known limit, by design: failed code exchanges without client
+  authentication are counted per network. Someone who can make a provider's
+  backend send bad codes from its shared egress address can lock code
+  exchanges from that address for 10 minutes. Confidential clients that
+  authenticate are counted per network and client, so they are not affected.
 
 ### External MCP sessions (Bot Management)
 
@@ -167,6 +196,15 @@ return no data; responses are `Cache-Control: no-store`):
   live.
 - `POST /v2/bot-management/mcp/users/{user_id}/revoke-sessions` (optional
   `{"client_kind": ...}`) revokes all of one user's external sessions.
+
+An access token never outlives its session: its lifetime is capped at the
+refresh row's idle and absolute expiry, and a refresh idle lifetime shorter
+than the access-token lifetime (globally or in
+`MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON`) is a configuration error.
+`MCP_OAUTH_CONSENT_REQUIRED=false` is for local development; on a non-local
+issuer Hub logs an ERROR at start-up. Switching a provider off revokes the
+families of every client mapped to it. The anomaly daily counter counts only
+calls that passed admission and the live session check.
 
 The live session check is always on while `MCP_OAUTH_REFRESH_TOKENS_ENABLED`
 is on (and an external client is mapped): every external tool call must carry

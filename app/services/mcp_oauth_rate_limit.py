@@ -98,10 +98,12 @@ MCP_OAUTH_RATE_LIMITS: dict[str, tuple[Bucket, ...]] = {
         Bucket("client", 300, 60),
         Bucket("global", 1500, 60),
     ),
-    # grant_type=refresh_token at the token endpoint: its own budget, no
-    # failure bucket (refresh tokens are 384-bit random; reuse is detected
-    # and revokes the family), so refreshes never share the code-exchange
-    # lockout in either direction.
+    # grant_type=refresh_token at the token endpoint: its own budget and no
+    # failure bucket of its own (refresh tokens are 384-bit random; reuse is
+    # detected and revokes the family). A refresh never consumes the
+    # code-exchange lockout for a valid client; only a refresh whose client
+    # authentication fails is recorded in the per-network ``failures`` bucket
+    # (secret guessing is throttled the same way on both grants).
     "refresh": (
         Bucket("network", 30, 60),
         Bucket("client", 300, 60),
@@ -137,6 +139,10 @@ class Check:
     limit: int
     window: int
     peek: bool = False
+    # A single-use reservation (a DPoP proof's jti) must never be retried: if
+    # the first attempt ran but its reply was lost, the retry would see its
+    # own reservation and refuse a first use as a replay.
+    single_use: bool = False
 
 
 @dataclass(frozen=True)
@@ -187,12 +193,15 @@ class UpstashRateLimitStore:
             self._client = Redis(url=self._url, token=self._token, rest_retries=0, allow_telemetry=False)
         return self._client
 
-    async def _reset_client(self) -> None:
-        """Drop a client whose pooled connection may have gone stale (idle)."""
-        client, self._client = self._client, None
-        if not self._owns_client:
-            self._client = client  # an injected client is kept (tests)
-            return
+    async def _reset_client(self, used) -> None:
+        """Drop ``used``, whose pooled connection may have gone stale (idle).
+
+        Only when it is still the current client: a concurrent request that
+        already replaced it must not have its fresh client closed mid-call.
+        """
+        if not self._owns_client or self._client is not used:
+            return  # an injected client is kept (tests), or it was already replaced
+        client, self._client = used, None
         close = getattr(client, "close", None)
         if close is not None:
             try:
@@ -210,19 +219,22 @@ class UpstashRateLimitStore:
         # minutes). A second failure is a real outage and fails closed. A
         # first attempt that ran but lost its reply is counted twice, which
         # only makes the limits stricter.
+        # A single-use reservation is never retried (see ``Check.single_use``).
+        attempts = 1 if any(check.single_use for check in checks) else 2
         result = None
-        for attempt in (1, 2):
+        for attempt in range(1, attempts + 1):
+            client = self._redis()
             try:
                 result = await asyncio.wait_for(
-                    self._redis().eval(_EVALUATE_SCRIPT, [check.key for check in checks], args),
+                    client.eval(_EVALUATE_SCRIPT, [check.key for check in checks], args),
                     timeout=self._timeout,
                 )
                 break
             except Exception:
-                if attempt == 2:
+                await self._reset_client(client)
+                if attempt == attempts:
                     # Never carry store details (URL, token, response) upward or into logs.
                     raise RateLimitStoreUnavailable("rate-limit store unavailable") from None
-                await self._reset_client()
         if (
             not isinstance(result, (list, tuple)) or len(result) != 3
             or not all(isinstance(item, int) and not isinstance(item, bool) for item in result)

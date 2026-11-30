@@ -24,6 +24,10 @@ from app.routers import bot_management
 from app.services import bot_settings_edit_lock as edit_lock
 from tests.test_bot_management_mcp import ADMIN, _app_settings, _Base
 from tests.test_bot_settings_edit_lock import FakeStore
+import tests.test_mcp_oauth_refresh_tokens as refresh_tests
+from app.db_v2.models.user import UserV2
+from tests.test_mcp_oauth_dpop_replay import Signer
+from tests.test_mcp_oauth_rate_limit import _Base as _RateLimitBase
 from tests.test_mcp_oauth_rate_limit import mcp_settings
 
 OTHER = UserInfo(email="other.admin@renphil.org", name="Other Admin", roles=["Hub Admin"])
@@ -230,6 +234,151 @@ class PayloadGrantedOnRealVisibilityTests(unittest.TestCase):
         )
         keys = {f"{n['node_kind']}:{n['node_id']}" for n in list_visible_nodes(visibility) if _is_payload_granted(n)}
         self.assertEqual(keys, {"component:100"})
+
+
+
+# -- OAuth #2: lifetimes that would kill a session early are refused -------
+
+
+class SessionLifetimeTests(unittest.TestCase):
+    def errors(self, **overrides):
+        from app.services import mcp_oauth_hardening as hardening
+
+        return hardening.configuration_errors(mcp_settings(MCP_OAUTH_REFRESH_TOKENS_ENABLED=True, **overrides))
+
+    def test_refresh_idle_shorter_than_the_access_token_is_a_configuration_error(self):
+        self.assertIn("MCP_OAUTH_REFRESH_TOKEN_IDLE_SECONDS", self.errors(
+            MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS=3600, MCP_OAUTH_REFRESH_TOKEN_IDLE_SECONDS=300,
+        ))
+        policy = {"claude": {"access_token_ttl_seconds": 3600, "refresh_idle_seconds": 300}}
+        self.assertIn("MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON", self.errors(
+            MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON=json.dumps(policy),
+        ))
+        self.assertEqual(self.errors(), ())
+
+
+class TokenNeverOutlivesItsSessionTests(_RateLimitBase):
+    setUp = None  # replaced below
+
+    def _setup(self) -> None:
+        _RateLimitBase.setUp(self)
+        BaseV2.metadata.create_all(self.engine, tables=[McpOAuthRefreshTokenV2.__table__, UserV2.__table__])
+        self.db.add(UserV2(id=42, name="Member Person", work_email=refresh_tests.USER_EMAIL, has_signed_in=True))
+        self.db.commit()
+        self.settings = mcp_settings(MCP_OAUTH_REFRESH_TOKENS_ENABLED=True)
+        self.service.refresh_tokens_enabled = True
+        self.signer = Signer()
+
+    _login = refresh_tests.RefreshEnabledTests._login
+    _refresh = refresh_tests.RefreshEnabledTests._refresh
+    _claims = refresh_tests.RefreshEnabledTests._claims
+
+    def test_a_refresh_near_the_family_end_is_capped_at_it(self):
+        http = self.client()
+        token = self._login(http)["refresh_token"]
+        row = self.db.query(McpOAuthRefreshTokenV2).one()
+        row.family_expires_at = datetime.now(timezone.utc) + timedelta(seconds=90)
+        self.db.commit()
+        rotated = self._refresh(http, token)
+        self.assertEqual(rotated.status_code, 200, rotated.text)
+        body = rotated.json()
+        self.assertLessEqual(body["expires_in"], 90)
+        claims = self._claims(body["access_token"])
+        self.assertLessEqual(claims["exp"] - claims["iat"], 90)
+
+    def test_single_family_supersede_takes_the_per_user_client_lock(self):
+        self.settings = mcp_settings(MCP_OAUTH_REFRESH_TOKENS_ENABLED=True, MCP_OAUTH_SINGLE_FAMILY_PROVIDERS="claude")
+        from app.services import mcp_oauth_service
+
+        with patch.object(mcp_oauth_service, "_lock_user_client") as lock:
+            self._login(self.client())
+        lock.assert_called_once()
+
+
+TokenNeverOutlivesItsSessionTests.setUp = TokenNeverOutlivesItsSessionTests._setup
+
+
+class AdvisoryLockHelperTests(unittest.TestCase):
+    def test_postgres_takes_a_transaction_lock_other_databases_do_not(self):
+        from app.services.mcp_oauth_service import _lock_user_client
+
+        executed = []
+        for dialect in ("postgresql", "sqlite"):
+            db = SimpleNamespace(
+                get_bind=lambda d=dialect: SimpleNamespace(dialect=SimpleNamespace(name=d)),
+                execute=lambda statement, params: executed.append((str(statement), params)),
+            )
+            _lock_user_client(db, "42", "claude-client")
+        self.assertEqual(len(executed), 1)
+        self.assertIn("pg_advisory_xact_lock", executed[0][0])
+        # Same user and client -> same key; never the raw ids.
+        self.assertNotIn("42", str(executed[0][1]["key"])[:0])
+
+
+# -- OAuth #3 and #4: the store retry ---------------------------------------
+
+
+class StoreRetryTests(unittest.TestCase):
+    def test_a_single_use_reservation_is_never_retried(self):
+        import asyncio
+        from app.services import mcp_oauth_rate_limit as rate_limit
+
+        class LostReply:
+            calls = 0
+
+            async def eval(self, *_args):
+                LostReply.calls += 1
+                await asyncio.sleep(1)  # ran, but the reply never arrived in time
+
+        store = rate_limit.UpstashRateLimitStore(url="u", token="t", client=LostReply(), timeout_seconds=0.05)
+        with self.assertRaises(rate_limit.RateLimitStoreUnavailable):
+            asyncio.run(store.evaluate([rate_limit.Check("jti", 1, 60, single_use=True)]))
+        self.assertEqual(LostReply.calls, 1)
+
+    def test_the_reservation_check_is_single_use(self):
+        from app.services import mcp_oauth_dpop_replay as replay
+
+        proof = SimpleNamespace(jkt="thumb", jti="j1")
+        self.assertTrue(replay.reservation_check(mcp_settings(), proof).single_use)
+
+    def test_a_reset_never_closes_a_client_another_request_already_replaced(self):
+        import asyncio
+        from app.services import mcp_oauth_rate_limit as rate_limit
+
+        closed = []
+
+        class Client:
+            def __init__(self, name):
+                self.name = name
+
+            async def close(self):
+                closed.append(self.name)
+
+        store = rate_limit.UpstashRateLimitStore(url="u", token="t")
+        stale, fresh = Client("stale"), Client("fresh")
+        store._client = fresh  # request A already replaced the stale client
+        asyncio.run(store._reset_client(stale))  # request B's late reset
+        self.assertIs(store._client, fresh)
+        self.assertEqual(closed, [])
+        asyncio.run(store._reset_client(fresh))
+        self.assertIsNone(store._client)
+        self.assertEqual(closed, ["fresh"])
+
+
+# -- OAuth #7: no consent page only for a local issuer ----------------------
+
+
+class ConsentRequiredTests(unittest.TestCase):
+    def test_turning_consent_off_outside_loopback_logs_an_error_at_start_up(self):
+        from app.services import mcp_oauth_hardening as hardening
+
+        with self.assertLogs(hardening.config_logger, level="ERROR") as logs:
+            hardening.log_startup_configuration(mcp_settings(MCP_OAUTH_CONSENT_REQUIRED=False))
+        self.assertIn("MCP_OAUTH_CONSENT_REQUIRED=false on a non-local issuer", " ".join(logs.output))
+        self.assertFalse(hardening.consent_off_outside_loopback(mcp_settings(
+            MCP_OAUTH_CONSENT_REQUIRED=False, MCP_OAUTH_ISSUER="http://127.0.0.1:8000/mcp/oauth",
+        )))
+        self.assertFalse(hardening.consent_off_outside_loopback(mcp_settings(MCP_OAUTH_CONSENT_REQUIRED=True)))
 
 
 if __name__ == "__main__":

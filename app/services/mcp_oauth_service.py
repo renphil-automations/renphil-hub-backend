@@ -36,7 +36,7 @@ from typing import Callable
 from urllib.parse import urlparse
 
 import jwt
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.db_v2.models.mcp_oauth import McpOAuthAuthorizationCodeV2, McpOAuthAuthorizationRequestV2, McpOAuthRefreshTokenV2
@@ -187,6 +187,25 @@ class _RefreshRecord:
     family_expires_at: float
     used_at: float | None = None
     revoked_at: float | None = None
+
+
+def _session_live_until(now: datetime, idle_seconds: int, family_expires_at: datetime) -> datetime:
+    """When the refresh row written now stops being live (idle or absolute)."""
+    return min(now + timedelta(seconds=int(idle_seconds)), family_expires_at)
+
+
+def _lock_user_client(db: Session, subject: str, client_id: str) -> None:
+    """Transaction-scoped advisory lock per (user, client) on PostgreSQL.
+
+    Serializes single-family supersede so two concurrent code exchanges
+    cannot both leave a live family. A no-op on other databases (tests).
+    """
+    bind = db.get_bind()
+    if getattr(getattr(bind, "dialect", None), "name", "") != "postgresql":
+        return
+    digest = hashlib.sha256(f"mcp-oauth-family:{subject}:{client_id}".encode("utf-8")).digest()
+    key = int.from_bytes(digest[:8], "big", signed=True)
+    db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
 
 
 def _token_response(token: str, *, ttl_seconds: int, dpop_jkt: str | None, refresh_token: str | None = None) -> dict[str, object]:
@@ -905,6 +924,9 @@ class PersistentMcpOAuthService:
                 # the creation of its refresh-token family.
                 self._purge_refresh(db, now)
                 if supersede_other_families:
+                    # Two concurrent code exchanges for one user and client
+                    # would each miss the other's new family: serialize them.
+                    _lock_user_client(db, subject, client_id)
                     superseded = [
                         row[0] for row in db.query(McpOAuthRefreshTokenV2.family_id).filter(
                             McpOAuthRefreshTokenV2.user_email == email, McpOAuthRefreshTokenV2.user_subject == subject,
@@ -930,7 +952,9 @@ class PersistentMcpOAuthService:
             # code: a signing failure rolls back and the code stays usable.
             response = self._issue(subject=subject, email=email, client_id=client_id, kind=kind, confirmation=confirmation,
                                    dpop_jkt=dpop_jkt, refresh_token=refresh_token, now=now,
-                                   access_ttl=life.access_token_ttl_seconds, sid=family_id)
+                                   access_ttl=life.access_token_ttl_seconds, sid=family_id,
+                                   not_after=_session_live_until(now, life.refresh_idle_seconds, now + timedelta(seconds=life.refresh_family_max_seconds))
+                                   if refresh_token else None)
             db.commit()
         except McpOAuthError:
             raise
@@ -947,11 +971,16 @@ class PersistentMcpOAuthService:
         return response
 
     def _issue(self, *, subject: str, email: str, client_id: str, kind: str, confirmation: dict, dpop_jkt: str | None, refresh_token: str | None, now: datetime,
-               access_ttl: int | None = None, sid: str | None = None) -> dict[str, object]:
+               access_ttl: int | None = None, sid: str | None = None, not_after: datetime | None = None) -> dict[str, object]:
         issued_at = int(now.timestamp())
         # A per-provider lifetime may differ from the global one (bounded to
         # 60..3600 s; bearer providers to 600 s by configuration_errors).
         ttl = max(60, min(int(access_ttl), 3600)) if access_ttl else self.access_token_ttl_seconds
+        if not_after is not None:
+            # Never outlive the session it belongs to: past the refresh row's
+            # idle or absolute expiry the live session check refuses the
+            # token anyway, so the client must refresh before then.
+            ttl = max(1, min(ttl, int((not_after - now).total_seconds())))
         claims: dict[str, object] = {
             "iss": self.issuer, "aud": self.audience, "sub": subject,
             "email": email, "client_id": client_id, "iat": issued_at,
@@ -1141,7 +1170,8 @@ class PersistentMcpOAuthService:
             # Sign before the commit that marks the presented token used.
             response = self._issue(subject=subject, email=email, client_id=client_id, kind=kind, confirmation=confirmation,
                                    dpop_jkt=bound_jkt, refresh_token=new_token, now=now,
-                                   access_ttl=life.access_token_ttl_seconds, sid=family_id)
+                                   access_ttl=life.access_token_ttl_seconds, sid=family_id,
+                                   not_after=_session_live_until(now, life.refresh_idle_seconds, family_expires_at))
             db.commit()
         except McpOAuthError:
             raise
