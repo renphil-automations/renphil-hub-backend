@@ -777,20 +777,24 @@ def _revoke_mcp_refresh_families(db: Session, active_settings: dict) -> None:
     app_settings = get_app_settings()
     if getattr(app_settings, "MCP_OAUTH_REFRESH_TOKENS_ENABLED", False) is not True:
         return
-    from app.services.mcp_access_policy import EXTERNAL_PROVIDERS, load_approved_clients, normalized_mcp_settings
+    from app.services.mcp_access_policy import EXTERNAL_PROVIDERS, normalized_mcp_settings
     from app.services.mcp_oauth_service import revoke_refresh_families_for_clients
 
     values = normalized_mcp_settings(active_settings)
-    approved = load_approved_clients(app_settings)
-    switched_off = [
-        provider
+    # Every client mapped to the provider, including one that is not currently
+    # admissible (an invalid configuration or a mapping without valid redirect
+    # URIs): otherwise its families would survive the switch-off and become
+    # usable again once the configuration is fixed and the provider is on.
+    switched_off = {
+        provider: sorted(_mcp_client_ids_for_provider(app_settings, provider))
         for provider in EXTERNAL_PROVIDERS
-        if provider in approved.client_by_provider
-        and not (values["mcp_external_connections_enabled"] and values[f"mcp_{provider}_enabled"])
-    ]
-    for provider in switched_off:
+        if not (values["mcp_external_connections_enabled"] and values[f"mcp_{provider}_enabled"])
+    }
+    for provider, client_ids in switched_off.items():
+        if not client_ids:
+            continue
         try:
-            revoked = revoke_refresh_families_for_clients(db, [approved.client_by_provider[provider]])
+            revoked = revoke_refresh_families_for_clients(db, client_ids)
         except Exception:
             db.rollback()
             logger.warning(
@@ -994,15 +998,8 @@ def _apply_mcp_settings(request: "UpdateBotSettingsRequest", settings: dict) -> 
         if verification is not None:
             settings[f"mcp_{provider}_verification"] = verification
     if request.hub_ai_tool_mode is not None:
-        if (
-            request.hub_ai_tool_mode == "mcp"
-            and settings.get("hub_ai_tool_mode") != "mcp"
-            and not _mcp_runtime_probe()["configured"]
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail="Hub AI cannot use MCP until the Agent reports a configured MCP connection. Keep the local Agent mode.",
-            )
+        # Switching to MCP needs the Agent's MCP probe; update_settings runs it
+        # before taking the configuration row lock.
         settings["hub_ai_tool_mode"] = request.hub_ai_tool_mode
 
 
@@ -1030,7 +1027,6 @@ def update_settings(
     active_model_key = request.active_model_key.strip().lower()
     if not active_model_key:
         raise HTTPException(status_code=422, detail="active_model_key is required")
-    _refuse_if_edited_by_another_admin(current_user)
 
     # Remote Agent checks guard only changes that need them, so turning things
     # off (External AI, a provider, RenPhil AI, Drive) never depends on the
@@ -1050,12 +1046,19 @@ def update_settings(
             status_code=409,
             detail="Google Drive Knowledge cannot be enabled until its approved folder and service account are ready.",
         )
+    turning_mcp_mode_on = request.hub_ai_tool_mode == "mcp" and saved.get("hub_ai_tool_mode") != "mcp"
+    if turning_mcp_mode_on and not _mcp_runtime_probe()["configured"]:
+        raise HTTPException(
+            status_code=409,
+            detail="Hub AI cannot use MCP until the Agent reports a configured MCP connection. Keep the local Agent mode.",
+        )
 
     # Remote checks run before the row lock; the merge and save run under it.
     state = _lock_configuration_state(db)
     if state.active_version_id != request.expected_version_id:
         raise HTTPException(status_code=409, detail=STALE_SETTINGS_DETAIL)
-    settings = _normalized_settings(_active_version(db).settings)
+    before = _normalized_settings(_active_version(db).settings)
+    settings = dict(before)
     settings["active_model_key"] = active_model_key
     if request.bot_enabled is not None:
         settings["bot_enabled"] = request.bot_enabled
@@ -1068,6 +1071,9 @@ def update_settings(
     if request.google_drive_knowledge_enabled is not None:
         settings["google_drive_knowledge_enabled"] = request.google_drive_knowledge_enabled
     _apply_mcp_settings(request, settings)
+    # The expected-version check above already guarantees integrity; the edit
+    # lock is a courtesy, and never stops an admin from narrowing access.
+    _refuse_if_edited_by_another_admin(current_user, before=before, after=_normalized_settings(settings))
 
     version = _save_version(
         db,
@@ -1084,18 +1090,60 @@ def reset_settings(
     current_user: UserInfo = Depends(require_bot_management_admin),
     db: Session = Depends(get_db_v2),
 ):
-    _refuse_if_edited_by_another_admin(current_user)
+    defaults = _normalized_settings(_default_version(db).settings)
+    _refuse_if_edited_by_another_admin(
+        current_user, before=_normalized_settings(_active_version(db).settings), after=defaults,
+    )
     version = _save_version(
         db,
         current_user,
-        _normalized_settings(_default_version(db).settings),
+        defaults,
         "settings_reset_to_default",
     )
     edit_lock.release(current_user)
     return {"active": _version_payload(version)}
 
 
-def _refuse_if_edited_by_another_admin(current_user: UserInfo) -> None:
+# Settings whose ``False`` only removes access. Turning one of them off (or
+# adding a tool to the external disabled list) is an emergency action that the
+# advisory edit lock must never block.
+_ACCESS_SWITCH_KEYS = frozenset({
+    "bot_enabled",
+    "hub_search_enabled",
+    "google_drive_knowledge_enabled",
+    "mcp_external_connections_enabled",
+    "mcp_claude_enabled",
+    "mcp_chatgpt_enabled",
+    "mcp_gemini_enabled",
+})
+
+
+def _narrows_access_only(before: dict, after: dict) -> bool:
+    """True when ``after`` differs from ``before`` only by switching access off.
+
+    Any other difference (or none at all) is not narrowing, so the lock still
+    applies to ordinary edits.
+    """
+    changed = [key for key in set(before) | set(after) if before.get(key) != after.get(key)]
+    if not changed:
+        return False
+    for key in changed:
+        if key in _ACCESS_SWITCH_KEYS:
+            if after.get(key) is not False:
+                return False
+        elif key == "mcp_external_tools_disabled":
+            if not set(after.get(key) or ()) >= set(before.get(key) or ()):
+                return False
+        else:
+            return False
+    return True
+
+
+def _refuse_if_edited_by_another_admin(
+    current_user: UserInfo, *, before: dict | None = None, after: dict | None = None,
+) -> None:
+    if before is not None and after is not None and _narrows_access_only(before, after):
+        return
     holder = edit_lock.held_by_other(current_user)
     if holder is not None:
         raise HTTPException(

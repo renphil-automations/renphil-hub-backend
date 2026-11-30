@@ -13,8 +13,10 @@ than blocked.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -25,7 +27,36 @@ from app.models.auth import UserInfo
 
 logger = logging.getLogger(__name__)
 
-LOCK_KEY = "renphil:bot-management:settings-edit-lock:v1"
+LOCK_KEY_PREFIX = "renphil:bot-management:settings-edit-lock:v1"
+
+
+def _configuration_scope() -> str:
+    """A digest naming the database that stores this Hub's Bot Management
+    configuration (host, port and database name only, never credentials).
+
+    The lock lives in Upstash, which may be shared by several environments;
+    scoping the key by the configuration database means an admin editing dev
+    can never lock production saves (and vice versa).
+    """
+    url = (os.getenv("DATABASE_URL_V2") or "").strip()
+    parts: list[str] = []
+    if url:
+        try:
+            from sqlalchemy.engine import make_url
+
+            parsed = make_url(url)
+            parts = [str(parsed.host or ""), str(parsed.port or ""), str(parsed.database or "")]
+        except Exception:
+            parts = ["unparsed"]
+    else:
+        parts = [os.getenv("PG_V2_HOST") or "", os.getenv("PG_V2_PORT") or "", os.getenv("PG_V2_DATABASE") or ""]
+    return hashlib.sha256("".join(parts).lower().encode("utf-8")).hexdigest()[:16]
+
+
+def lock_key() -> str:
+    return f"{LOCK_KEY_PREFIX}:{_configuration_scope()}"
+
+
 LOCK_TTL_SECONDS = 120
 
 
@@ -81,7 +112,7 @@ def current() -> EditLock | None:
     if store is None:
         return None
     try:
-        return _decode(store.get(LOCK_KEY))
+        return _decode(store.get(lock_key()))
     except Exception:
         logger.warning("Bot settings edit lock unavailable; editing is not locked.", exc_info=True)
         return None
@@ -94,19 +125,20 @@ def acquire(user: UserInfo) -> tuple[bool, EditLock | None]:
         return True, None
     mine = EditLock(email=str(user.email), name=user.name or str(user.email),
                     since=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    key = lock_key()
     try:
-        holder = _decode(store.get(LOCK_KEY))
+        holder = _decode(store.get(key))
         if holder is not None and not _same_user(holder.email, user):
             return False, holder
         if holder is not None:
             # Refresh keeps the original start time so others see how long it has been held.
             mine = holder
-            if store.set(LOCK_KEY, json.dumps(mine.__dict__), ex=LOCK_TTL_SECONDS, xx=True):
+            if store.set(key, json.dumps(mine.__dict__), ex=LOCK_TTL_SECONDS, xx=True):
                 return True, mine
-        if store.set(LOCK_KEY, json.dumps(mine.__dict__), ex=LOCK_TTL_SECONDS, nx=True):
+        if store.set(key, json.dumps(mine.__dict__), ex=LOCK_TTL_SECONDS, nx=True):
             return True, mine
         # Someone took it between our read and write.
-        holder = _decode(store.get(LOCK_KEY))
+        holder = _decode(store.get(key))
         return (holder is None or _same_user(holder.email, user)), holder
     except Exception:
         logger.warning("Bot settings edit lock unavailable; editing is not locked.", exc_info=True)
@@ -118,10 +150,11 @@ def release(user: UserInfo) -> None:
     store = _store()
     if store is None:
         return
+    key = lock_key()
     try:
-        holder = _decode(store.get(LOCK_KEY))
+        holder = _decode(store.get(key))
         if holder is not None and _same_user(holder.email, user):
-            store.delete(LOCK_KEY)
+            store.delete(key)
     except Exception:
         logger.warning("Bot settings edit lock could not be released; it expires on its own.", exc_info=True)
 
