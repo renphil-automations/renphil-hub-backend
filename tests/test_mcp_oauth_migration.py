@@ -1,7 +1,8 @@
 """Alembic coverage for the Hub MCP OAuth schema.
 
 The real ``migrations_v2`` chain has a single root revision, ``0001_mcp_oauth``
-(``down_revision = None``), extended by ``0002_mcp_oauth_refresh_tokens``; the
+(``down_revision = None``), extended by ``0002_mcp_oauth_refresh_tokens`` and
+``0003_mcp_oauth_session_fingerprint``; the
 root's preceding state is the empty Alembic base.
 These tests run the real migration scripts against a temporary SQLite database.
 """
@@ -25,7 +26,7 @@ from app.db_v2.models.mcp_oauth import McpOAuthAuthorizationCodeV2, McpOAuthAuth
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 REVISION = "0001_mcp_oauth"
-HEAD = "0002_mcp_oauth_refresh_tokens"
+HEAD = "0003_mcp_oauth_session_fingerprint"
 REQUESTS, CODES, REFRESH = "mcp_oauth_authorization_requests", "mcp_oauth_authorization_codes", "mcp_oauth_refresh_tokens"
 
 
@@ -64,7 +65,8 @@ class McpOAuthMigrationTests(unittest.TestCase):
         revision = script.get_revision(REVISION)
         self.assertIsNone(revision.down_revision)
         self.assertIsNone(revision.dependencies)
-        self.assertEqual(script.get_revision(HEAD).down_revision, REVISION)
+        self.assertEqual(script.get_revision(HEAD).down_revision, "0002_mcp_oauth_refresh_tokens")
+        self.assertEqual(script.get_revision("0002_mcp_oauth_refresh_tokens").down_revision, REVISION)
 
     def test_fresh_upgrade_creates_tables_columns_indexes_and_constraints(self):
         command.upgrade(self.config, "head")
@@ -105,6 +107,23 @@ class McpOAuthMigrationTests(unittest.TestCase):
         command.downgrade(self.config, REVISION)
         self.assertNotIn(REFRESH, self._tables())
         self.assertTrue({REQUESTS, CODES} <= self._tables())
+
+    def test_the_migrated_refresh_table_alone_matches_the_model(self):
+        # No create_all: the Alembic chain by itself must produce every column
+        # the model reads and writes (a missing column fails every /token).
+        command.upgrade(self.config, "head")
+        columns = self._columns(REFRESH)
+        self.assertEqual(set(columns), {column.name for column in McpOAuthRefreshTokenV2.__table__.columns})
+        for name in ("session_started_at", "first_ip", "last_ip", "last_user_agent", "last_used_at"):
+            self.assertTrue(columns[name]["nullable"], name)
+
+    def test_fingerprint_revision_is_idempotent_and_reversible(self):
+        command.upgrade(self.config, "0002_mcp_oauth_refresh_tokens")
+        command.upgrade(self.config, "head")
+        command.downgrade(self.config, "0002_mcp_oauth_refresh_tokens")
+        self.assertNotIn("last_ip", self._columns(REFRESH))
+        command.upgrade(self.config, "head")
+        self.assertIn("last_ip", self._columns(REFRESH))
 
     def test_refresh_token_table_matches_the_model_and_is_idempotent(self):
         BaseV2.metadata.create_all(bind=self.engine, tables=[McpOAuthRefreshTokenV2.__table__])
