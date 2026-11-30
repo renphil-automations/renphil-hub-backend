@@ -1,33 +1,41 @@
 """Airtable field IDs for widget settings (plan_airtable_field_ids_2026-11-26.md).
 
-Every Airtable widget saves the fields it uses by NAME (§3 of the plan). This
-module is the pure part of making those settings survive a rename in
-Airtable: no I/O, no Airtable call, no DB. FI-1 adds it; nothing calls it
-from a read path yet (FI-2 and FI-3 do).
+Every Airtable widget saves the fields it uses (§3 of the plan). Since F14
+(owner, 2026-11-30) those settings hold field IDs (`fld…`) instead of names;
+existing widgets still hold names until the server converts them (F15). A
+value is an ID when it matches `is_field_id`, anything else is a name, and one
+widget may hold both. This module is the pure part: no I/O, no Airtable call,
+no DB.
 
 * `FieldList`: one table's fields as read from Airtable's schema, id ↔
   current name.
-* `resolve_settings`: translate every saved field reference to the current
-  name of its field ID, fill the name → ID map, report renames and fields
-  that are gone (§4.3).
+* `is_field_id`: the one format check (F9). A saved ID is untrusted (any
+  logged-in user can write canvas data): only a value that passes it may
+  ever go into `{...}` of a formula; names keep `validate_field_name`.
+* `resolve_settings`: every saved reference as an ID where it can be, the
+  current label of each, and the references whose field is gone (§4.3).
+* `translate_names`: names to IDs through the stored `fieldNames`, older
+  names included, no Airtable call (F12, and F15's conversion).
+* `build_field_names`: the new `fieldNames` from the settings and a field
+  list (F1, §4.5 step 3).
 * `relabel_rows`: rows read with `returnFieldsByFieldId`, relabelled with
   current names (F8).
-* `translate_names`: the canvas save's map-only translation (F12).
 
-The map (`fieldIds` in the component's data, F1) is `{name: fldId}`. Keyed by
-name so an old name can stay as an alias of its ID while a setting still uses
-that ID (§4.5). Which name is CURRENT is never stored in the map; it comes from
-the field list (`resolve_settings`) or from the stored settings
-(`stored_current_names`, used by `translate_names`).
+`fieldNames` (F1, a protected key of the component's data, written only by
+the server) is `{fldId: [current name, older names...]}`: the last known
+labels, the aliases for names arriving from tabs opened before a rename or a
+conversion, and the record that this widget's own token read the field list
+(§4.2).
 """
 
 from __future__ import annotations
 
 import copy
+import re
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from app.helpers import airtable_formulas as af
 
@@ -222,13 +230,15 @@ class FieldList:
 
 @dataclass(frozen=True)
 class FieldRef:
-    """One saved field reference, in document order."""
+    """One saved field reference, in document order. `name` is the value
+    as saved: a field name, or a field ID (`is_field_id`) on a converted
+    widget (F14)."""
 
     name: str
     role: str
     key: str  # the settings key it lives under, e.g. "filters"
     # False for a filter condition the compiler drops (see
-    # `_walk_filters`): still renamed, never a reason to block.
+    # `_walk_filters`): still converted, never a reason to block.
     in_use: bool = True
 
 
@@ -257,7 +267,7 @@ def _walk_filters(raw: Any, rewrite: _Rewrite) -> None:
     """Rewrite each condition's `field` in place: a legacy flat list or a
     root group with nested groups.
 
-    Every condition is rewritten, so a rename reaches rows the compiler
+    Every condition is rewritten, so a conversion reaches rows the compiler
     ignores too. `FieldRef.in_use` says whether the compiler
     (`airtable_formulas.normalize_filter_tree` + `_filter_node_clause`)
     would turn the condition into a clause. It is False, as there, for: a
@@ -335,16 +345,19 @@ def _rewrite_settings(settings: Mapping[str, Any] | None, rewrite: _Rewrite) -> 
         if not isinstance(names, list):
             continue
         rewritten: list[Any] = []
-        renamed_into: set[str] = set()
+        # new value → the saved values it came from.
+        origins: dict[str, set[str]] = {}
         for item in names:
             if _is_name(item):
                 new_item = rewrite(FieldRef(name=item, role=role, key=key))
-                # Only a collision the rewrite created is collapsed; a list
-                # saved with a duplicate stays as saved.
-                if new_item in rewritten and (new_item != item or new_item in renamed_into):
+                # Only a collision the rewrite created is collapsed: two
+                # DIFFERENT saved values (a name and the ID of its field, or
+                # two names of one field) that now name the same field. A
+                # list saved with a duplicate stays as saved.
+                came_from = origins.setdefault(new_item, set())
+                if new_item in rewritten and item not in came_from:
                     continue
-                if new_item != item:
-                    renamed_into.add(new_item)
+                came_from.add(item)
                 item = new_item
             rewritten.append(item)
         out[key] = rewritten
@@ -364,13 +377,98 @@ def field_references(settings: Mapping[str, Any] | None) -> list[FieldRef]:
     return refs
 
 
-# ── resolving ──────────────────────────────────────────────────────────────
+
+
+# ── field ID format (F9, F14) ──────────────────────────────────────────────
+
+# The protected data key the server keeps the names in (F1).
+FIELD_NAMES_KEY = "fieldNames"
+
+_FIELD_ID_RE = re.compile(r"fld[A-Za-z0-9]{14}")
+
+
+def is_field_id(value: Any) -> bool:
+    """Is this saved value a field ID? Exactly `fld` followed by 14 ASCII
+    letters or digits, case-sensitive, nothing around it (`fullmatch`, so a
+    trailing newline fails too). The ONE test of "ID or name" (F14), used
+    everywhere: a field literally named like an ID is read as an ID.
+
+    It is also the guard for formulas (F9): a saved ID is untrusted, and only
+    a value that passes this check may be put inside `{...}` unvalidated.
+    Anything else is a name and keeps `airtable_formulas.validate_field_name`.
+    """
+    return isinstance(value, str) and _FIELD_ID_RE.fullmatch(value) is not None
+
+
+def clean_field_names(raw: Any) -> dict[str, list[str]]:
+    """The stored `fieldNames` with anything malformed dropped: a key that is
+    not an ID, a value that is not a list, a name that is not a non-empty
+    string, a repeated name (the first is kept), an empty list. Never
+    mutates `raw`."""
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, list[str]] = {}
+    for field_id, names in raw.items():
+        if not is_field_id(field_id) or not isinstance(names, list):
+            continue
+        kept: list[str] = []
+        for name in names:
+            if isinstance(name, str) and name.strip() and name not in kept:
+                kept.append(name)
+        if kept:
+            out[field_id] = kept
+    return out
+
+
+def current_field_names(raw: Any) -> dict[str, str]:
+    """id → current name (the first entry of each `fieldNames` list). What
+    the browser may see (`field_names` on the config GET, §5): never the
+    older names."""
+    return {field_id: names[0] for field_id, names in clean_field_names(raw).items()}
+
+
+def _translation_table(
+    stored: Mapping[str, list[str]], allowed_ids: Iterable[str] | None = None
+) -> dict[str, str]:
+    """name → id through `fieldNames`, with F12's tie-break:
+
+    * a current name translates to its field, unless two fields claim it;
+    * an older name translates only when no field has it as its CURRENT name
+      (the current name wins) and no other field has it as an older name
+      (an older name two fields share is left as a name).
+
+    `allowed_ids` (None = every ID) keeps only translations to those IDs,
+    decided AFTER the tie-break, so a name another field claims is never
+    handed to the allowed one."""
+    current: dict[str, set[str]] = {}
+    older: dict[str, set[str]] = {}
+    for field_id, names in stored.items():
+        current.setdefault(names[0], set()).add(field_id)
+        for name in names[1:]:
+            older.setdefault(name, set()).add(field_id)
+    table: dict[str, str] = {}
+    for name, ids in current.items():
+        if len(ids) == 1:
+            table[name] = next(iter(ids))
+    for name, ids in older.items():
+        if name in current or len(ids) != 1:
+            continue
+        table[name] = next(iter(ids))
+    if allowed_ids is not None:
+        allowed = set(allowed_ids)
+        table = {name: field_id for name, field_id in table.items() if field_id in allowed}
+    return table
+
+
+# ── resolving (§4.3) ───────────────────────────────────────────────────────
 
 
 @dataclass(frozen=True)
 class MissingField:
-    """A saved reference whose field is gone: its ID isn't in the field list
-    (`field_id` set), or, unmapped, its name isn't (`field_id` None).
+    """A saved reference whose field is gone: an ID the field list doesn't
+    have (`field_id` set, `name` its last known name from `fieldNames`, else
+    the ID itself), or a name neither the list nor `fieldNames` can place
+    (`field_id` None, `name` as saved).
 
     `active` says whether the widget reads the field today (`_role_active`,
     and for a filter condition whether the compiler keeps it,
@@ -384,19 +482,22 @@ class MissingField:
     active: bool
 
 
-@dataclass
-class ResolveResult:
-    settings: dict[str, Any]
-    field_ids: dict[str, str]
-    renames: dict[str, str] = field(default_factory=dict)
-    missing: list[MissingField] = field(default_factory=list)
-    # True when the map gained, lost or changed an entry.
-    map_changed: bool = False
+class ResolveResult(NamedTuple):
+    """`resolve_settings`' answer; unpacks as `(settings, labels, missing)`.
 
-    @property
-    def changed(self) -> bool:
-        """Anything to write back (FI-2's `sync_field_names` step 2)."""
-        return bool(self.renames) or self.map_changed
+    * `settings`: a copy of the settings with every §3 reference as an ID
+      where it can be (an ID as saved, a name replaced by its field's ID);
+      a name that can't be placed, or every name when there is no field
+      list, is left as saved. Nothing else differs.
+    * `labels`: id → current name for every ID in `settings`: from the list,
+      else the last known name in `fieldNames` (a missing field included, so
+      it is shown by name, never as `fldXXX`, §5).
+    * `missing`: the references whose field is gone, with their roles.
+    """
+
+    settings: dict[str, Any]
+    labels: dict[str, str]
+    missing: list[MissingField]
 
 
 def _stripped(value: Any) -> str:
@@ -437,17 +538,6 @@ def _role_active(role: str, settings: Mapping[str, Any]) -> bool:
     return True
 
 
-def _clean_map(field_ids: Mapping[str, Any] | None) -> dict[str, str]:
-    """The stored map with anything that isn't `str → non-empty str` dropped."""
-    if not isinstance(field_ids, Mapping):
-        return {}
-    return {
-        name: fid
-        for name, fid in field_ids.items()
-        if isinstance(name, str) and name and isinstance(fid, str) and fid
-    }
-
-
 def _map_get(mapping: Mapping[str, str], name: str) -> str | None:
     """`mapping[name]`, else `mapping[name.strip()]`. Several readers strip a
     saved name before using it (`countField`, `groupField`, the click-through
@@ -474,52 +564,49 @@ def _list_id_of(field_list: FieldList, name: str) -> str | None:
 
 def resolve_settings(
     settings: Mapping[str, Any] | None,
-    field_ids: Mapping[str, Any] | None,
+    field_names: Mapping[str, Any] | None,
     field_list: FieldList | None,
 ) -> ResolveResult:
-    """Translate every saved reference (§3) to the current name of its field.
+    """Every saved reference (§3) as an ID, its label, and what is gone.
 
-    * A name in the map resolves through its ID (F6: always by ID, so a new
-      field that took an old name is never picked up by a stale reference).
-      A new name for the ID is a rename: `renames[old] = new`.
-    * A name not in the map resolves by name, and is added to the map.
-    * A name found only once its surrounding whitespace is stripped (map
-      first, then list) resolves the same way; the settings then hold the
-      field's exact name and `renames` records it like any other rename, so
-      the next write cleans the saved string.
-    * An ID the list doesn't have, or an unmapped name the list doesn't have,
-      is `missing`; the reference is left as saved.
+    With a field list:
 
-    The returned map holds, for every ID a reference uses: its current name,
-    plus any old name (alias) that no current name of a referenced field has
-    taken. Entries for IDs no reference uses are dropped. A missing field
-    keeps its entry, so it keeps being reported as missing.
+    * an ID the list has: kept, labelled with its current name;
+    * an ID the list doesn't have: kept, `missing` (labelled with its last
+      known name in `fieldNames`, if any);
+    * a name: replaced by the ID of the field that has that name NOW (exact,
+      then with surrounding whitespace stripped). So a name still saved
+      follows the name's current holder, as today, until it is converted
+      (§4.3, name reuse). Only when no field has the name, the stored
+      `fieldNames` may place it (an older name of a field the list still
+      has, F12's tie-break): a widget holding names whose field was renamed
+      since `fieldNames` was written still finds it;
+    * a name nothing places: left as saved, `missing` with no `field_id`.
 
-    `field_list` None (no permission, or the read failed): nothing is
-    resolved, the settings and the map come back unchanged.
+    Without a field list (no permission, a failed read, the cache off):
+    nothing is resolved by name; IDs are labelled from `fieldNames`, names
+    stay names, nothing is `missing` (a deleted field is only ever decided
+    from a list, §4.4).
+
+    Never mutates its input; touches only the §3 strings. Two references of
+    one list that come to name the same field collapse to the first; a list
+    saved with a duplicate stays as saved.
     """
-    stored_map = _clean_map(field_ids)
-    if field_list is None:
-        return ResolveResult(
-            settings=copy.deepcopy(dict(settings)) if isinstance(settings, Mapping) else {},
-            field_ids=dict(stored_map),
-        )
-
-    renames: dict[str, str] = {}
+    stored = clean_field_names(field_names)
+    aliases = _translation_table(stored)
+    source = settings if isinstance(settings, Mapping) else {}
+    labels: dict[str, str] = {}
     missing: list[MissingField] = []
     seen_missing: set[tuple[str, str]] = set()
-    current: dict[str, str] = {}  # id → current name, for every referenced live id
-    used_ids: set[str] = set()
-    source = settings if isinstance(settings, Mapping) else {}
 
-    def _report_missing(ref: FieldRef, field_id: str | None) -> None:
+    def _report_missing(ref: FieldRef, field_id: str | None, name: str) -> None:
         marker = (ref.name, ref.role)
         if marker in seen_missing:
             return
         seen_missing.add(marker)
         missing.append(
             MissingField(
-                name=ref.name,
+                name=name,
                 role=ref.role,
                 key=ref.key,
                 field_id=field_id,
@@ -528,44 +615,132 @@ def resolve_settings(
         )
 
     def _resolve(ref: FieldRef) -> str:
-        field_id = _map_get(stored_map, ref.name)
+        value = ref.name
+        if is_field_id(value):
+            last_known = stored.get(value)
+            current = field_list.name_of(value) if field_list is not None else None
+            if current is not None:
+                labels[value] = current
+            elif last_known:
+                labels[value] = last_known[0]
+            if field_list is not None and current is None:
+                _report_missing(ref, value, last_known[0] if last_known else value)
+            return value
+        if field_list is None:
+            return value
+        field_id = _list_id_of(field_list, value)
         if field_id is None:
-            field_id = _list_id_of(field_list, ref.name)
-            if field_id is None:
-                _report_missing(ref, None)
-                return ref.name
-        used_ids.add(field_id)
-        name = field_list.name_of(field_id)
-        if name is None:
-            _report_missing(ref, field_id)
-            return ref.name
-        current[field_id] = name
-        if name != ref.name:
-            renames.setdefault(ref.name, name)
-        return name
+            alias_id = _map_get(aliases, value)
+            if alias_id is not None and field_list.has_id(alias_id):
+                field_id = alias_id
+        if field_id is None:
+            _report_missing(ref, None, value)
+            return value
+        labels[field_id] = field_list.name_of(field_id) or value
+        return field_id
 
     resolved = _rewrite_settings(settings, _resolve)
+    return ResolveResult(settings=resolved, labels=labels, missing=missing)
 
-    current_names = set(current.values())
-    new_map: dict[str, str] = {
-        alias: fid
-        for alias, fid in stored_map.items()
-        if fid in used_ids and alias not in current_names
-    }
-    for fid, name in current.items():
-        new_map[name] = fid
 
-    return ResolveResult(
-        settings=resolved,
-        field_ids=new_map,
-        renames=renames,
-        missing=missing,
-        map_changed=new_map != stored_map,
-    )
+# ── names from old tabs (F12) ──────────────────────────────────────────────
+
+
+def translate_names(
+    data: Mapping[str, Any] | None,
+    field_names: Mapping[str, Any] | None,
+    *,
+    allowed_ids: Iterable[str] | None = None,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Names to IDs through the stored `fieldNames`, with no Airtable call
+    (F12: the canvas save of a tab opened before the widget was converted).
+
+    Each §3 reference that is a name `fieldNames` knows, as a current name
+    or an older one, becomes that field's ID, with the tie-break of
+    `_translation_table` (a current name wins over another field's older
+    name; an older name two fields share is left as a name). A name it
+    doesn't know stays a name for the next server pass; an ID stays as it
+    is. `allowed_ids` (None = all) limits the translation to those IDs.
+
+    Returns the translated copy (the input is never mutated) and
+    `{name: id}` for what was translated.
+    """
+    table = _translation_table(clean_field_names(field_names), allowed_ids)
+    translated: dict[str, str] = {}
+
+    def _translate(ref: FieldRef) -> str:
+        value = ref.name
+        if is_field_id(value):
+            return value
+        field_id = _map_get(table, value)
+        if field_id is None:
+            return value
+        translated.setdefault(value, field_id)
+        return field_id
+
+    return _rewrite_settings(data, _translate), translated
+
+
+def referenced_field_ids(settings: Mapping[str, Any] | None) -> list[str]:
+    """The IDs the §3 references hold, in document order, each once."""
+    out: list[str] = []
+    for ref in field_references(settings):
+        if is_field_id(ref.name) and ref.name not in out:
+            out.append(ref.name)
+    return out
+
+
+def holds_field_ids(settings: Mapping[str, Any] | None) -> bool:
+    """Does any §3 reference hold an ID (a converted, or partly converted,
+    widget)?"""
+    return bool(referenced_field_ids(settings))
+
+
+def shows_every_field(widget_type: str | None, settings: Mapping[str, Any] | None) -> bool:
+    """A Table with no chosen columns shows every field of its table (F1,
+    recommendation e): its `fieldNames` keeps every field's current name."""
+    if widget_type != "airtable":
+        return False
+    return not any(ref.role == ROLE_COLUMN for ref in field_references(settings))
+
+
+def build_field_names(
+    settings: Mapping[str, Any] | None,
+    previous: Mapping[str, Any] | None,
+    field_list: FieldList,
+    *,
+    every_field: bool = False,
+) -> dict[str, list[str]]:
+    """The new `fieldNames` (F1, §4.5 step 3) for settings resolved to IDs
+    (`resolve_settings(...).settings`, so a widget still holding names gets
+    the entries of the fields its names resolve to).
+
+    * Each referenced ID the list has: its current name first, then the
+      older names `previous` held for it (a previous current name becomes
+      an older name after a rename). Kept while a setting uses the ID.
+    * A referenced ID the list doesn't have (a deleted field): its previous
+      entry as it was, so it stays shown by its last known name.
+    * IDs no setting uses: dropped, except with `every_field` (a Table that
+      shows every field), which adds every field of the list with its
+      current name only (older names are for referenced fields).
+    """
+    prev = clean_field_names(previous)
+    out: dict[str, list[str]] = {}
+    for field_id in referenced_field_ids(settings):
+        current = field_list.name_of(field_id)
+        if current is None:
+            if field_id in prev:
+                out[field_id] = list(prev[field_id])
+            continue
+        out[field_id] = [current] + [name for name in prev.get(field_id, []) if name != current]
+    if every_field:
+        for info in field_list.fields:
+            if info.id not in out and is_field_id(info.id) and info.name:
+                out[info.id] = [info.name]
+    return out
 
 
 # ── relabelling rows read by ID (F8) ───────────────────────────────────────
-
 
 def relabel_rows(
     rows: Iterable[Mapping[str, Any]], field_list: FieldList
@@ -595,62 +770,3 @@ def relabel_rows(
         out.append(new_row)
     return out, unknown
 
-
-# ── the canvas save's translation (F12) ────────────────────────────────────
-
-
-def stored_current_names(
-    stored_settings: Mapping[str, Any] | None, field_ids: Mapping[str, Any] | None
-) -> dict[str, str]:
-    """id → the name the STORED settings use for it (first in document
-    order). The map alone can't say which of a field's names is current (an
-    alias and the current name both map to the ID); the stored settings can,
-    since the server keeps them on current names (§4.5)."""
-    stored_map = _clean_map(field_ids)
-    out: dict[str, str] = {}
-    for ref in field_references(stored_settings):
-        fid = _map_get(stored_map, ref.name)
-        if fid is not None:
-            out.setdefault(fid, ref.name)
-    return out
-
-
-def translate_names(
-    data: Mapping[str, Any] | None,
-    field_ids: Mapping[str, Any] | None,
-    current_names: Mapping[str, str],
-    picks: Mapping[str, Any] | None = None,
-) -> tuple[dict[str, Any], dict[str, str]]:
-    """The canvas save's translation, with no Airtable call (F12).
-
-    Each incoming reference whose name is in the stored map is replaced by
-    the stored settings' name for that ID (`current_names`, from
-    `stored_current_names`). So an old open tab resaving "Status" after the
-    server renamed it to "State" writes "State", and the save doesn't change
-    the widget's signature.
-
-    Left as sent: a name not in the map, an ID the stored settings don't use,
-    and a name whose incoming pick (F9, `picks`, untrusted) names another ID
-    than the map's. The server verifies those against the field list later
-    (FI-2's `sync_field_names` step 1).
-
-    Returns the translated copy and `{old: new}` for what was translated.
-    """
-    stored_map = _clean_map(field_ids)
-    clean_picks = _clean_map(picks)
-    translated: dict[str, str] = {}
-
-    def _translate(ref: FieldRef) -> str:
-        fid = _map_get(stored_map, ref.name)
-        if fid is None:
-            return ref.name
-        pick = _map_get(clean_picks, ref.name)
-        if pick is not None and pick != fid:
-            return ref.name
-        name = current_names.get(fid)
-        if not name or name == ref.name:
-            return ref.name
-        translated.setdefault(ref.name, name)
-        return name
-
-    return _rewrite_settings(data, _translate), translated

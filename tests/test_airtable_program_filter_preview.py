@@ -670,6 +670,16 @@ class SchemaPermissionPutTests(_ScopedFixture):
         warm = mock.patch("app.routers.airtable._warm_after_config_save")
         warm.start()
         self.addCleanup(warm.stop)
+        # The field-ID sync after a config save (plan_airtable_field_ids
+        # FI-2) reads the field list itself; these tests count D10's own
+        # schema calls, so that read is stubbed out (no list: nothing
+        # written). It is tested in test_airtable_field_id_sync.py.
+        field_ids_read = mock.patch(
+            "app.services.airtable_service.AirtableService.read_field_list_for_sync",
+            new=mock.AsyncMock(return_value=(None, "cache_disabled")),
+        )
+        field_ids_read.start()
+        self.addCleanup(field_ids_read.stop)
         self.component = self._seed_widget(self.LINK)
         self.admin_auth = self._auth(self.ADMIN, roles=["Hub Admin"])
         lock = self.client.put(f"/v2/tabs/{self.root['documentId']}/lock", json={},

@@ -1143,6 +1143,15 @@ class AirtableService:
     # path ignores both (any marker = no hints, as before). `get_field_list`
     # uses them: a refusal is a fact about one token, so it must not stop a
     # widget on the same table whose own token can read the schema.
+    #
+    # A refusal is ALSO recorded under a key of its own per token (FI-2,
+    # plan_airtable_field_ids §4.2): the shared marker holds one token at a
+    # time, so two refused tokens on one table overwrote each other's and
+    # each request read live again. `get_field_list` reads the per-token key
+    # for refusals and the shared marker for `failed` reads (rate limit,
+    # network, 5xx, unknown table), which concern every token. The shared
+    # marker is still written for a refusal too, so the hints path sees
+    # exactly what it saw before.
     async def _mark_schema_unavailable(
         self,
         cache: CacheService,
@@ -1152,16 +1161,27 @@ class AirtableService:
         status: str = "failed",
         api_key: str | None = None,
     ) -> None:
+        fingerprint = self._token_fingerprint(api_key)
+        marker = {
+            "reason": reason,
+            "status": status,
+            "token": fingerprint,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+        ttl = self._settings.AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS
         await cache.set(
-            f"{cache_key}{self._SCHEMA_NEGATIVE_CACHE_SUFFIX}",
-            {
-                "reason": reason,
-                "status": status,
-                "token": self._token_fingerprint(api_key),
-                "checked_at": datetime.now(timezone.utc).isoformat(),
-            },
-            ttl_seconds=self._settings.AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS,
+            f"{cache_key}{self._SCHEMA_NEGATIVE_CACHE_SUFFIX}", marker, ttl_seconds=ttl
         )
+        if status == "no_permission" and fingerprint:
+            await cache.set(
+                self._schema_refusal_key(cache_key, fingerprint), marker, ttl_seconds=ttl
+            )
+
+    @classmethod
+    def _schema_refusal_key(cls, cache_key: str, fingerprint: str) -> str:
+        """The per-token refusal marker's key: the table's schema key plus
+        the token's fingerprint (never the token)."""
+        return f"{cache_key}{cls._SCHEMA_NEGATIVE_CACHE_SUFFIX}:{fingerprint}"
 
     @staticmethod
     def _token_fingerprint(api_key: str | None) -> str | None:
@@ -1441,12 +1461,14 @@ class AirtableService:
         * `"cache_disabled"`: no cache, no Airtable call (same dampener as
           `fetch_table_field_hints`: a per-viewer path must not fire a live
           schema read per request while the cache is down);
-        * `"unavailable"`: a recent read failed (the schema negative marker),
-          no Airtable call. The marker stops the call when the failure says
-          something about the table or about THIS token: any `failed` read
-          (rate limit, network, 5xx), or a refusal of this same token. A
-          refusal of ANOTHER token says nothing about this one, so it is
-          ignored and this token gets its own live read;
+        * `"unavailable"`: a recent read failed, no Airtable call. It stops
+          the call when the failure says something about the table or about
+          THIS token: any `failed` read (rate limit, network, 5xx; the
+          shared marker), or a refusal of this same token (its own
+          per-token marker). A refusal of ANOTHER token says nothing about
+          this one, so it is ignored and this token gets its own live read,
+          once: its own refusal is then remembered under its own key, so two
+          refused tokens don't reset each other;
         * `"no_permission"` / `"failed"`: from the live read.
 
         An entry written before the field list existed (bare hints) counts
@@ -1466,22 +1488,49 @@ class AirtableService:
             )
             if field_list is not None:
                 return field_list, "ok"
+        fingerprint = self._token_fingerprint(api_key)
+        if fingerprint and await cache.get(
+            self._schema_refusal_key(cache_key, fingerprint)
+        ) is not None:
+            return None, "unavailable"
         marker = await cache.get(f"{cache_key}{self._SCHEMA_NEGATIVE_CACHE_SUFFIX}")
-        if marker is not None and not self._marker_is_another_tokens_refusal(marker, api_key):
+        if marker is not None and not self._marker_is_a_refusal(marker):
             return None, "unavailable"
         return await self.refresh_field_list(
             base_id=base_id, table_id=table_id, api_key=api_key
         )
 
-    @classmethod
-    def _marker_is_another_tokens_refusal(cls, marker: Any, api_key: str) -> bool:
-        """True only for a marker that records `no_permission` for a token
-        other than `api_key`. A marker without these details (written before
-        they existed) is honoured as before."""
-        if not isinstance(marker, dict) or marker.get("status") != "no_permission":
-            return False
-        marked_by = marker.get("token")
-        return bool(marked_by) and marked_by != cls._token_fingerprint(api_key)
+    async def read_field_list_for_sync(
+        self, *, base_id: str, table_id: str, api_key: str, fresh: bool
+    ) -> tuple[FieldList | None, str]:
+        """The field list for a per-request `sync_field_ids` trigger (the
+        config save, FI-2; a background read, FI-3): `refresh_field_list`
+        when `fresh` (this token has not been checked yet), else
+        `get_field_list`. With the cache disabled it makes no Airtable call
+        at all (`cache_disabled`), like `get_field_list`: every Save PUTs
+        the config of every Airtable widget on the canvas, so a live schema
+        read each time would multiply on exactly the degraded path. The job
+        (FI-5) refreshes on its own schedule instead."""
+        if not get_cache_service().enabled:
+            return None, "cache_disabled"
+        if fresh:
+            return await self.refresh_field_list(
+                base_id=base_id, table_id=table_id, api_key=api_key
+            )
+        return await self.get_field_list(base_id=base_id, table_id=table_id, api_key=api_key)
+
+    @staticmethod
+    def _marker_is_a_refusal(marker: Any) -> bool:
+        """True for a shared marker that records a refusal (`no_permission`)
+        with the token that got it: refusals are read from their per-token
+        key, so the shared copy (kept for the hints path) never stops the
+        field list. A marker without these details (written before they
+        existed) is honoured as before, like a `failed` one."""
+        return (
+            isinstance(marker, dict)
+            and marker.get("status") == "no_permission"
+            and bool(marker.get("token"))
+        )
 
     async def refresh_field_list(
         self, *, base_id: str, table_id: str, api_key: str

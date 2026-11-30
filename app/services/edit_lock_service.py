@@ -1249,6 +1249,25 @@ def renew(db: Session, session: EditSession, node: LockNode) -> LockGrant:
     )
 
 
+def is_edit_locked(db: Session, node: LockNode) -> bool:
+    """Is anyone editing `node` right now? True when `node`'s own row or
+    any ancestor's (sub-grid, canvas tab, root tab of a variant, SBN
+    parents: the same chain `require_live_session` accepts a session on) is
+    held and not stale, whoever holds it. A nav-tab lock is never in the
+    chain (structure-only, see this module's docstring).
+
+    For server-side writers that must not rewrite something an editor has
+    open (plan_airtable_field_ids_2026-11-26.md §4.5, lock rule: the field-
+    ID sync job and background reads skip such a component). Reads only:
+    never acquires, renews or breaks a lock."""
+    chain = [node] + ancestors(db, node)
+    for _node, row in _node_rows(db, chain):
+        locked, locked_by, locked_at, _token = _locked_quad(row)
+        if locked and locked_by and not is_lock_stale(locked_at):
+            return True
+    return False
+
+
 def refuse_if_any_held(db: Session, nodes: list[LockNode], holder: str) -> None:
     """§5.4, decision 9 — reorder's session-EXEMPT check: no token
     required, but refused (`LockConflictError`, the same lock-conflict

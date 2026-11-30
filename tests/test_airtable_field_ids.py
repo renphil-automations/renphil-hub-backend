@@ -1,6 +1,7 @@
-"""FI-1 of plan_airtable_field_ids_2026-11-26.md: the field list cache (§4.2),
-the resolver, `relabel_rows` and `translate_names` (§4.3, §4.5). Nothing reads
-by ID yet; these are the pure helpers and the service's cache methods.
+"""FI-1 and FI-2 of plan_airtable_field_ids_2026-11-26.md: the field list cache
+(§4.2), the ID format check, the resolver, `translate_names`, the `fieldNames`
+builder and `relabel_rows` (§4.3, §4.5), for settings saved by field ID (F14).
+These are the pure helpers and the service's cache methods.
 
 Airtable is never called: the service tests patch `pyairtable.Api` with the
 fake from `test_airtable_widget_cache`, and use its in-memory cache.
@@ -32,10 +33,16 @@ from app.helpers.airtable_field_ids import (
     ROLE_SUM,
     FieldInfo,
     FieldList,
+    build_field_names,
+    clean_field_names,
+    current_field_names,
     field_references,
+    holds_field_ids,
+    is_field_id,
+    referenced_field_ids,
     relabel_rows,
     resolve_settings,
-    stored_current_names,
+    shows_every_field,
     translate_names,
 )
 # Imported as a module, not by class name: a TestCase class imported here
@@ -255,141 +262,245 @@ class FieldReferenceTests(unittest.TestCase):
 
 
 # ══════════════════════════════════════════════════════════════════════
-#   resolve_settings (§4.3)
+#   is_field_id (F9, F14)
 # ══════════════════════════════════════════════════════════════════════
 
 
-class ResolveSettingsTests(unittest.TestCase):
-    FULL_MAP = {
-        "Name": "fldName", "Status": "fldStatus", "Amount": "fldAmount",
-        "Email": "fldEmail", "Program": "fldProgram",
-    }
+def fid(tag: str) -> str:
+    """A valid field ID built from an alphanumeric tag (`fldStatus00000000`)."""
+    out = ("fld" + tag + "0" * 14)[:17]
+    assert is_field_id(out), out
+    return out
 
+
+class IsFieldIdTests(unittest.TestCase):
+    def test_the_format(self) -> None:
+        self.assertTrue(is_field_id("fldAbCdEfGh1234567"[:17]))
+        self.assertTrue(is_field_id("fld" + "0" * 14))
+        for bad in (
+            "fld" + "A" * 13,  # too short
+            "fld" + "A" * 15,  # too long
+            "FLD" + "A" * 14,  # case-sensitive prefix
+            "fl" + "A" * 15,
+            " fld" + "A" * 14,
+            "fld" + "A" * 14 + " ",
+            "fld" + "A" * 14 + "\n",  # `$` would let this through
+            "fld" + "A" * 13 + "_",
+            "fld" + "A" * 13 + "}",
+            "fld" + "١" * 14,  # non-ASCII digits
+            "fld}&{Email" + "A" * 6,
+            "Status",
+            "",
+            None,
+            17,
+            ["fld" + "A" * 14],
+        ):
+            with self.subTest(bad=bad):
+                self.assertFalse(is_field_id(bad))
+
+    def test_only_an_id_may_go_into_a_formula_unvalidated(self) -> None:
+        # The guard FI-3's formula callers rely on: anything that passes is a
+        # plain token, so `{...}` can't be closed or escaped from it.
+        from app.helpers import airtable_formulas as af
+
+        for value in ("fld" + "A" * 14, fid("Status")):
+            self.assertTrue(is_field_id(value))
+            self.assertEqual(af.field_ref(value), "{" + value + "}")
+        for value in ("fld" + "A" * 13 + "}", "fld}{x" + "A" * 11):
+            self.assertFalse(is_field_id(value))
+
+
+# ══════════════════════════════════════════════════════════════════════
+#   fieldNames helpers
+# ══════════════════════════════════════════════════════════════════════
+
+
+class FieldNamesHelperTests(unittest.TestCase):
+    def test_clean_drops_malformed_entries(self) -> None:
+        raw = {
+            fid("A"): ["Status", "Old", "Status", "", 5, "  "],
+            fid("B"): [],
+            fid("C"): "Status",
+            "Status": ["x"],
+            "fldShort": ["x"],
+            fid("D"): ["Amount"],
+        }
+        before = copy.deepcopy(raw)
+        self.assertEqual(
+            clean_field_names(raw), {fid("A"): ["Status", "Old"], fid("D"): ["Amount"]}
+        )
+        self.assertEqual(raw, before)
+        self.assertEqual(clean_field_names(None), {})
+        self.assertEqual(clean_field_names(["x"]), {})
+
+    def test_current_names_never_show_the_older_ones(self) -> None:
+        raw = {fid("A"): ["State", "Status"], fid("B"): ["Amount"]}
+        self.assertEqual(current_field_names(raw), {fid("A"): "State", fid("B"): "Amount"})
+
+    def test_holds_ids_and_shows_every_field(self) -> None:
+        self.assertFalse(holds_field_ids({"selectedColumns": ["Status"]}))
+        self.assertTrue(holds_field_ids({"sumField": fid("S"), "aggregation": "sum"}))
+        self.assertTrue(holds_field_ids({"filters": [{"field": fid("S"), "operator": "eq", "value": 1}]}))
+        self.assertEqual(
+            referenced_field_ids({"selectedColumns": [fid("A"), "B", fid("A")], "groupField": fid("C")}),
+            [fid("C"), fid("A")],
+        )
+        self.assertTrue(shows_every_field("airtable", {}))
+        self.assertTrue(shows_every_field("airtable", {"selectedColumns": ["", None]}))
+        self.assertFalse(shows_every_field("airtable", {"selectedColumns": ["Status"]}))
+        self.assertFalse(shows_every_field("airtable_metric", {}))
+        self.assertFalse(shows_every_field("chart", {}))
+
+
+# ══════════════════════════════════════════════════════════════════════
+#   resolve_settings (§4.3)
+# ══════════════════════════════════════════════════════════════════════
+
+NAME, STATUS, AMOUNT, EMAIL, PROGRAM = (
+    fid("Name"), fid("Status"), fid("Amount"), fid("Email"), fid("Program"),
+)
+FULL = [(NAME, "Name"), (STATUS, "Status"), (AMOUNT, "Amount"), (EMAIL, "Email"), (PROGRAM, "Program")]
+
+
+def _converted_table_settings() -> dict:
+    """`_table_settings()` as a converted widget stores it."""
+    by_name = {name: field_id for field_id, name in FULL}
+    out, translated = translate_names(
+        _table_settings(), {field_id: [name] for name, field_id in by_name.items()}
+    )
+    assert set(translated) == set(by_name), translated
+    return out
+
+
+class ResolveSettingsTests(unittest.TestCase):
     def _list(self, **renamed: str) -> FieldList:
-        names = {fid: name for name, fid in self.FULL_MAP.items()}
-        for fid, new in renamed.items():
-            names[fid] = new
+        names = dict(FULL)
+        for field_id, new in renamed.items():
+            names[field_id] = new
         return _fl(list(names.items()))
 
-    def test_no_field_list_changes_nothing(self) -> None:
+    def test_result_unpacks(self) -> None:
+        settings, labels, missing = resolve_settings({}, None, None)
+        self.assertEqual((settings, labels, missing), ({}, {}, []))
+
+    def test_no_field_list_resolves_nothing(self) -> None:
         settings = _table_settings()
-        result = resolve_settings(settings, {"Name": "fldName"}, None)
+        result = resolve_settings(settings, {NAME: ["Name"]}, None)
         self.assertEqual(result.settings, settings)
         self.assertIsNot(result.settings, settings)
-        self.assertEqual(result.field_ids, {"Name": "fldName"})
-        self.assertEqual(result.renames, {})
+        self.assertEqual(result.labels, {})
         self.assertEqual(result.missing, [])
-        self.assertFalse(result.changed)
 
-    def test_unmapped_names_fill_the_map(self) -> None:
-        settings = _table_settings()
-        result = resolve_settings(settings, None, self._list())
+    def test_no_field_list_labels_ids_from_field_names(self) -> None:
+        settings = {"selectedColumns": [STATUS, "Name", AMOUNT]}
+        result = resolve_settings(settings, {STATUS: ["State", "Status"]}, None)
         self.assertEqual(result.settings, settings)
-        self.assertEqual(result.field_ids, self.FULL_MAP)
-        self.assertEqual(result.renames, {})
+        self.assertEqual(result.labels, {STATUS: "State"})
+        # A deleted field is decided only from a list.
         self.assertEqual(result.missing, [])
-        self.assertTrue(result.map_changed)
-        self.assertTrue(result.changed)
 
-    def test_complete_map_and_no_rename_is_unchanged(self) -> None:
-        result = resolve_settings(_table_settings(), self.FULL_MAP, self._list())
-        self.assertFalse(result.changed)
-        self.assertEqual(result.field_ids, self.FULL_MAP)
-
-    def test_rename_rewrites_every_reference_and_nothing_else(self) -> None:
+    def test_every_name_becomes_its_id_and_nothing_else_changes(self) -> None:
         settings = _table_settings()
         before = copy.deepcopy(settings)
-        result = resolve_settings(
-            settings, self.FULL_MAP, self._list(fldStatus="State", fldAmount="Total")
-        )
+        result = resolve_settings(settings, None, self._list())
         self.assertEqual(settings, before, "input must not be mutated")
-        self.assertEqual(result.renames, {"Status": "State", "Amount": "Total"})
-        expected = copy.deepcopy(before)
-        expected["selectedColumns"] = ["Name", "State", "Total"]
-        expected["defaultSort"]["field"] = "Total"
-        expected["defaultGroup"]["field"] = "State"
-        expected["filters"]["items"][0]["field"] = "State"
-        expected["filters"]["items"][1]["items"][0]["field"] = "Total"
-        self.assertEqual(result.settings, expected)
-        # Current names added; old names kept as aliases.
-        self.assertEqual(
-            result.field_ids,
-            {**self.FULL_MAP, "State": "fldStatus", "Total": "fldAmount"},
-        )
-        self.assertTrue(result.changed)
+        self.assertEqual(result.settings, _converted_table_settings())
+        self.assertEqual(result.settings["title"], "Grants")
+        self.assertEqual(result.settings["sourceUrl"], before["sourceUrl"])
+        self.assertEqual(result.settings["filters"]["items"][1]["items"][0]["value"], 5)
+        self.assertEqual(result.labels, {fid_: name for fid_, name in FULL})
+        self.assertEqual(result.missing, [])
 
-    def test_email_and_program_columns_follow_their_ids(self) -> None:
-        result = resolve_settings(
-            _table_settings(), self.FULL_MAP,
-            self._list(fldEmail="Owner Email", fldProgram="Program Area"),
-        )
-        self.assertEqual(result.settings["personalizeColumn"], "Owner Email")
-        self.assertEqual(result.settings["programFilterColumn"], "Program Area")
+    def test_ids_are_kept_and_labelled_with_current_names(self) -> None:
+        converted = _converted_table_settings()
+        result = resolve_settings(converted, None, self._list(**{STATUS: "State", AMOUNT: "Total"}))
+        self.assertEqual(result.settings, converted, "a rename changes nothing saved")
+        self.assertEqual(result.labels[STATUS], "State")
+        self.assertEqual(result.labels[AMOUNT], "Total")
 
-    def test_name_reuse_follows_the_original_field(self) -> None:
+    def test_names_and_ids_in_one_widget(self) -> None:
+        settings = {"selectedColumns": [NAME, "Status"], "defaultSort": {"field": "Amount", "direction": "asc"}}
+        result = resolve_settings(settings, None, self._list())
+        self.assertEqual(result.settings["selectedColumns"], [NAME, STATUS])
+        self.assertEqual(result.settings["defaultSort"], {"field": AMOUNT, "direction": "asc"})
+
+    def test_email_and_program_columns_are_converted_too(self) -> None:
+        result = resolve_settings(_table_settings(), None, self._list())
+        self.assertEqual(result.settings["personalizeColumn"], EMAIL)
+        self.assertEqual(result.settings["programFilterColumn"], PROGRAM)
+
+    def test_name_reuse_an_id_follows_the_original_field(self) -> None:
         # "Status" renamed to "State", and a NEW field took the name "Status".
-        fl = _fl([
-            ("fldName", "Name"), ("fldStatus", "State"), ("fldNew", "Status"),
-            ("fldAmount", "Amount"), ("fldEmail", "Email"), ("fldProgram", "Program"),
-        ])
-        result = resolve_settings(_table_settings(), self.FULL_MAP, fl)
-        self.assertEqual(result.renames, {"Status": "State"})
-        self.assertIn("State", result.settings["selectedColumns"])
-        self.assertNotIn("fldNew", result.field_ids.values())
-        # The alias stays: no referenced field's current name took it (the
-        # new "Status" isn't referenced), so a stale save still resolves.
-        self.assertEqual(result.field_ids["Status"], "fldStatus")
+        new = fid("New")
+        fl = _fl([(STATUS, "State"), (new, "Status")])
+        result = resolve_settings({"groupField": STATUS}, {STATUS: ["Status"]}, fl)
+        self.assertEqual(result.settings["groupField"], STATUS)
+        self.assertEqual(result.labels, {STATUS: "State"})
 
-    def test_alias_resolves_a_stale_reference(self) -> None:
-        # Map after an earlier rename: both names point at fldStatus.
-        stored_map = {**self.FULL_MAP, "State": "fldStatus"}
-        stale = {"sumField": "Status", "aggregation": "sum"}
-        result = resolve_settings(stale, stored_map, self._list(fldStatus="State"))
-        self.assertEqual(result.settings["sumField"], "State")
-        self.assertEqual(result.renames, {"Status": "State"})
+    def test_name_reuse_a_saved_name_follows_its_current_holder(self) -> None:
+        # §4.3: a name still saved follows the name's current holder, as
+        # today, even when fieldNames knows it as an older name.
+        new = fid("New")
+        fl = _fl([(STATUS, "State"), (new, "Status")])
+        result = resolve_settings({"groupField": "Status"}, {STATUS: ["State", "Status"]}, fl)
+        self.assertEqual(result.settings["groupField"], new)
 
-    def test_alias_dropped_when_a_referenced_field_takes_the_name(self) -> None:
-        # fldA was "Status", renamed "State"; fldB (also referenced) is now
-        # named "Status". The current name wins over the alias.
-        stored_map = {"Status": "fldA", "Stage": "fldB"}
-        fl = _fl([("fldA", "State"), ("fldB", "Status")])
-        settings = {"selectedColumns": ["Status", "Stage"]}
-        result = resolve_settings(settings, stored_map, fl)
-        self.assertEqual(result.settings["selectedColumns"], ["State", "Status"])
-        self.assertEqual(result.field_ids, {"State": "fldA", "Status": "fldB", "Stage": "fldB"})
+    def test_a_stale_name_is_placed_through_an_older_name(self) -> None:
+        # The widget still holds "Status"; the field is now "State" and no
+        # field is called "Status".
+        fl = self._list(**{STATUS: "State"})
+        result = resolve_settings(
+            {"sumField": "Status", "aggregation": "sum"}, {STATUS: ["State", "Status"]}, fl
+        )
+        self.assertEqual(result.settings["sumField"], STATUS)
+        self.assertEqual(result.labels, {STATUS: "State"})
+        self.assertEqual(result.missing, [])
 
-    def test_entries_for_unused_ids_are_dropped(self) -> None:
-        stored_map = {**self.FULL_MAP, "Old Column": "fldGone"}
-        result = resolve_settings(_table_settings(), stored_map, self._list())
-        self.assertNotIn("Old Column", result.field_ids)
-        self.assertTrue(result.map_changed)
+    def test_an_older_name_two_fields_share_places_nothing(self) -> None:
+        other = fid("Other")
+        fl = _fl([(STATUS, "State"), (other, "Stage")])
+        names = {STATUS: ["State", "Status"], other: ["Stage", "Status"]}
+        result = resolve_settings({"groupField": "Status"}, names, fl)
+        self.assertEqual(result.settings["groupField"], "Status")
+        self.assertEqual([(m.name, m.field_id) for m in result.missing], [("Status", None)])
 
-    def test_deleted_mapped_field_is_missing_with_its_role(self) -> None:
-        names = {fid: name for name, fid in self.FULL_MAP.items() if fid != "fldStatus"}
-        result = resolve_settings(_table_settings(), self.FULL_MAP, _fl(list(names.items())))
+    def test_an_older_name_of_a_deleted_field_places_nothing(self) -> None:
+        fl = _fl([(NAME, "Name")])
+        result = resolve_settings({"groupField": "Status"}, {STATUS: ["State", "Status"]}, fl)
+        self.assertEqual(result.settings["groupField"], "Status")
+        self.assertEqual(len(result.missing), 1)
+
+    def test_deleted_id_is_missing_with_its_role_and_last_known_name(self) -> None:
+        names = [(f, n) for f, n in FULL if f != STATUS]
+        result = resolve_settings(
+            _converted_table_settings(), {STATUS: ["Status", "Stage"]}, _fl(names)
+        )
         self.assertEqual(
             [(m.name, m.role, m.field_id) for m in result.missing],
             [
-                ("Status", ROLE_FILTER, "fldStatus"),
-                ("Status", ROLE_GROUP, "fldStatus"),
-                ("Status", ROLE_COLUMN, "fldStatus"),
+                ("Status", ROLE_FILTER, STATUS),
+                ("Status", ROLE_GROUP, STATUS),
+                ("Status", ROLE_COLUMN, STATUS),
             ],
         )
-        # Left as saved, and the entry is kept so it stays reported.
-        self.assertIn("Status", result.settings["selectedColumns"])
-        self.assertEqual(result.field_ids["Status"], "fldStatus")
-        self.assertEqual(result.renames, {})
+        # Kept as saved, and still labelled so it is shown by name.
+        self.assertIn(STATUS, result.settings["selectedColumns"])
+        self.assertEqual(result.labels[STATUS], "Status")
 
-    def test_unmapped_missing_name_has_no_id(self) -> None:
-        result = resolve_settings({"groupField": "Ghost"}, None, _list(Name="fldA"))
+    def test_deleted_id_without_field_names_is_named_by_its_id(self) -> None:
+        result = resolve_settings({"groupField": STATUS}, None, _fl([(NAME, "Name")]))
+        self.assertEqual([(m.name, m.field_id) for m in result.missing], [(STATUS, STATUS)])
+        self.assertNotIn(STATUS, result.labels)
+
+    def test_unknown_name_is_missing_without_an_id(self) -> None:
+        result = resolve_settings({"groupField": "Ghost"}, None, _list(Name=NAME))
         self.assertEqual(len(result.missing), 1)
-        self.assertEqual(result.missing[0].field_id, None)
+        self.assertIsNone(result.missing[0].field_id)
         self.assertEqual(result.missing[0].role, ROLE_GROUP_FIELD)
-        self.assertEqual(result.field_ids, {})
-        self.assertFalse(result.changed)
+        self.assertEqual(result.settings["groupField"], "Ghost")
 
     def test_missing_active_flags(self) -> None:
-        fl = _list(Name="fldA")
+        fl = _list(Name=NAME)
         cases = [
             ({"personalizeEnabled": False, "personalizeColumn": "E"}, False),
             ({"personalizeEnabled": True, "personalizeColumn": "E"}, True),
@@ -406,6 +517,9 @@ class ResolveSettingsTests(unittest.TestCase):
             ({"drilldownTitleField": "T"}, False),
             ({"clickAction": "modal", "drilldownTitleField": "T"}, True),
             ({"filters": [{"field": "F", "operator": "eq", "value": 1}]}, True),
+            # The same rules for a deleted ID.
+            ({"aggregation": "sum", "sumField": STATUS}, True),
+            ({"aggregation": "count", "sumField": STATUS}, False),
         ]
         for settings, active in cases:
             with self.subTest(settings=settings):
@@ -415,17 +529,24 @@ class ResolveSettingsTests(unittest.TestCase):
     def test_chart_count_field_equal_to_the_group_field_is_inactive(self) -> None:
         # `_chart_count_field` ignores a count field that is the group field.
         settings = {"groupField": "G", "countField": " G ", "countDistinct": True}
-        result = resolve_settings(settings, None, _list(Name="fldA"))
+        result = resolve_settings(settings, None, _list(Name=NAME))
         self.assertEqual(
             {(m.role, m.active) for m in result.missing},
             {(ROLE_GROUP_FIELD, True), (ROLE_COUNT, False)},
         )
         other = {"groupField": "G", "countField": "C", "countDistinct": True}
-        result = resolve_settings(other, None, _list(G="fldG"))
+        result = resolve_settings(other, None, _list(G=fid("G")))
         self.assertEqual([(m.role, m.active) for m in result.missing], [(ROLE_COUNT, True)])
+        # Both saved as the same ID: the same rule.
+        same = {"groupField": STATUS, "countField": STATUS, "countDistinct": True}
+        result = resolve_settings(same, None, _list(Name=NAME))
+        self.assertEqual(
+            {(m.role, m.active) for m in result.missing},
+            {(ROLE_GROUP_FIELD, True), (ROLE_COUNT, False)},
+        )
 
     def test_detail_fields_need_the_click_through_and_a_title(self) -> None:
-        fl = _list(Title="fldT")
+        fl = _list(Title=fid("T"))
         cases = [
             ({"drilldownFields": ["D"]}, False),
             ({"clickAction": "modal", "drilldownFields": ["D"]}, False),
@@ -441,7 +562,7 @@ class ResolveSettingsTests(unittest.TestCase):
                 )
 
     def test_filter_rows_the_compiler_drops_are_inactive(self) -> None:
-        fl = _list(Name="fldA")
+        fl = _list(Name=NAME)
 
         def cond(**extra):
             return {"field": "Gone", "operator": "eq", "value": "x", **extra}
@@ -486,21 +607,22 @@ class ResolveSettingsTests(unittest.TestCase):
         # resolver calls the row in use (the rejected one raises instead).
         from app.helpers import airtable_formulas as af
 
-        fl = _list(Name="fldA")
-        trees = [
-            [{"field": "Gone", "operator": "eq", "value": "x"}],
-            [{"field": "Gone", "operator": "between", "value": "x"}],
-            [{"field": "Gone", "operator": "eq", "value": ""}],
-            {"type": "group", "conjunction": "xor", "items": [
-                {"field": "Gone", "operator": "eq", "value": "x"},
-            ]},
-            {"field": "Gone", "operator": "eq", "value": "x"},
-        ]
-        for tree in trees:
-            with self.subTest(tree=tree):
-                compiled = af.widget_filters_clause(tree) is not None
-                result = resolve_settings({"filters": tree}, None, fl)
-                self.assertEqual([m.active for m in result.missing], [compiled])
+        fl = _list(Name=NAME)
+        for field in ("Gone", fid("Gone")):
+            trees = [
+                [{"field": field, "operator": "eq", "value": "x"}],
+                [{"field": field, "operator": "between", "value": "x"}],
+                [{"field": field, "operator": "eq", "value": ""}],
+                {"type": "group", "conjunction": "xor", "items": [
+                    {"field": field, "operator": "eq", "value": "x"},
+                ]},
+                {"field": field, "operator": "eq", "value": "x"},
+            ]
+            for tree in trees:
+                with self.subTest(tree=tree):
+                    compiled = af.widget_filters_clause(tree) is not None
+                    result = resolve_settings({"filters": tree}, None, fl)
+                    self.assertEqual([m.active for m in result.missing], [compiled])
 
     def test_conditions_past_the_compiler_limit_are_inactive(self) -> None:
         from app.helpers.airtable_formulas import MAX_FILTER_CONDITIONS
@@ -511,7 +633,7 @@ class ResolveSettingsTests(unittest.TestCase):
         ]
         # A row with no field still spends the compiler's budget.
         filters.insert(0, {"field": "", "operator": "eq", "value": "x"})
-        result = resolve_settings({"filters": filters}, None, _list(Name="fldA"))
+        result = resolve_settings({"filters": filters}, None, _list(Name=NAME))
         active = [m.name for m in result.missing if m.active]
         inactive = [m.name for m in result.missing if not m.active]
         self.assertEqual(len(active), MAX_FILTER_CONDITIONS - 1)
@@ -520,76 +642,68 @@ class ResolveSettingsTests(unittest.TestCase):
             [f"F{i}" for i in range(MAX_FILTER_CONDITIONS - 1, MAX_FILTER_CONDITIONS + 2)],
         )
 
-    def test_dropped_filter_rows_are_still_renamed(self) -> None:
+    def test_dropped_filter_rows_are_still_converted(self) -> None:
         settings = {"filters": [{"field": "Status", "operator": "between", "value": 1}]}
-        result = resolve_settings(settings, {"Status": "fldS"}, _fl([("fldS", "State")]))
-        self.assertEqual(result.settings["filters"][0]["field"], "State")
-        self.assertEqual(result.renames, {"Status": "State"})
+        result = resolve_settings(settings, None, _fl([(STATUS, "Status")]))
+        self.assertEqual(result.settings["filters"][0]["field"], STATUS)
 
     def test_padded_name_resolves_through_the_list(self) -> None:
         # Readers strip these names today, so padding is not "deleted".
+        org = fid("Org")
         settings = {
             "aggregation": "count", "countDistinct": True, "countField": " Org ",
             "groupField": "Status ",
             "filters": [{"field": " Status", "operator": "eq", "value": "A"}],
         }
-        result = resolve_settings(settings, None, _list(Org="fldO", Status="fldS"))
+        result = resolve_settings(settings, None, _fl([(org, "Org"), (STATUS, "Status")]))
         self.assertEqual(result.missing, [])
-        self.assertEqual(result.settings["countField"], "Org")
-        self.assertEqual(result.settings["groupField"], "Status")
-        self.assertEqual(result.settings["filters"][0]["field"], "Status")
-        self.assertEqual(result.field_ids, {"Org": "fldO", "Status": "fldS"})
-        self.assertEqual(
-            result.renames, {" Org ": "Org", "Status ": "Status", " Status": "Status"}
-        )
-        self.assertTrue(result.changed)
+        self.assertEqual(result.settings["countField"], org)
+        self.assertEqual(result.settings["groupField"], STATUS)
+        self.assertEqual(result.settings["filters"][0]["field"], STATUS)
 
-    def test_padded_name_resolves_through_the_map_first(self) -> None:
-        # "Status" is an alias of fldOld (renamed "State"); a NEW field took
-        # "Status". The padded stale name still follows the map (F6).
-        fl = _fl([("fldOld", "State"), ("fldNew", "Status")])
-        result = resolve_settings({"sumField": " Status "}, {"Status": "fldOld"}, fl)
-        self.assertEqual(result.settings["sumField"], "State")
-        self.assertNotIn("fldNew", result.field_ids.values())
+    def test_padded_stale_name_is_placed_through_field_names(self) -> None:
+        fl = _fl([(STATUS, "State")])
+        result = resolve_settings({"sumField": " Status "}, {STATUS: ["State", "Status"]}, fl)
+        self.assertEqual(result.settings["sumField"], STATUS)
 
     def test_exact_name_wins_over_the_stripped_one(self) -> None:
-        fl = _fl([("fldA", "Status"), ("fldB", " Status")])
+        padded = fid("Padded")
+        fl = _fl([(STATUS, "Status"), (padded, " Status")])
         result = resolve_settings({"selectedColumns": [" Status"]}, None, fl)
-        self.assertEqual(result.field_ids, {" Status": "fldB"})
-        self.assertEqual(result.renames, {})
+        self.assertEqual(result.settings["selectedColumns"], [padded])
 
     def test_padded_name_of_a_gone_field_is_still_missing(self) -> None:
-        result = resolve_settings({"groupField": " Ghost "}, None, _list(Name="fldA"))
+        result = resolve_settings({"groupField": " Ghost "}, None, _list(Name=NAME))
         self.assertEqual([(m.name, m.field_id) for m in result.missing], [(" Ghost ", None)])
         self.assertEqual(result.settings["groupField"], " Ghost ")
 
-    def test_rename_collision_in_a_list_collapses(self) -> None:
-        # An alias and the current name of the same field in one list.
-        stored_map = {"Status": "fldS", "State": "fldS"}
-        fl = _fl([("fldS", "State")])
-        result = resolve_settings({"drilldownFields": ["Status", "State"]}, stored_map, fl)
-        self.assertEqual(result.settings["drilldownFields"], ["State"])
-        result = resolve_settings({"drilldownFields": ["State", "Status"]}, stored_map, fl)
-        self.assertEqual(result.settings["drilldownFields"], ["State"])
+    def test_a_name_and_the_id_of_one_field_in_a_list_collapse(self) -> None:
+        fl = _fl([(STATUS, "Status")])
+        result = resolve_settings({"drilldownFields": ["Status", STATUS]}, None, fl)
+        self.assertEqual(result.settings["drilldownFields"], [STATUS])
+        result = resolve_settings({"drilldownFields": [STATUS, "Status"]}, None, fl)
+        self.assertEqual(result.settings["drilldownFields"], [STATUS])
 
     def test_saved_duplicate_stays_as_saved(self) -> None:
-        result = resolve_settings({"selectedColumns": ["A", "A"]}, None, _list(A="fldA"))
-        self.assertEqual(result.settings["selectedColumns"], ["A", "A"])
+        result = resolve_settings({"selectedColumns": ["A", "A"]}, None, _list(A=fid("A")))
+        self.assertEqual(result.settings["selectedColumns"], [fid("A"), fid("A")])
+        result = resolve_settings({"selectedColumns": [STATUS, STATUS]}, None, _fl([(STATUS, "S")]))
+        self.assertEqual(result.settings["selectedColumns"], [STATUS, STATUS])
 
-    def test_bad_map_entries_are_ignored(self) -> None:
-        stored_map = {"Name": "", "": "fldX", "Status": None, "Amount": 5}
-        result = resolve_settings({"selectedColumns": ["Name"]}, stored_map, _list(Name="fldName"))
-        self.assertEqual(result.field_ids, {"Name": "fldName"})
+    def test_bad_field_names_entries_are_ignored(self) -> None:
+        names = {STATUS: "Status", "Name": [NAME], fid("X"): [None, ""]}
+        result = resolve_settings({"selectedColumns": [STATUS]}, names, None)
+        self.assertEqual(result.labels, {})
 
     def test_legacy_flat_filter_list(self) -> None:
         settings = {"filters": [{"field": "Status", "operator": "eq", "value": "A"}]}
-        result = resolve_settings(settings, {"Status": "fldS"}, _fl([("fldS", "State")]))
-        self.assertEqual(result.settings["filters"], [{"field": "State", "operator": "eq", "value": "A"}])
+        result = resolve_settings(settings, None, _fl([(STATUS, "Status")]))
+        self.assertEqual(result.settings["filters"], [{"field": STATUS, "operator": "eq", "value": "A"}])
 
     def test_unrelated_settings_untouched(self) -> None:
         settings = {"title": "Status", "note": "Amount", "aggregation": "sum", "sumField": "Amount"}
-        result = resolve_settings(settings, {"Amount": "fldA"}, _fl([("fldA", "Total")]))
-        self.assertEqual(result.settings, {**settings, "sumField": "Total"})
+        result = resolve_settings(settings, None, _fl([(AMOUNT, "Amount")]))
+        self.assertEqual(result.settings, {**settings, "sumField": AMOUNT})
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -629,84 +743,143 @@ class RelabelRowsTests(unittest.TestCase):
 
 
 class TranslateNamesTests(unittest.TestCase):
-    # The server renamed Status → State; the map keeps Status as an alias.
-    STORED_MAP = {"Name": "fldName", "Status": "fldStatus", "State": "fldStatus"}
+    # Status was renamed State; Name never changed.
+    NAMES = {NAME: ["Name"], STATUS: ["State", "Status"]}
 
-    def _stored(self) -> dict:
-        return {"selectedColumns": ["Name", "State"], "defaultGroup": {"field": "State", "direction": "asc"}}
-
-    def test_stored_current_names(self) -> None:
-        self.assertEqual(
-            stored_current_names(self._stored(), self.STORED_MAP),
-            {"fldName": "Name", "fldStatus": "State"},
-        )
-
-    def test_old_tab_writes_the_current_name(self) -> None:
+    def test_old_tab_names_become_ids(self) -> None:
         incoming = {
             "selectedColumns": ["Name", "Status"],
             "defaultGroup": {"field": "Status", "direction": "asc"},
-            "filters": [{"field": "Status", "operator": "eq", "value": "A"}],
+            "filters": {"type": "group", "conjunction": "and", "items": [
+                {"field": "State", "operator": "eq", "value": "A"},
+            ]},
             "title": "Status",
         }
-        current = stored_current_names(self._stored(), self.STORED_MAP)
-        out, translated = translate_names(incoming, self.STORED_MAP, current)
-        self.assertEqual(translated, {"Status": "State"})
-        self.assertEqual(out["selectedColumns"], ["Name", "State"])
-        self.assertEqual(out["defaultGroup"]["field"], "State")
-        self.assertEqual(out["filters"][0]["field"], "State")
+        before = copy.deepcopy(incoming)
+        out, translated = translate_names(incoming, self.NAMES)
+        self.assertEqual(translated, {"Name": NAME, "Status": STATUS, "State": STATUS})
+        self.assertEqual(out["selectedColumns"], [NAME, STATUS])
+        self.assertEqual(out["defaultGroup"]["field"], STATUS)
+        self.assertEqual(out["filters"]["items"][0]["field"], STATUS)
         self.assertEqual(out["title"], "Status")
-        self.assertEqual(incoming["selectedColumns"], ["Name", "Status"], "input must not be mutated")
+        self.assertEqual(incoming, before, "input must not be mutated")
 
-    def test_current_save_is_unchanged(self) -> None:
-        stored = self._stored()
-        current = stored_current_names(stored, self.STORED_MAP)
-        out, translated = translate_names(stored, self.STORED_MAP, current)
-        self.assertEqual(out, stored)
+    def test_ids_in_are_unchanged(self) -> None:
+        incoming = {"selectedColumns": [NAME, STATUS], "sumField": AMOUNT}
+        out, translated = translate_names(incoming, self.NAMES)
+        self.assertEqual(out, incoming)
         self.assertEqual(translated, {})
 
-    def test_unmapped_names_and_unused_ids_left_as_sent(self) -> None:
-        current = {"fldName": "Name"}  # stored settings no longer use fldStatus
-        out, translated = translate_names(
-            {"selectedColumns": ["Status", "Brand New"]}, self.STORED_MAP, current
-        )
-        self.assertEqual(out["selectedColumns"], ["Status", "Brand New"])
-        self.assertEqual(translated, {})
+    def test_unknown_name_stays_a_name(self) -> None:
+        out, translated = translate_names({"selectedColumns": ["Brand New", "Name"]}, self.NAMES)
+        self.assertEqual(out["selectedColumns"], ["Brand New", NAME])
+        self.assertEqual(translated, {"Name": NAME})
 
-    def test_a_pick_of_another_id_is_left_for_verification(self) -> None:
-        # The editor picked the NEW field now called "Status" (fldNew).
-        current = stored_current_names(self._stored(), self.STORED_MAP)
-        out, translated = translate_names(
-            {"sumField": "Status"}, self.STORED_MAP, current, picks={"Status": "fldNew"}
-        )
+    def test_current_name_wins_over_another_fields_older_name(self) -> None:
+        # fldA was "Status", renamed "State"; fldB is now called "Status".
+        a, b = fid("A"), fid("B")
+        names = {a: ["State", "Status"], b: ["Status", "Stage"]}
+        out, _ = translate_names({"sumField": "Status", "groupField": "Stage"}, names)
+        self.assertEqual(out["sumField"], b)
+        self.assertEqual(out["groupField"], b)
+
+    def test_an_older_name_two_fields_share_is_left_as_a_name(self) -> None:
+        a, b = fid("A"), fid("B")
+        names = {a: ["State", "Status"], b: ["Phase", "Status"]}
+        out, translated = translate_names({"sumField": "Status"}, names)
         self.assertEqual(out["sumField"], "Status")
         self.assertEqual(translated, {})
 
-    def test_a_pick_of_the_same_id_still_translates(self) -> None:
-        current = stored_current_names(self._stored(), self.STORED_MAP)
-        out, _ = translate_names(
-            {"sumField": "Status"}, self.STORED_MAP, current, picks={"Status": "fldStatus"}
-        )
-        self.assertEqual(out["sumField"], "State")
+    def test_a_current_name_two_fields_claim_is_left_as_a_name(self) -> None:
+        a, b = fid("A"), fid("B")
+        out, _ = translate_names({"sumField": "Status"}, {a: ["Status"], b: ["Status"]})
+        self.assertEqual(out["sumField"], "Status")
 
-    def test_padded_stale_name_is_translated(self) -> None:
-        current = stored_current_names(self._stored(), self.STORED_MAP)
-        out, translated = translate_names({"sumField": " Status "}, self.STORED_MAP, current)
-        self.assertEqual(out["sumField"], "State")
-        self.assertEqual(translated, {" Status ": "State"})
+    def test_padded_name_is_translated(self) -> None:
+        out, translated = translate_names({"sumField": " Status "}, self.NAMES)
+        self.assertEqual(out["sumField"], STATUS)
+        self.assertEqual(translated, {" Status ": STATUS})
 
-    def test_stored_current_names_reads_a_padded_stored_name(self) -> None:
-        self.assertEqual(
-            stored_current_names({"groupField": "State "}, self.STORED_MAP),
-            {"fldStatus": "State "},
-        )
+    def test_allowed_ids_limits_and_keeps_the_tie_break(self) -> None:
+        out, _ = translate_names({"selectedColumns": ["Name", "Status"]}, self.NAMES, allowed_ids=[STATUS])
+        self.assertEqual(out["selectedColumns"], ["Name", STATUS])
+        # fldB's current "Status" still blocks fldA's older "Status".
+        a, b = fid("A"), fid("B")
+        names = {a: ["State", "Status"], b: ["Status"]}
+        out, _ = translate_names({"sumField": "Status"}, names, allowed_ids=[a])
+        self.assertEqual(out["sumField"], "Status")
 
-    def test_no_map_is_a_copy(self) -> None:
+    def test_no_field_names_is_a_copy(self) -> None:
         incoming = {"selectedColumns": ["A"]}
-        out, translated = translate_names(incoming, None, {})
+        out, translated = translate_names(incoming, None)
         self.assertEqual(out, incoming)
         self.assertIsNot(out, incoming)
         self.assertEqual(translated, {})
 
+    def test_the_email_and_program_fields_are_translated_like_the_rest(self) -> None:
+        # The canvas save restores them from storage anyway (protected); the
+        # conversion uses the same walk.
+        out, _ = translate_names(
+            {"personalizeColumn": "Status", "programFilterColumn": "Name"}, self.NAMES
+        )
+        self.assertEqual((out["personalizeColumn"], out["programFilterColumn"]), (STATUS, NAME))
+
+
+# ══════════════════════════════════════════════════════════════════════
+#   build_field_names (F1, §4.5 step 3)
+# ══════════════════════════════════════════════════════════════════════
+
+
+class BuildFieldNamesTests(unittest.TestCase):
+    def test_current_name_first_and_older_names_behind(self) -> None:
+        settings = {"selectedColumns": [STATUS, NAME]}
+        fl = _fl([(NAME, "Name"), (STATUS, "State")])
+        out = build_field_names(settings, {STATUS: ["Status", "Phase"], NAME: ["Name"]}, fl)
+        self.assertEqual(out, {STATUS: ["State", "Status", "Phase"], NAME: ["Name"]})
+
+    def test_a_name_back_to_an_older_one_moves_to_the_front(self) -> None:
+        fl = _fl([(STATUS, "Status")])
+        out = build_field_names({"groupField": STATUS}, {STATUS: ["State", "Status"]}, fl)
+        self.assertEqual(out, {STATUS: ["Status", "State"]})
+
+    def test_unused_ids_are_dropped(self) -> None:
+        fl = _fl([(NAME, "Name"), (STATUS, "Status")])
+        out = build_field_names({"groupField": NAME}, {STATUS: ["Status"], NAME: ["Name"]}, fl)
+        self.assertEqual(out, {NAME: ["Name"]})
+
+    def test_a_deleted_field_keeps_its_last_known_names(self) -> None:
+        fl = _fl([(NAME, "Name")])
+        out = build_field_names(
+            {"selectedColumns": [NAME, STATUS]}, {STATUS: ["State", "Status"]}, fl
+        )
+        self.assertEqual(out, {NAME: ["Name"], STATUS: ["State", "Status"]})
+        # Never seen and gone: nothing to keep.
+        out = build_field_names({"selectedColumns": [AMOUNT]}, None, fl)
+        self.assertEqual(out, {})
+
+    def test_a_widget_holding_names_gets_entries_through_the_resolver(self) -> None:
+        fl = _fl(FULL)
+        resolved = resolve_settings(_table_settings(), None, fl).settings
+        out = build_field_names(resolved, None, fl)
+        self.assertEqual(out, {f: [n] for f, n in FULL})
+
+    def test_every_field_table_keeps_every_current_name(self) -> None:
+        extra = fid("Extra")
+        fl = _fl([(NAME, "Name"), (STATUS, "State"), (extra, "Extra")])
+        out = build_field_names(
+            {"filters": [{"field": STATUS, "operator": "eq", "value": "A"}]},
+            {STATUS: ["Status"], extra: ["Old Extra"]},
+            fl,
+            every_field=True,
+        )
+        # Older names only for the referenced field.
+        self.assertEqual(out, {STATUS: ["State", "Status"], NAME: ["Name"], extra: ["Extra"]})
+
+    def test_building_twice_changes_nothing(self) -> None:
+        fl = _fl([(NAME, "Name"), (STATUS, "State")])
+        settings = {"selectedColumns": [STATUS, NAME]}
+        once = build_field_names(settings, {STATUS: ["Status"]}, fl)
+        self.assertEqual(build_field_names(settings, once, fl), once)
 
 # ══════════════════════════════════════════════════════════════════════
 #   Service: field list cache (§4.2)
@@ -1012,6 +1185,82 @@ class FieldListCacheServiceTests(unittest.IsolatedAsyncioTestCase):
                 hints = await service.fetch_table_field_hints(**{**IDS, "api_key": "pat-good"})
         self.assertEqual(hints, {})
         self.assertEqual(calls, [])
+
+    async def test_two_refused_tokens_each_read_live_once(self) -> None:
+        # FI-2 (§4.2): before, the shared marker held one token at a time, so
+        # A and B kept overwriting each other's refusal and every request
+        # read live.
+        settings, cache, _api, cache_patch = self._patched([])
+        calls: list = []
+        with cache_patch, mock.patch(
+            "app.services.airtable_service.Api", _schema_api(error=_http_error(403), calls=calls)
+        ):
+            service = AirtableService(settings)
+            statuses = []
+            for _round in range(3):
+                for token in ("pat-a", "pat-b"):
+                    _, status = await service.get_field_list(**{**IDS, "api_key": token})
+                    statuses.append(status)
+        self.assertEqual(len(calls), 2, "one live read per token, not one per request")
+        self.assertEqual(statuses, ["no_permission"] * 2 + ["unavailable"] * 4)
+        for token in ("pat-a", "pat-b"):
+            fingerprint = AirtableService._token_fingerprint(token)
+            key = f"{self._key(cache)}:schema_negative:{fingerprint}"
+            self.assertEqual(cache.store[key]["status"], "no_permission")
+            self.assertNotIn(token, key)
+
+    async def test_refusals_never_stop_a_token_that_can_read(self) -> None:
+        settings, cache, _api, cache_patch = self._patched([])
+        with cache_patch:
+            with mock.patch("app.services.airtable_service.Api", _schema_api(error=_http_error(403))):
+                service = AirtableService(settings)
+                await service.get_field_list(**{**IDS, "api_key": "pat-a"})
+                await service.get_field_list(**{**IDS, "api_key": "pat-b"})
+            calls: list = []
+            with mock.patch("app.services.airtable_service.Api", _schema_api(SCHEMA, calls=calls)):
+                fl, status = await service.get_field_list(**{**IDS, "api_key": "pat-good"})
+                # The refused tokens are still refused without a call...
+                _, a_status = await service.get_field_list(**{**IDS, "api_key": "pat-a"})
+        self.assertEqual(status, "ok")
+        self.assertEqual(len(calls), 1)
+        # ...but the good token's read filled the shared list, which serves
+        # anyone (the token rule is the callers', §4.2: `fieldNames`).
+        self.assertEqual(a_status, "ok")
+
+    async def test_a_refusal_still_writes_the_shared_marker_for_the_hints_path(self) -> None:
+        settings, cache, _api, cache_patch = self._patched([])
+        with cache_patch, mock.patch(
+            "app.services.airtable_service.Api", _schema_api(error=_http_error(403))
+        ):
+            service = AirtableService(settings)
+            await service.refresh_field_list(**IDS)
+        self.assertEqual(self._marker(cache)["status"], "no_permission")
+
+    async def test_read_field_list_for_sync(self) -> None:
+        settings, cache, _api, cache_patch = self._patched([])
+        calls: list = []
+        with cache_patch, mock.patch(
+            "app.services.airtable_service.Api", _schema_api(SCHEMA, calls=calls)
+        ):
+            service = AirtableService(settings)
+            first, s1 = await service.read_field_list_for_sync(**IDS, fresh=False)
+            cached, s2 = await service.read_field_list_for_sync(**IDS, fresh=False)
+            fresh, s3 = await service.read_field_list_for_sync(**IDS, fresh=True)
+        self.assertEqual((s1, s2, s3), ("ok", "ok", "ok"))
+        self.assertEqual(len(calls), 2, "cache-first, then one forced live read")
+
+    async def test_read_field_list_for_sync_makes_no_call_with_the_cache_disabled(self) -> None:
+        settings, cache, _api, cache_patch = self._patched([], cache_enabled=False)
+
+        def _boom(*a, **k):
+            raise AssertionError("no Airtable call with the cache disabled")
+
+        with cache_patch:
+            with mock.patch("app.services.airtable_service.Api", make_fake_api_class([])):
+                service = AirtableService(settings)
+            with mock.patch("app.services.airtable_service.Api", _boom):
+                results = [await service.read_field_list_for_sync(**IDS, fresh=f) for f in (True, False)]
+        self.assertEqual(results, [(None, "cache_disabled")] * 2)
 
     async def test_disabled_cache_get_makes_no_call(self) -> None:
         settings, cache, _api, cache_patch = self._patched([], cache_enabled=False)

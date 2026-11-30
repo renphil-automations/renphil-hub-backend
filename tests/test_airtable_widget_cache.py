@@ -1944,10 +1944,14 @@ class AirtableCacheHttpTests(_AirtableCacheFixture):
         # is likewise the component ROW's own `.id`, not a raw-blob field —
         # added so the six gated routes can ask `access.is_granted(...)`
         # without a second `_airtable_component_by_link` lookup.
+        # `field_names` (plan_airtable_field_ids FI-2) is the cleaned
+        # `fieldNames` map, field ID to names: not secret and not the raw
+        # blob, kept off `data` only because the browser must not hold it.
         self.assertEqual(
             set(AirtableComponentBundle.__dataclass_fields__),
-            {"config", "pat", "data", "widget_type", "component_id"},
+            {"config", "pat", "data", "widget_type", "component_id", "field_names"},
         )
+        self.assertNotIn("pat", repr(bundle.field_names))
         self.assertEqual(bundle.widget_type, AIRTABLE_WIDGET_TYPE)
         self.assertIsInstance(bundle.component_id, int)
 
@@ -4277,6 +4281,19 @@ class WarmKeyAlignmentTests(_AirtableCacheFixture):
     `test_*_is_served_from_the_warmed_entry` case below fails at
     `81ea8f5` (pre-fix) and passes after it.
     """
+
+    def setUp(self) -> None:
+        super().setUp()
+        # These tests count Airtable calls and cache keys of the warm; the
+        # field-ID sync after a config save (plan_airtable_field_ids FI-2)
+        # reads and caches the field list on its own, so it is stubbed out
+        # here (tested in test_airtable_field_id_sync.py).
+        field_ids_read = mock.patch(
+            "app.services.airtable_service.AirtableService.read_field_list_for_sync",
+            new=mock.AsyncMock(return_value=(None, "cache_disabled")),
+        )
+        field_ids_read.start()
+        self.addCleanup(field_ids_read.stop)
 
     _RECORDS = [
         {"id": "r1", "fields": {"Region": "East", "OwnerEmail": "user0@example.com"}},
