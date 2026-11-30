@@ -244,7 +244,7 @@ class UpdateFlowRequest(BaseModel):
     """Partial update: only the fields present in the body change."""
 
     assignees: list[int] | None = Field(default=None, description="Replaces the flow's assignees (users.id).")
-    mode: FlowMode | None = Field(default=None, description="Only an Individual flow can change mode.")
+    mode: FlowMode | None = Field(default=None, description="Becomes Individual only with a single assignee.")
     is_on_hold: bool | None = None
 
 
