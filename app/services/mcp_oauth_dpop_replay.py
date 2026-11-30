@@ -42,7 +42,7 @@ def reservation_check(settings, proof: DPoPTokenRequestProof) -> rate_limit.Chec
     digest = hmac.new(key, f"{proof.jkt}\x00{proof.jti}".encode("utf-8"), hashlib.sha256).hexdigest()[:48]
     return rate_limit.Check(
         key=f"renphil:mcp-oauth:dpop-jti:v1:{environment}:{digest}",
-        limit=1, window=RESERVATION_SECONDS,
+        limit=1, window=RESERVATION_SECONDS, single_use=True,
     )
 
 

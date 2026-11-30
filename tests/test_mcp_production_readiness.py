@@ -248,7 +248,8 @@ class ConfigurationFailClosedTests(_AclHarness):
 
     def test_startup_logs_one_error_naming_settings_without_values(self):
         secretish = "160.79.104.9/21"
-        settings = mcp_settings(MCP_OAUTH_PROVIDER_SOURCE_CIDRS_JSON=json.dumps({"claude": [secretish]}), MCP_OAUTH_ISSUER="http://hub.example/mcp/oauth")
+        settings = mcp_settings(MCP_OAUTH_PROVIDER_SOURCE_CIDRS_JSON=json.dumps({"claude": [secretish]}), MCP_OAUTH_ISSUER="http://hub.example/mcp/oauth",
+                                MCP_OAUTH_CONSENT_REQUIRED=True)
         with self.assertLogs("app.services.mcp_oauth_hardening", level="ERROR") as logs:
             hardening.log_startup_configuration(settings)
         self.assertEqual(len(logs.records), 1)
@@ -260,7 +261,7 @@ class ConfigurationFailClosedTests(_AclHarness):
 
     def test_valid_configuration_logs_nothing(self):
         with self.assertNoLogs("app.services.mcp_oauth_hardening", level="WARNING"):
-            hardening.log_startup_configuration(mcp_settings(MCP_OAUTH_REFRESH_TOKENS_ENABLED=True))
+            hardening.log_startup_configuration(mcp_settings(MCP_OAUTH_REFRESH_TOKENS_ENABLED=True, MCP_OAUTH_CONSENT_REQUIRED=True))
 
     def test_oauth_core_misconfiguration_is_named(self):
         cases = {

@@ -445,6 +445,31 @@ def _int_setting(settings: Any, name: str, default: int) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else default
 
 
+def _loopback_issuer(issuer: object) -> bool:
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(str(issuer or "").strip())
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return False
+    return parts.scheme == "http" and (host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".localhost"))
+
+
+def consent_off_outside_loopback(settings: Any) -> bool:
+    """``MCP_OAUTH_CONSENT_REQUIRED=false`` with a non-loopback issuer.
+
+    Without the consent page the authorization request is not bound to the
+    browser that signs in, which reopens authorization-request forgery (a
+    victim completing an attacker's request). Hub logs an ERROR at start-up.
+    It is not a fail-closed configuration error because the OAuth test suite
+    drives the code flow without consent on a public test issuer.
+    """
+    return getattr(settings, "MCP_OAUTH_ENABLED", False) is True and getattr(
+        settings, "MCP_OAUTH_CONSENT_REQUIRED", True
+    ) is False and not _loopback_issuer(getattr(settings, "MCP_OAUTH_ISSUER", None))
+
+
 def _issuer_problem(issuer: object) -> bool:
     from urllib.parse import urlsplit
 
@@ -526,6 +551,18 @@ def _hardening_problems(settings: Any) -> list[str]:
                 name = "MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON" if own is not None else "MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS"
                 if name not in problems:
                     problems.append(name)
+    if getattr(settings, "MCP_OAUTH_REFRESH_TOKENS_ENABLED", False) is True:
+        # The live session check refuses a token once its refresh row is past
+        # its idle expiry, so an access token must never outlive that window:
+        # the client would not refresh in time and the session would die.
+        idle = _int_setting(settings, "MCP_OAUTH_REFRESH_TOKEN_IDLE_SECONDS", 7 * 24 * 3600)
+        if idle < access_ttl:
+            problems.append("MCP_OAUTH_REFRESH_TOKEN_IDLE_SECONDS")
+        for provider, entry in sorted((policy or {}).items()):
+            own_ttl = entry.get("access_token_ttl_seconds", access_ttl)
+            own_idle = entry.get("refresh_idle_seconds", idle)
+            if own_idle < own_ttl and "MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON" not in problems:
+                problems.append("MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON")
     if getattr(settings, "MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED", None) is True and getattr(settings, "MCP_OAUTH_REFRESH_TOKENS_ENABLED", False) is not True:
         # Without refresh families no external token carries a sid.
         problems.append("MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED")
@@ -575,6 +612,11 @@ def log_startup_configuration(settings: Any) -> None:
             config_logger.error(
                 "MCP OAuth configuration is invalid; every MCP OAuth endpoint and external MCP client is refused "
                 "(fail closed) until it is fixed: settings=%s", ",".join(problems),
+            )
+        if consent_off_outside_loopback(settings):
+            config_logger.error(
+                "MCP_OAUTH_CONSENT_REQUIRED=false on a non-local issuer: the authorization request is not bound to "
+                "the browser that signs in (authorization-request forgery). Use it for local development only."
             )
         if (
             getattr(settings, "MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED", None) is False
