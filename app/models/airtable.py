@@ -15,9 +15,53 @@ BLOCKED_REASON_DESCRIPTION = (
     "Set only with `personalize_blocked`. 'program_field_missing': the "
     "program filter's saved field no longer exists in the Airtable table "
     "(renamed or deleted), so nobody, All Scopes holders included, is shown "
-    "rows until an editor picks the field again. Null: the generic blocked "
-    "case (a filter is on but could not be applied)."
+    "rows until an editor picks the field again. 'field_missing' "
+    "(plan_airtable_field_ids §4.4): another field the widget uses (a "
+    "column, a filter, the sum, count or group field, the email field) was "
+    "deleted in Airtable, confirmed from a field list read just now; nobody "
+    "is shown data until an editor picks another field or removes it. When "
+    "the program field is among the deleted ones, 'program_field_missing' "
+    "wins. Null: the generic blocked case (a filter is on but could not be "
+    "applied)."
 )
+
+
+# plan_airtable_field_ids §4.4 (FI-4): fields the widget's settings name
+# that a field list read just now no longer has. Sent to every caller; the
+# frontend shows the names to editors only.
+class DeletedFieldsKeys(BaseModel):
+    missing_fields: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Last known names of the deleted fields that block the widget "
+            "(`blocked_reason` 'field_missing' or 'program_field_missing'). "
+            "Empty when nothing used is deleted."
+        ),
+    )
+    missing_detail_fields: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Click-through detail fields (`drilldownFields`) that were deleted. "
+            "They don't block: the number or chart shows and the click-through "
+            "list leaves those lines out."
+        ),
+    )
+    missing_title_field: str | None = Field(
+        default=None,
+        description=(
+            "The click-through title field (`drilldownTitleField`), when it was "
+            "deleted. It doesn't block: the number or chart shows and the "
+            "click-through is off, as when no title field is set."
+        ),
+    )
+    inactive_missing_fields: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Deleted fields the widget saves but does not use right now (a sum "
+            "field while counting, the email field while the email filter is "
+            "off, a filter condition the filter leaves out). Never blocks."
+        ),
+    )
 
 
 class AirtableRecord(BaseModel):
@@ -46,7 +90,7 @@ class AirtablePreviewResponse(BaseModel):
     )
 
 
-class AirtableWidgetRowsResponse(BaseModel):
+class AirtableWidgetRowsResponse(DeletedFieldsKeys):
     """One page of rows for a dashboard Airtable widget, fetched server-side.
 
     Unlike `AirtablePreviewResponse` this is cursor-paginated and carries no
@@ -115,7 +159,7 @@ class AirtableWidgetRowsResponse(BaseModel):
     )
 
 
-class AirtableWidgetFullRowsResponse(BaseModel):
+class AirtableWidgetFullRowsResponse(DeletedFieldsKeys):
     """Whole-table view backing the viewer Filter/Sort/Group/Search toolbar
     (plan_airtable_widget_viewer_controls_2026-08-12.md §2.4, §3.1). Reads
     the SAME cached entry `AirtableWidgetRowsResponse`'s `/rows` endpoint
@@ -213,7 +257,7 @@ class AirtableWidgetIndexSnapshotResponse(BaseModel):
     count_ignore_empty: bool = False
 
 
-class AirtableWidgetMetricResponse(BaseModel):
+class AirtableWidgetMetricResponse(DeletedFieldsKeys):
     """Single-number Count/Sum aggregation for a dashboard Airtable Metric
     widget, computed server-side over the SAME cached row set the Table
     widget's `/rows` endpoint uses (see `AirtableService.fetch_widget_metric_cached`).
@@ -269,7 +313,7 @@ class AirtableDrilldownRow(BaseModel):
     )
 
 
-class AirtableWidgetDrilldownResponse(BaseModel):
+class AirtableWidgetDrilldownResponse(DeletedFieldsKeys):
     """The records behind a Metric widget's number, or behind one Chart
     group (bar/slice/point), for the click-to-open drill-down modal. Read
     from the SAME cached row set the widget's own aggregate uses."""
@@ -325,7 +369,7 @@ class AirtableChartGroup(BaseModel):
     )
 
 
-class AirtableWidgetChartResponse(BaseModel):
+class AirtableWidgetChartResponse(DeletedFieldsKeys):
     """Grouped Count/Sum aggregation for a dashboard Airtable Chart widget,
     computed server-side over the SAME cached row set the Metric widget's
     `fetch_widget_metric_cached` uses (see
@@ -382,14 +426,9 @@ class AirtableWidgetChartResponse(BaseModel):
             "reference (plan_airtable_field_ids §5). Empty when read by name."
         ),
     )
-    field_ids_enabled: bool = Field(
-        default=False,
-        description=(
-            "Chart preview only (FI-3): AIRTABLE_FIELD_ID_CONVERSION is on and "
-            "the widget's settings were read by field ID. Always false on the "
-            "saved-viewer endpoint."
-        ),
-    )
+    # No `field_ids_enabled` here (removed in FI-4, FI-3 review item 2): the
+    # chart preview makes no schema read, so it can't know whether the token
+    # reads the field list. The panel takes the flag from the editor preview.
 
 
 class AirtableChartPreviewRequest(BaseModel):
@@ -483,7 +522,7 @@ class AirtableFieldListEntry(BaseModel):
     name: str
 
 
-class AirtableEditorPreviewResponse(BaseModel):
+class AirtableEditorPreviewResponse(DeletedFieldsKeys):
     """Editor preview: columns discovered WITHOUT personalization, rows WITH."""
 
     base_id: str
