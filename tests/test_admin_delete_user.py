@@ -672,6 +672,25 @@ class TestRestore(AdminDeleteUserFixture):
         found = self.client.get("/v2/rbac/hub-users", params={"q": "guest"}, headers=self.admin).json()["data"]
         self.assertIn(GUEST_EMAIL, {u["email"] for u in found})
 
+    def test_delete_and_restore_logs_name_users_by_id_never_by_email(self) -> None:
+        with self.assertLogs("app.services.user_admin_service", level="INFO") as deleted:
+            self.assertEqual(self.delete(self.guest_id).status_code, 204)
+        with self.assertLogs("app.services.user_admin_service", level="INFO") as restored:
+            self.assertEqual(self.restore(self.guest_id).status_code, 200)
+        self.assertTrue(
+            any(f"soft-deleted by user {self.admin_id}: id={self.guest_id};" in line for line in deleted.output),
+            deleted.output,
+        )
+        self.assertTrue(
+            any(
+                f"restored by user {self.admin_id}: id={self.guest_id} " in line
+                and line.endswith(f"by user {self.admin_id})")
+                for line in restored.output
+            ),
+            restored.output,
+        )
+        self.assertFalse(any("@" in line for line in deleted.output + restored.output))
+
     def test_restoring_a_user_who_is_not_deleted_is_409(self) -> None:
         res = self.restore(self.guest_id)
         self.assertEqual(res.status_code, 409, res.text)
