@@ -16,6 +16,8 @@ Prerequisite edges never form a cycle. Inserting a task between existing
 prerequisites and dependents replaces their direct edges with the path
 through it; deleting a task links its prerequisites directly to its
 dependents.
+
+Notifications: ``task_flow_notification_service``.
 """
 
 from __future__ import annotations
@@ -41,6 +43,7 @@ from app.services.task_flow_service import (
     blueprint_tasks_of,
     dedupe,
     delete_flow_rows,
+    flow_tasks,
     flows_of_blueprint,
     get_blueprint,
     propagate_blueprint_task_removal,
@@ -51,6 +54,13 @@ from app.services.task_flow_service import (
     user_summary,
     users_by_id,
     utc_now,
+)
+from app.services.task_flow_notification_service import (
+    NOTIFICATION_TYPE_FLOW_BLUEPRINT_DELETED,
+    NOTIFICATION_TYPE_FLOW_BLUEPRINT_TASK_ADDED,
+    NOTIFICATION_TYPE_FLOW_BLUEPRINT_TASK_REMOVED,
+    NOTIFICATION_TYPE_FLOW_BLUEPRINT_UPDATED,
+    FlowNotifier,
 )
 from app.services.task_notification_service import NOTIFICATION_CADENCES
 
@@ -65,6 +75,9 @@ BLUEPRINT_TASK_FIELDS = (
     "notify_on_create_and_delete",
 )
 BOOLEAN_FIELDS = ("editable_by_assignee", "editable_via_webhook", "notify_on_create_and_delete")
+# The blueprint task fields whose change sends the "updated the task"
+# notification; the notification settings themselves send none.
+DETAIL_FIELDS = ("title", "description", "category", "editable_by_assignee", "editable_via_webhook")
 
 
 # ---------------------------------------------------------
@@ -102,6 +115,16 @@ def _clean_task_fields(fields: dict[str, Any]) -> dict[str, Any]:
                 raise TaskFlowError(422, f"{flag} cannot be null", "INVALID_VALUE")
             values[flag] = bool(fields[flag])
     return values
+
+
+def _edge_ends(edges: set[Edge]) -> set[int]:
+    return {node for edge in edges for node in edge}
+
+
+def _notify_edited(notifier: FlowNotifier, blueprint: FlowBlueprintV2, blueprint_task_ids: set[int]) -> None:
+    """An edge change counts as an edit of both its tasks."""
+    for blueprint_task_id in sorted(blueprint_task_ids):
+        notifier.blueprint_task_edited(blueprint, blueprint_task_id)
 
 
 def _require_acyclic(edges: set[Edge]) -> None:
@@ -305,6 +328,12 @@ def update_blueprint(
             blueprint.last_updated_at = now
             blueprint.last_updated_by = caller_id
             touch_flows_of_blueprint(db, blueprint.id, caller_id=caller_id, now=now)
+            notifier = FlowNotifier(db, caller_id)
+            notifier.blueprint_event(
+                blueprint,
+                NOTIFICATION_TYPE_FLOW_BLUEPRINT_UPDATED,
+                f"{notifier.actor_name} updated the flow blueprint {blueprint.title}",
+            )
         db.commit()
     except Exception:
         db.rollback()
@@ -318,6 +347,17 @@ def delete_blueprint(db: Session, blueprint_id: int, *, caller_id: int, is_admin
     _require_blueprint_manager(blueprint, caller_id, is_admin, "delete it")
     task_ids = [t.id for t in blueprint_tasks_of(db, blueprint.id)]
     try:
+        notifier = FlowNotifier(db, caller_id)
+        notifier.blueprint_event(
+            blueprint,
+            NOTIFICATION_TYPE_FLOW_BLUEPRINT_DELETED,
+            f"{notifier.actor_name} deleted the flow blueprint {blueprint.title}",
+        )
+        flows = flows_of_blueprint(db, blueprint.id)
+        tasks_by_flow = flow_tasks(db, [f.id for f in flows])
+        for flow in flows:
+            # The flow owners hear of it through the blueprint notification.
+            notifier.tasks_deleted(flow, tasks_by_flow[flow.id], notify_owner=False)
         instance_ids = (
             [row[0] for row in db.query(TaskV2.id).filter(TaskV2.blueprint_task_id.in_(task_ids)).all()]
             if task_ids
@@ -381,7 +421,9 @@ def create_blueprint_task(
     )
 
     now = utc_now()
+    notifier = FlowNotifier(db, caller_id)
     try:
+        notifier.snapshot_enabled(f.id for f in flows_of_blueprint(db, blueprint.id))
         task = BlueprintTaskV2(
             **values,
             flow_blueprint_id=blueprint.id,
@@ -398,7 +440,16 @@ def create_blueprint_task(
         blueprint.last_updated_at = now
         blueprint.last_updated_by = caller_id
         db.flush()
-        propagate_new_blueprint_task(db, task, added, made_transitive, caller_id=caller_id, now=now)
+        notifier.blueprint_event(
+            blueprint,
+            NOTIFICATION_TYPE_FLOW_BLUEPRINT_TASK_ADDED,
+            f"{notifier.actor_name} added the task {task.title} to the flow blueprint {blueprint.title}",
+        )
+        propagate_new_blueprint_task(
+            db, task, added, made_transitive, caller_id=caller_id, now=now, notifier=notifier
+        )
+        _notify_edited(notifier, blueprint, _edge_ends(added | made_transitive) - {task.id})
+        notifier.enablement_changed()
         db.commit()
     except Exception:
         db.rollback()
@@ -440,7 +491,9 @@ def update_blueprint_task(
     _require_acyclic((edges - removed) | added)
 
     now = utc_now()
+    notifier = FlowNotifier(db, caller_id)
     try:
+        notifier.snapshot_enabled(f.id for f in flows_of_blueprint(db, blueprint.id))
         changed = {f: v for f, v in values.items() if getattr(task, f) != v}
         for field, value in changed.items():
             setattr(task, field, value)
@@ -454,6 +507,11 @@ def update_blueprint_task(
         db.flush()
         propagate_task_fields(db, task.id, changed, caller_id=caller_id, now=now)
         propagate_edge_changes(db, blueprint.id, added, removed, caller_id=caller_id, now=now)
+        edited = _edge_ends(added | removed)
+        if set(changed) & set(DETAIL_FIELDS):
+            edited.add(task.id)
+        _notify_edited(notifier, blueprint, edited)
+        notifier.enablement_changed()
         db.commit()
     except Exception:
         db.rollback()
@@ -472,7 +530,14 @@ def delete_blueprint_task(db: Session, task_id: int, *, caller_id: int, is_admin
     edges = set(blueprint_edges(db, [t.id for t in blueprint_tasks_of(db, blueprint.id)]))
 
     now = utc_now()
+    notifier = FlowNotifier(db, caller_id)
     try:
+        notifier.snapshot_enabled(f.id for f in flows_of_blueprint(db, blueprint.id))
+        notifier.blueprint_event(
+            blueprint,
+            NOTIFICATION_TYPE_FLOW_BLUEPRINT_TASK_REMOVED,
+            f"{notifier.actor_name} removed the task {task.title} from the flow blueprint {blueprint.title}",
+        )
         _add_edges(db, bridge_edges_on_removal(edges, task.id))
         db.query(BlueprintTaskPrerequisiteV2).filter(
             or_(
@@ -480,10 +545,13 @@ def delete_blueprint_task(db: Session, task_id: int, *, caller_id: int, is_admin
                 BlueprintTaskPrerequisiteV2.prerequisite_task_id == task.id,
             )
         ).delete(synchronize_session=False)
-        propagate_blueprint_task_removal(db, task.id, caller_id=caller_id, now=now)
+        propagate_blueprint_task_removal(db, task.id, caller_id=caller_id, now=now, notifier=notifier)
         db.delete(task)
         blueprint.last_updated_at = now
         blueprint.last_updated_by = caller_id
+        linked = {(t, p) for t, p in edges if task.id in (t, p)}
+        _notify_edited(notifier, blueprint, _edge_ends(linked) - {task.id})
+        notifier.enablement_changed()
         db.commit()
     except Exception:
         db.rollback()
