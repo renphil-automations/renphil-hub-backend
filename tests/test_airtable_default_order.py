@@ -572,7 +572,9 @@ class DefaultOrderRouterTests(_AirtableAccessControlFixture):
 
     def _widget(self, link: str, **data) -> None:
         widget = self._seed_widget(link, extra_data=data)
-        self._grant(email=GRANTED, node=("component", widget.id))
+        # Edit, not view: the editor preview (link shape) needs edit since
+        # PF-1 (plan_airtable_program_filter_2026-11-25.md §4.8).
+        self._grant(email=GRANTED, node=("component", widget.id), level="edit")
 
     def _get(self, path: str):
         return self.client.get(path, headers=self._auth(GRANTED))
