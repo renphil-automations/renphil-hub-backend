@@ -9,6 +9,8 @@
   (see ``task.py``), with their own edges in ``task_prerequisites``.
 * ``flow_assignee_relationship`` — one row per (flow, assignee).
 
+Categories of blueprints and blueprint tasks: ``category.py``.
+
 No ORM ``relationship()`` — same rule as every other ``db_v2`` model.
 """
 
@@ -29,7 +31,6 @@ class FlowBlueprintV2(BaseV2):
     created_at = Column(DateTime(timezone=True), nullable=True, server_default=func.now())
     last_updated_at = Column(DateTime(timezone=True), nullable=True, server_default=func.now())
     last_updated_by = Column(Integer, ForeignKey("users.id", name="last_updated_by_constraint"), nullable=True)
-    category = Column(String, nullable=True)
 
 
 class BlueprintTaskV2(BaseV2):
@@ -49,7 +50,6 @@ class BlueprintTaskV2(BaseV2):
     flow_blueprint_id = Column(
         Integer, ForeignKey("flow_blueprints.id", name="flow_blueprint_id_constraint"), nullable=False
     )
-    category = Column(String, nullable=True)
 
 
 class BlueprintTaskPrerequisiteV2(BaseV2):

@@ -21,6 +21,7 @@ def _compile_jsonb_for_sqlite(_type, _compiler, **_kwargs):
 
 
 from app.db_v2.database import BaseV2  # noqa: E402
+from app.db_v2.models.category import FlowCategoryV2, TaskCategoryV2  # noqa: E402
 from app.db_v2.models.component import ComponentV2  # noqa: E402
 from app.db_v2.models.gridstack import GridstackV2  # noqa: E402
 from app.db_v2.models.hub import HubV2  # noqa: E402
@@ -42,9 +43,11 @@ from app.dependencies import (  # noqa: E402
     get_view_as_selection,
 )
 from app.main import app  # noqa: E402
+from app.routers import categories as categories_router  # noqa: E402
 from app.routers import flow_blueprints as flow_blueprints_router  # noqa: E402
 from app.routers import task_flows as task_flows_router  # noqa: E402
 from app.services import flow_blueprint_service as bps  # noqa: E402
+from app.services import flow_category_service as cats  # noqa: E402
 from app.services import task_flow_service as svc  # noqa: E402
 from app.services import task_manager_service  # noqa: E402
 from app.services.access_visibility_service import INVISIBLE, NodeVerdict  # noqa: E402
@@ -140,7 +143,7 @@ class _DbTestCase(unittest.TestCase):
             {"key": "c", "title": "C", "prerequisite_keys": ["b"]},
         ]
         result = bps.create_blueprint(self.db, caller_id=self.owner.id, title="Onboarding", description=None,
-                                      category="HR", tasks=tasks)
+                                      tasks=tasks)
         ids = {t["title"]: t["id"] for t in result["tasks"]}
         return result["blueprint"]["id"], ids
 
@@ -728,6 +731,167 @@ class NotificationTests(_DbTestCase):
         self.assertEqual(self._sent(self.bob, "flow_task_deleted"), [])
 
 
+    def test_category_ids_in_updates_notify_once(self):
+        bp_id, ids = self._blueprint()
+        self._flow(bp_id, caller_id=self.bob.id)
+        hr = cats.create_category(self.db, caller_id=self.carol.id, is_admin=False, name="HR", description=None)["id"]
+        admin = dict(caller_id=self.carol.id, is_admin=True)
+        self._clear()
+        bps.update_blueprint(self.db, bp_id, changes={"title": "Onboarding 2", "category_ids": [hr]}, **admin)
+        self.assertEqual(len(self._sent(self.owner, "flow_blueprint_updated")), 1)
+        bps.update_blueprint_task(self.db, ids["A"], changes={"title": "A2", "category_ids": [hr]}, **admin)
+        for user in (self.owner, self.bob, self.alice):
+            self.assertEqual(len(self._sent(user, "flow_task_updated")), 1)
+        self._clear()
+        bps.update_blueprint(self.db, bp_id, changes={"category_ids": []}, **admin)  # A loses HR too
+        for user in (self.owner, self.bob):
+            self.assertEqual(len(self._sent(user, "flow_blueprint_updated")), 1)
+            self.assertEqual(len(self._sent(user, "flow_task_updated")), 1)
+        self._clear()
+        bps.update_blueprint(self.db, bp_id, changes={"category_ids": []}, **admin)  # no change
+        self.assertEqual(self._sent(self.owner), [])
+
+    def test_category_changes(self):
+        bp_id, ids = self._blueprint()
+        self._flow(bp_id, caller_id=self.bob.id)
+        hr = cats.create_category(self.db, caller_id=self.carol.id, is_admin=False, name="HR", description=None)["id"]
+        self._clear()
+        admin = dict(caller_id=self.carol.id, is_admin=True)
+        bps.assign_blueprint_categories(self.db, bp_id, [hr], **admin)
+        for user in (self.owner, self.bob):
+            self.assertEqual(len(self._sent(user, "flow_blueprint_updated")), 1)
+        self.assertEqual(self._sent(self.alice), [])
+        bps.assign_blueprint_categories(self.db, bp_id, [hr], **admin)  # no change, no notification
+        self.assertEqual(len(self._sent(self.owner, "flow_blueprint_updated")), 1)
+        bps.assign_task_categories(self.db, ids["A"], [hr], **admin)
+        for user in (self.owner, self.bob, self.alice):
+            self.assertEqual(len(self._sent(user, "flow_task_updated")), 1)
+        self._clear()
+        bps.revoke_blueprint_category(self.db, bp_id, hr, **admin)  # the blueprint and task A
+        for user in (self.owner, self.bob):
+            self.assertEqual(len(self._sent(user, "flow_blueprint_updated")), 1)
+            self.assertEqual(len(self._sent(user, "flow_task_updated")), 1)
+        self.assertEqual(len(self._sent(self.alice, "flow_task_updated")), 1)
+        bps.assign_blueprint_categories(self.db, bp_id, [hr], **admin)
+        bps.assign_task_categories(self.db, ids["B"], [hr], **admin)
+        self._clear()
+        cats.delete_categories(self.db, [hr], caller_id=self.carol.id, is_admin=False)
+        for user in (self.owner, self.bob):
+            self.assertEqual(len(self._sent(user, "flow_blueprint_updated")), 1)
+            self.assertEqual(len(self._sent(user, "flow_task_updated")), 1)
+        self.assertEqual(self._sent(self.carol), [])
+
+class CategoryTests(_DbTestCase):
+    def _category(self, name, caller=None):
+        return cats.create_category(self.db, caller_id=(caller or self.owner).id, is_admin=False,
+                                    name=name, description=None)["id"]
+
+    def _assign_bp(self, bp_id, ids, caller=None, is_admin=False):
+        return bps.assign_blueprint_categories(self.db, bp_id, ids, caller_id=(caller or self.owner).id,
+                                               is_admin=is_admin)
+
+    def _assign_task(self, task_id, ids, caller=None, is_admin=False):
+        return bps.assign_task_categories(self.db, task_id, ids, caller_id=(caller or self.owner).id,
+                                          is_admin=is_admin)
+
+    def test_create_and_list(self):
+        hr = self._category(" HR ")
+        self._category("Finance", caller=self.alice)
+        with self.assertRaises(svc.TaskFlowError) as ctx:
+            self._category("hr")
+        self.assertEqual(ctx.exception.code, "CATEGORY_EXISTS")
+        listed = cats.list_categories(self.db, caller_id=self.owner.id, is_admin=False)
+        self.assertEqual([(c["name"], c["can_delete"]) for c in listed], [("Finance", False), ("HR", True)])
+        self.assertEqual(listed[1]["id"], hr)
+
+    def test_assign_and_revoke(self):
+        bp_id, ids = self._blueprint()
+        hr, it = self._category("HR"), self._category("IT")
+        with self.assertRaises(svc.TaskFlowError) as ctx:
+            self._assign_task(ids["A"], [hr])
+        self.assertEqual(ctx.exception.code, "CATEGORY_NOT_ON_BLUEPRINT")
+        with self.assertRaises(svc.TaskFlowError) as ctx:
+            self._assign_bp(bp_id, [999])
+        self.assertEqual(ctx.exception.code, "CATEGORY_NOT_FOUND")
+        with self.assertRaises(svc.TaskFlowError) as ctx:
+            self._assign_bp(bp_id, [hr], caller=self.alice)
+        self.assertEqual(ctx.exception.code, "FORBIDDEN")
+        self._assign_bp(bp_id, [hr, it, hr], caller=self.alice, is_admin=True)
+        self.assertEqual(len(self._assign_bp(bp_id, [hr])["categories"]), 2)
+        self._assign_task(ids["A"], [hr, it])
+        self._assign_task(ids["B"], [hr])
+        task = bps.list_blueprint_tasks(self.db, bp_id)["tasks"][0]
+        self.assertEqual([c["name"] for c in task["categories"]], ["HR", "IT"])
+        result = bps.revoke_task_category(self.db, ids["A"], it, caller_id=self.owner.id, is_admin=False)
+        self.assertEqual([c["id"] for c in result["categories"]], [hr])
+        result = bps.revoke_blueprint_category(self.db, bp_id, hr, caller_id=self.owner.id, is_admin=False)
+        self.assertEqual([c["id"] for c in result["categories"]], [it])
+        self.assertEqual(self.db.query(TaskCategoryV2).count(), 0)
+        with self.assertRaises(svc.TaskFlowError) as ctx:
+            bps.revoke_task_category(self.db, ids["A"], hr, caller_id=self.owner.id, is_admin=False)
+        self.assertEqual(ctx.exception.code, "CATEGORY_NOT_ASSIGNED")
+
+    def test_delete_categories(self):
+        bp_id, ids = self._blueprint()
+        hr, it = self._category("HR"), self._category("IT", caller=self.alice)
+        self._assign_bp(bp_id, [hr, it])
+        self._assign_task(ids["A"], [hr, it])
+        with self.assertRaises(svc.TaskFlowError) as ctx:
+            cats.delete_categories(self.db, [hr, it], caller_id=self.owner.id, is_admin=False)
+        self.assertEqual(ctx.exception.code, "FORBIDDEN")
+        self.assertEqual(self.db.query(FlowCategoryV2).count(), 2)
+        self.assertEqual(cats.delete_categories(self.db, [hr], caller_id=self.owner.id, is_admin=False), [hr])
+        self.assertEqual(cats.delete_categories(self.db, [it], caller_id=self.bob.id, is_admin=True), [it])
+        self.assertEqual((self.db.query(FlowCategoryV2).count(), self.db.query(TaskCategoryV2).count()), (0, 0))
+
+    def test_category_ids_in_create_and_update(self):
+        hr, it = self._category("HR"), self._category("IT")
+        with self.assertRaises(svc.TaskFlowError) as ctx:
+            bps.create_blueprint(self.db, caller_id=self.owner.id, title="X", description=None, category_ids=[hr],
+                                 tasks=[{"key": "a", "title": "A", "category_ids": [it]}])
+        self.assertEqual(ctx.exception.code, "CATEGORY_NOT_ON_BLUEPRINT")
+        result = bps.create_blueprint(self.db, caller_id=self.owner.id, title="X", description=None,
+                                      category_ids=[hr, it, hr],
+                                      tasks=[{"key": "a", "title": "A", "category_ids": [it]},
+                                             {"key": "b", "title": "B", "prerequisite_keys": ["a"]}])
+        bp_id = result["blueprint"]["id"]
+        self.assertEqual([c["id"] for c in result["blueprint"]["categories"]], [hr, it])
+        self.assertEqual([(t["key"], [c["id"] for c in t["categories"]]) for t in result["tasks"]],
+                         [("a", [it]), ("b", [])])
+        a, b = (t["id"] for t in result["tasks"])
+        task = bps.create_blueprint_task(self.db, caller_id=self.owner.id, is_admin=False, flow_blueprint_id=bp_id,
+                                         fields={"title": "C"}, prerequisite_task_ids=[b], dependent_task_ids=[],
+                                         category_ids=[hr])
+        self.assertEqual([c["id"] for c in task["categories"]], [hr])
+        manager = dict(caller_id=self.owner.id, is_admin=False)
+        task = bps.update_blueprint_task(self.db, b, changes={"category_ids": [hr, it]}, **manager)
+        self.assertEqual([c["id"] for c in task["categories"]], [hr, it])
+        task = bps.update_blueprint_task(self.db, b, changes={"category_ids": [it]}, **manager)
+        self.assertEqual([c["id"] for c in task["categories"]], [it])
+        with self.assertRaises(svc.TaskFlowError) as ctx:
+            bps.update_blueprint_task(self.db, b, changes={"category_ids": [999]}, **manager)
+        self.assertEqual(ctx.exception.code, "CATEGORY_NOT_FOUND")
+        result = bps.update_blueprint(self.db, bp_id, changes={"category_ids": [hr]}, **manager)
+        self.assertEqual([c["id"] for c in result["blueprint"]["categories"]], [hr])
+        self.assertEqual({t["title"]: [c["id"] for c in t["categories"]] for t in result["tasks"]},
+                         {"A": [], "B": [], "C": [hr]})
+        with self.assertRaises(svc.TaskFlowError) as ctx:
+            bps.update_blueprint_task(self.db, a, changes={"category_ids": [it]}, **manager)
+        self.assertEqual(ctx.exception.code, "CATEGORY_NOT_ON_BLUEPRINT")
+
+    def test_deleting_blueprint_and_task_drops_links(self):
+        bp_id, ids = self._blueprint()
+        hr = self._category("HR")
+        self._assign_bp(bp_id, [hr])
+        self._assign_task(ids["A"], [hr])
+        self._assign_task(ids["B"], [hr])
+        bps.delete_blueprint_task(self.db, ids["A"], caller_id=self.owner.id, is_admin=False)
+        self.assertEqual(self.db.query(TaskCategoryV2).count(), 1)
+        bps.delete_blueprint(self.db, bp_id, caller_id=self.owner.id, is_admin=False)
+        self.assertEqual((self.db.query(FlowCategoryV2).count(), self.db.query(TaskCategoryV2).count()), (0, 0))
+        self.assertEqual(len(cats.list_categories(self.db, caller_id=self.owner.id, is_admin=False)), 1)
+
+
 class RouterTests(_DbTestCase):
     def setUp(self) -> None:
         super().setUp()
@@ -739,7 +903,8 @@ class RouterTests(_DbTestCase):
         self.addCleanup(app.dependency_overrides.clear)
         for module, target, value in ((task_flows_router, "is_hub_admin", False),
                                       (task_flows_router, "granted_single_node", False),
-                                      (flow_blueprints_router, "is_hub_admin", False)):
+                                      (flow_blueprints_router, "is_hub_admin", False),
+                                      (categories_router, "is_hub_admin", False)):
             patcher = patch.object(module, target, lambda *_a, _v=value, **_k: _v)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -751,6 +916,7 @@ class RouterTests(_DbTestCase):
             "tasks": [{"key": "a", "title": "A"}, {"key": "b", "title": "B", "prerequisite_keys": ["a"]}],
         })
         self.assertEqual(r.status_code, 201, r.text)
+        self.assertEqual([t["key"] for t in r.json()["tasks"]], ["a", "b"])
         bp_id = r.json()["blueprint"]["id"]
         self.assertEqual(self.client.get("/v2/flow-blueprints").json()["blueprints"][0]["id"], bp_id)
         self.assertEqual(len(self.client.get(f"/v2/flow-blueprints/{bp_id}/tasks").json()["tasks"]), 2)
@@ -788,6 +954,26 @@ class RouterTests(_DbTestCase):
         r = self.client.request("DELETE", url, json={"flow_ids": [flow["id"]]})
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json()["deleted_ids"], [flow["id"]])
+
+
+    def test_category_routes(self):
+        bp_id, ids = self._blueprint()
+        r = self.client.post("/v2/categories", json={"name": "HR", "description": "People"})
+        self.assertEqual(r.status_code, 201, r.text)
+        hr = r.json()["category"]["id"]
+        self.assertEqual(self.client.get("/v2/categories").json()["categories"][0]["can_delete"], True)
+        r = self.client.post(f"/v2/flow-blueprints/{bp_id}/categories", json={"category_ids": [hr]})
+        self.assertEqual(r.json()["categories"], [{"id": hr, "name": "HR"}], r.text)
+        r = self.client.post(f"/v2/flow-blueprints/tasks/{ids['A']}/categories", json={"category_ids": [hr]})
+        self.assertEqual(r.status_code, 200, r.text)
+        blueprint = self.client.get("/v2/flow-blueprints").json()["blueprints"][0]
+        self.assertEqual(blueprint["categories"], [{"id": hr, "name": "HR"}])
+        r = self.client.delete(f"/v2/flow-blueprints/tasks/{ids['A']}/categories/{hr}")
+        self.assertEqual(r.json()["categories"], [], r.text)
+        r = self.client.delete(f"/v2/flow-blueprints/{bp_id}/categories/{hr}")
+        self.assertEqual(r.json()["categories"], [], r.text)
+        r = self.client.request("DELETE", "/v2/categories", json={"category_ids": [hr]})
+        self.assertEqual(r.json()["deleted_ids"], [hr], r.text)
 
 
 if __name__ == "__main__":
