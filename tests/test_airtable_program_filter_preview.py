@@ -788,7 +788,7 @@ class SchemaPermissionPutTests(_ScopedFixture):
         resp, calls = self._put(self.ON, cache=cache)
         self.assertEqual(resp.status_code, 200, resp.text)
         self.assertEqual(len(calls), 1)
-        self.assertFalse([k for k in cache.store if "widget_schema" in k], cache.store)
+        self.assertFalse([k for k in cache.store if "widget_field_list" in k], cache.store)
 
     def test_stale_edit_session_makes_no_airtable_call(self) -> None:
         before = self._stored()
@@ -831,7 +831,7 @@ class SchemaPermissionPutTests(_ScopedFixture):
 
     def test_never_trusts_the_shared_schema_cache(self) -> None:
         cache = FakeCacheService()
-        key = cache.build_key("widget_schema", {"base_id": "appFAKE00000000AA",
+        key = cache.build_key("widget_field_list", {"base_id": "appFAKE00000000AA",
                                                 "table_id": "tblFAKE00000000BB"})
         cache.store[key] = {"Name": "text"}  # a positive cached by another token
         before = self._stored()

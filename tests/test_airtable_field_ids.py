@@ -925,7 +925,7 @@ class FieldListCacheServiceTests(unittest.IsolatedAsyncioTestCase):
 
     def _key(self, cache) -> str:
         return cache.build_key(
-            "widget_schema", {"base_id": IDS["base_id"], "table_id": IDS["table_id"]}
+            "widget_field_list", {"base_id": IDS["base_id"], "table_id": IDS["table_id"]}
         )
 
     async def test_refresh_writes_the_full_list_and_the_hints(self) -> None:

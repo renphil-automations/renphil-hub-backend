@@ -792,7 +792,7 @@ class WidgetSchemaHintsServiceTests(unittest.IsolatedAsyncioTestCase):
         """
         settings, fake_cache, _api_patch, cache_patch = self._patched([])
         cache_key = fake_cache.build_key(
-            "widget_schema",
+            "widget_field_list",
             {"base_id": "appFAKE00000000AA", "table_id": "tblFAKE00000000BB"},
         )
         fake_cache.store[cache_key] = {"Website": "url"}  # warmed by a good token

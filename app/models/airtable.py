@@ -99,6 +99,20 @@ class AirtableWidgetRowsResponse(BaseModel):
             "scope needed to discover it."
         ),
     )
+    # plan_airtable_field_ids §5 (FI-3). Rows stay labelled by current
+    # names; these let a client that holds field IDs (FI-6) label them.
+    field_names: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Field ID -> current name for every field the widget's settings "
+            "reference (a missing field's last known name included). Empty "
+            "when the widget is read by name (no field list)."
+        ),
+    )
+    field_ids: dict[str, str] = Field(
+        default_factory=dict,
+        description="Current name -> field ID for the row columns. Empty when read by name.",
+    )
 
 
 class AirtableWidgetFullRowsResponse(BaseModel):
@@ -139,6 +153,20 @@ class AirtableWidgetFullRowsResponse(BaseModel):
             "for this number lives on the server, same as the paginated "
             "widget's own page size."
         ),
+    )
+    # plan_airtable_field_ids §5 (FI-3). Rows stay labelled by current
+    # names; these let a client that holds field IDs (FI-6) label them.
+    field_names: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Field ID -> current name for every field the widget's settings "
+            "reference (a missing field's last known name included). Empty "
+            "when the widget is read by name (no field list)."
+        ),
+    )
+    field_ids: dict[str, str] = Field(
+        default_factory=dict,
+        description="Current name -> field ID for the row columns. Empty when read by name.",
     )
 
 
@@ -218,6 +246,13 @@ class AirtableWidgetMetricResponse(BaseModel):
         ),
     )
     blocked_reason: str | None = Field(default=None, description=BLOCKED_REASON_DESCRIPTION)
+    field_names: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Field ID -> current name for every field the widget's settings "
+            "reference (plan_airtable_field_ids §5). Empty when read by name."
+        ),
+    )
 
 
 class AirtableDrilldownRow(BaseModel):
@@ -263,6 +298,20 @@ class AirtableWidgetDrilldownResponse(BaseModel):
         description="Same fail-closed meaning as AirtableWidgetMetricResponse.",
     )
     blocked_reason: str | None = Field(default=None, description=BLOCKED_REASON_DESCRIPTION)
+    # plan_airtable_field_ids §5 (FI-3). Rows stay labelled by current
+    # names; these let a client that holds field IDs (FI-6) label them.
+    field_names: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Field ID -> current name for every field the widget's settings "
+            "reference (a missing field's last known name included). Empty "
+            "when the widget is read by name (no field list)."
+        ),
+    )
+    field_ids: dict[str, str] = Field(
+        default_factory=dict,
+        description="Current name -> field ID for the row columns. Empty when read by name.",
+    )
 
 
 class AirtableChartGroup(BaseModel):
@@ -324,6 +373,21 @@ class AirtableWidgetChartResponse(BaseModel):
             "entry could answer the request and a live, 100-record-capped "
             "read was used instead. The saved-viewer endpoint never sets "
             "this."
+        ),
+    )
+    field_names: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Field ID -> current name for every field the widget's settings "
+            "reference (plan_airtable_field_ids §5). Empty when read by name."
+        ),
+    )
+    field_ids_enabled: bool = Field(
+        default=False,
+        description=(
+            "Chart preview only (FI-3): AIRTABLE_FIELD_ID_CONVERSION is on and "
+            "the widget's settings were read by field ID. Always false on the "
+            "saved-viewer endpoint."
         ),
     )
 
@@ -412,6 +476,13 @@ class AirtableEditorPreviewRequest(BaseModel):
     )
 
 
+class AirtableFieldListEntry(BaseModel):
+    """One field of a table's field list (plan_airtable_field_ids §5)."""
+
+    id: str
+    name: str
+
+
 class AirtableEditorPreviewResponse(BaseModel):
     """Editor preview: columns discovered WITHOUT personalization, rows WITH."""
 
@@ -475,6 +546,31 @@ class AirtableEditorPreviewResponse(BaseModel):
         description=(
             "Number of distinct unmatched entries (compared normalized); may "
             "exceed the length of program_filter_unmatched."
+        ),
+    )
+    # plan_airtable_field_ids F9, §5 (FI-3). Defaults keep older clients
+    # working.
+    field_ids_enabled: bool = Field(
+        default=False,
+        description=(
+            "True when the panel's pickers should save field IDs: "
+            "AIRTABLE_FIELD_ID_CONVERSION is on AND this token could read the "
+            "table's field list (otherwise field_list is null and the panel "
+            "saves names, as before)."
+        ),
+    )
+    field_list: list[AirtableFieldListEntry] | None = Field(
+        default=None,
+        description=(
+            "Every field of the table as {id, name}, in table order, from the "
+            "preview's schema read. Null when the token can't read the schema."
+        ),
+    )
+    field_names: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Field ID -> current name for every field the request's settings "
+            "reference, so saved IDs can be labelled."
         ),
     )
 
