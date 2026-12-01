@@ -818,10 +818,13 @@ class SchemaPermissionPutTests(_ScopedFixture):
                 resp, calls = self._put(body, "403")
                 self.assertEqual(resp.status_code, 200, resp.text)
                 self.assertEqual(calls, [])
-        # Filter off: a new token is not checked either.
+        # Filter off: a new token is no longer D10's business, but F5b
+        # (plan_airtable_field_ids §4.7, FI-4) checks every new token, with
+        # its own message. Tested in test_airtable_deleted_fields.py.
         resp, calls = self._put({"pat": "another"}, "403")
-        self.assertEqual(resp.status_code, 200, resp.text)
-        self.assertEqual(calls, [])
+        self.assertEqual(resp.status_code, 400, resp.text)
+        self.assertTrue(resp.json()["detail"].startswith("This Airtable token needs"), resp.text)
+        self.assertEqual(calls, [("another", "appFAKE00000000AA")])
 
     def test_blank_field_is_d9_without_an_airtable_call(self) -> None:
         before = self._stored()

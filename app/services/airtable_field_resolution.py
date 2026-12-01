@@ -98,6 +98,10 @@ class FieldIdRead:
     # being left out (owner, 2026-11-30). With a list or a record an ID no
     # label knows is a deleted or brand-new field and stays left out.
     show_unknown_ids: bool = False
+    # IDs Airtable rejected in this request that the request's fresh list
+    # (`refresh_once`) no longer has: deleted fields found by the records
+    # read itself (`_records_page` case (b), FI-4's backstop, §4.4).
+    deleted_ids: set[str] = field(default_factory=set)
 
     def label(self, value: Any) -> Any:
         if fi.is_field_id(value):

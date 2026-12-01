@@ -885,6 +885,60 @@ class AirtableService:
             ttl_seconds=self._settings.AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS,
         )
 
+    # ── Deleted fields (plan_airtable_field_ids §4.4, FI-4) ─────────────
+    #
+    # What a field list read just now said about the references a widget
+    # reported missing: `{ref: True}` deleted, `{ref: False}` there after all
+    # (a cached list older than the field). Per component (its `link`), by
+    # field ID (or the saved name a list could not place), for
+    # `AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS`, so a widget that stays blocked
+    # costs no schema read per view. Only viewer reads and the index
+    # snapshot write it; previews never do (F2). Tied to the table the list
+    # was read for, so a table change ignores it.
+    _DELETED_FIELDS_ENDPOINT = "widget_deleted_fields"
+
+    def _deleted_fields_table(self, url: str) -> str | None:
+        try:
+            base_id, table_id, _view_id = self._parse_airtable_share_url(url)
+        except Exception:
+            return None
+        return f"{base_id}/{table_id}"
+
+    async def deleted_fields_known(self, link: str, url: str) -> dict[str, bool]:
+        """The remembered answers for this component, `{}` when none (or the
+        cache is off, or they were for another table). Never calls
+        Airtable."""
+        cache = get_cache_service()
+        table = self._deleted_fields_table(url)
+        if not cache.enabled or not link or table is None:
+            return {}
+        cached = await cache.get(cache.build_key(self._DELETED_FIELDS_ENDPOINT, {"link": link}))
+        if not isinstance(cached, dict) or cached.get("table") != table:
+            return {}
+        refs = cached.get("refs")
+        if not isinstance(refs, dict):
+            return {}
+        return {str(ref): bool(deleted) for ref, deleted in refs.items()}
+
+    async def remember_deleted_fields(self, link: str, url: str, refs: dict[str, bool]) -> None:
+        cache = get_cache_service()
+        table = self._deleted_fields_table(url)
+        if not cache.enabled or not link or table is None or not refs:
+            return
+        deleted = sorted(ref for ref, gone in refs.items() if gone)
+        if deleted:
+            logger.warning(
+                "Airtable widget %s names fields deleted in Airtable (%s); a "
+                "deleted field it uses blocks it until an editor picks another",
+                link,
+                ", ".join(deleted),
+            )
+        await cache.set(
+            cache.build_key(self._DELETED_FIELDS_ENDPOINT, {"link": link}),
+            {"table": table, "refs": dict(refs)},
+            ttl_seconds=self._settings.AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS,
+        )
+
     async def _program_field_missing(
         self,
         *,
@@ -1855,8 +1909,9 @@ class AirtableService:
           `fields[]`; rows stay keyed by ID through `use_field_ids`), retried
           once, and a warning logged. The caller keeps the returned options
           for its next pages;
-        * a rejected ID the fresh list doesn't have: a deleted field (FI-4).
-          Today's error is raised;
+        * a rejected ID the fresh list doesn't have: a deleted field. It is
+          added to `id_read.deleted_ids` (the router blocks the widget from
+          it, FI-4) and today's error is raised;
         * a rejected NAME (a reference no list could place, so still saved
           as a name): retried with that name's current name when the fresh
           list places it now (a rename);
@@ -1883,7 +1938,10 @@ class AirtableService:
                 if fi.is_field_id(ref):
                     current = fresh.name_of(ref)
                     if current is None:
-                        # Deleted (FI-4 decides what the widget does).
+                        # Deleted, confirmed by the fresh list: remembered
+                        # for the caller, which blocks the widget (FI-4,
+                        # §4.4); today's error is raised.
+                        id_read.deleted_ids.add(ref)
                         raise
                     names_by_id[ref] = current
                 else:
