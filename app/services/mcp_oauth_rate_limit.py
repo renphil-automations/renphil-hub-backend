@@ -113,13 +113,16 @@ MCP_OAUTH_RATE_LIMITS: dict[str, tuple[Bucket, ...]] = {
         Bucket("network", 5, 60),
         Bucket("global", 60, 60),
     ),
+    # Per network only. A global bucket here let anyone with ~50 addresses
+    # use up the budget, after which the MCP and the Agent could no longer
+    # fetch the JWKS or metadata they need to verify tokens (load test
+    # 2026-12-01). Both documents are static and cheap; distributed floods
+    # are for the edge (WAF/CDN) to absorb.
     "discovery": (
         Bucket("network", 120, 60),
-        Bucket("global", 6000, 60),
     ),
     "jwks": (
         Bucket("network", 120, 60),
-        Bucket("global", 6000, 60),
     ),
 }
 # Per-window limit of the single shared bucket for unknown/malformed clients.

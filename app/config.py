@@ -4,6 +4,8 @@ Uses pydantic-settings so every value is validated at startup.
 """
 
 import ipaddress
+import os
+import threading
 from functools import lru_cache
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -854,6 +856,30 @@ class Settings(BaseSettings):
         return _parse_cidrs(self.TRUSTED_PROXY_CIDRS)
 
 
+_SETTINGS_CACHE: tuple[int, Settings] | None = None
+_SETTINGS_LOCK = threading.Lock()
+
+
 def get_settings() -> Settings:
-    """Return a cached singleton of the application settings."""
-    return Settings()  # type: ignore[call-arg]
+    """Return the application settings, cached for the current environment.
+
+    Building ``Settings`` parses the environment and ``.env`` and runs every
+    validator (~40 ms), and OAuth requests call this several times each: the
+    2026-12-01 load test capped the OAuth endpoints at 1-11 requests/s and a
+    burst of 2,000 JWKS requests left the Hub unresponsive. The instance is
+    reused while ``os.environ`` is unchanged and rebuilt when it changes, so
+    code and tests that set environment variables still see them. ``.env``
+    edits need a restart, as before for any running process.
+    """
+    global _SETTINGS_CACHE
+    key = hash(frozenset(os.environ.items()))
+    cached = _SETTINGS_CACHE
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    with _SETTINGS_LOCK:
+        cached = _SETTINGS_CACHE
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        settings = Settings()  # type: ignore[call-arg]
+        _SETTINGS_CACHE = (key, settings)
+        return settings
