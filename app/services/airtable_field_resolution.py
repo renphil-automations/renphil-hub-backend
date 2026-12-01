@@ -102,6 +102,12 @@ class FieldIdRead:
     # (`refresh_once`) no longer has: deleted fields found by the records
     # read itself (`_records_page` case (b), FI-4's backstop, §4.4).
     deleted_ids: set[str] = field(default_factory=set)
+    # The IDs the widget reads today that a walk fetching every field never
+    # names (`fi.probe_field_ids`), minus the ones the list already lacks
+    # (those are decided before the read). The walk asks Airtable about
+    # them once, so a deleted sum or group field is found at the next walk
+    # instead of when the cached list expires (FI-4 review).
+    probe_fields: tuple[str, ...] = ()
 
     def label(self, value: Any) -> Any:
         if fi.is_field_id(value):
@@ -270,6 +276,11 @@ def plan_read(
             field_list=field_list,
             field_names=record,
             show_unknown_ids=record is None and field_list is None,
+            probe_fields=tuple(
+                fid
+                for fid in fi.probe_field_ids(resolved.settings)
+                if field_list is None or field_list.has_id(fid)
+            ),
         ),
         missing=tuple(resolved.missing),
         needs_sync=needs_sync,

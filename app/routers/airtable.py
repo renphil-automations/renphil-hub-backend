@@ -2200,11 +2200,30 @@ async def get_airtable_component_index_snapshot(
     # saved IDs, so a conversion (or a rename) changes nothing the Agent
     # indexes except the new label; the walk itself reads by ID.
     resolution: ReadResolution | None = None
+    deleted: DeletedFields = NOTHING_DELETED
     source_for_resolve = str(config.get("sourceUrl") or "").strip()
     if widget_type in {"airtable", "airtable_metric", "chart"} and source_for_resolve:
         resolution = await _resolve_widget_read(
             airtable_service, bundle, source_for_resolve, check_sync=False
         )
+        # FI-4 (§4.4): the deleted-field decision comes BEFORE anything is
+        # labelled, because it may resolve the read again with a fresh list
+        # (FI-4 review): `selected_columns`, the walk's label-to-ID map and
+        # the row keys below must all come from that one final resolution,
+        # or a column renamed since the cached list was read would be sent
+        # into the walk by its old name. Only for the branch that walks
+        # shared rows (a Table or Chart, neither filter on, a token): the
+        # Metric and viewer-specific snapshots carry no rows and get no
+        # schema read from here.
+        if (
+            widget_type != "airtable_metric"
+            and not bool(config.get("personalizeEnabled"))
+            and not bool(config.get("programFilterEnabled"))
+            and str(bundle.pat or "").strip()
+        ):
+            resolution, deleted = await _confirm_widget_deleted(
+                airtable_service, link, bundle, source_for_resolve, resolution, check_sync=False
+            )
         if resolution.id_read is not None:
             labelled = field_ids.labelled_settings(
                 resolution.settings, resolution.id_read.labels
@@ -2445,12 +2464,9 @@ async def get_airtable_component_index_snapshot(
             reason=str(decision.blocked_reason),
         )
 
-    if resolution is not None:
-        resolution, deleted = await _confirm_widget_deleted(
-            airtable_service, link, bundle, source_url, resolution, check_sync=False
-        )
-        if deleted.blocked:
-            return _deleted_snapshot(deleted)
+    # Decided above, before the labels were built.
+    if deleted.blocked:
+        return _deleted_snapshot(deleted)
 
     # Shared indexing must not depend on the optional viewer cache.
     # Perform a bounded filters-only full walk; partial/oversized results are

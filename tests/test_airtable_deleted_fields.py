@@ -245,13 +245,126 @@ class ConfirmTests(_Base):
         self.assertFalse(d.blocked)
         self.assertEqual(self.airtable.schema_calls, 0)
 
-    async def test_ids_whose_token_lost_the_permission_are_never_blocked(self) -> None:
+    async def test_ids_whose_token_lost_the_permission_are_not_blocked_without_any_list(self) -> None:
+        # Nobody has read this table's list: nothing can confirm a deletion.
         self.airtable.delete(F_AMOUNT)
         self.airtable.schema_denied = True  # no cached list, the live read refused
         res, d = await self._confirm({"selectedColumns": [F_NAME, F_AMOUNT]})
         self.assertTrue(res.by_id)
         self.assertIsNone(res.id_read.field_list)
         self.assertFalse(d.blocked)
+
+    # ── FI-4 review: a deleted field is a fact of the table ────────────
+
+    def _memory_key(self, link: str = "w1") -> str:
+        return self.cache.build_key(MARKER, {"link": link})
+
+    async def test_another_token_s_fresh_list_blocks_a_widget_whose_token_is_refused(self) -> None:
+        # The widget's own token lost the permission; another token (or the
+        # job) read the table's list a moment ago and it lacks the field.
+        self._deleted_and_cached(F_AMOUNT, read_at=datetime.now(timezone.utc))
+        self.airtable.schema_denied = True
+        _res, d = await self._confirm({"aggregation": "sum", "sumField": F_AMOUNT})
+        self.assertEqual(d.blocked_reason, FIELD_MISSING)
+        self.assertEqual(self.airtable.schema_calls, 0)
+
+    async def test_a_confirmed_deletion_outlives_the_minute_and_a_refused_refresh(self) -> None:
+        self._deleted_and_cached(F_AMOUNT, read_at=datetime.now(timezone.utc))
+        self.airtable.schema_denied = True
+        await self._confirm({"aggregation": "sum", "sumField": F_AMOUNT})
+        self.assertEqual(self.cache.ttl_by_key[self._memory_key()], 21_600)
+        # The list is old again and the widget's own refresh is refused: the
+        # deletion stays confirmed (no flip back to a sum of 0).
+        self.cache_list(read_at=HOUR_AGO())
+        for _ in range(3):
+            _res, d = await self._confirm({"aggregation": "sum", "sumField": F_AMOUNT})
+            self.assertTrue(d.blocked)
+        self.assertEqual(self.airtable.schema_calls, 0)
+
+    async def test_a_failed_refresh_keeps_what_was_confirmed_and_adds_nothing(self) -> None:
+        self._deleted_and_cached(F_AMOUNT)
+        await self._confirm({"selectedColumns": [F_NAME, F_AMOUNT]})
+        # A second field goes; the list can't be read any more. Amount was
+        # confirmed and stays; Status can't be confirmed and doesn't block.
+        self._deleted_and_cached(F_STATUS)
+        self.airtable.schema_denied = True
+        _res, d = await self._confirm({"selectedColumns": [F_NAME, F_AMOUNT, F_STATUS]})
+        self.assertEqual(d.missing_fields, ("Amount",))
+
+    async def test_deleted_is_remembered_for_hours_and_there_after_all_for_a_minute(self) -> None:
+        self.cache_list(read_at=HOUR_AGO())
+        self.airtable.add(F_NEW, "New", {"rec1": "n1"})
+        self.airtable.delete(F_AMOUNT)
+        record = {**RECORD, F_NEW: ["New"]}
+        _res, d = await self._confirm({"selectedColumns": [F_NAME, F_NEW, F_AMOUNT]}, record)
+        self.assertEqual(d.missing_fields, ("Amount",))
+        entry = self.cache.store[self._memory_key()]
+        now = datetime.now(timezone.utc)
+        gone = datetime.fromisoformat(entry["refs"][F_AMOUNT]["until"]) - now
+        there = datetime.fromisoformat(entry["refs"][F_NEW]["until"]) - now
+        self.assertGreater(gone, timedelta(hours=5))
+        self.assertLessEqual(there, timedelta(seconds=60))
+        # Once its minute has passed, "there after all" is no longer known,
+        # while the deletion still is.
+        entry["refs"][F_NEW]["until"] = (now - timedelta(seconds=1)).isoformat()
+        self.assertEqual(await self.service.deleted_fields_known("w1", URL), {F_AMOUNT: True})
+
+    async def test_only_there_after_all_keeps_the_short_lifetime(self) -> None:
+        self.cache_list(read_at=HOUR_AGO())
+        self.airtable.add(F_NEW, "New", {"rec1": "n1"})
+        await self._confirm({"selectedColumns": [F_NAME, F_NEW]}, {**RECORD, F_NEW: ["New"]})
+        self.assertEqual(self.cache.ttl_by_key[self._memory_key()], 60)
+
+    async def test_a_newer_list_read_just_now_renews_the_answer_once(self) -> None:
+        self._deleted_and_cached(F_AMOUNT)
+        await self._confirm({"selectedColumns": [F_NAME, F_AMOUNT]})
+        first = self.cache.store[self._memory_key()]
+        # The job reads the table again: a newer list, still without it.
+        newer = datetime.now(timezone.utc) + timedelta(seconds=5)
+        self.cache_list(read_at=newer)
+        _res, d = await self._confirm({"selectedColumns": [F_NAME, F_AMOUNT]})
+        self.assertTrue(d.blocked)
+        renewed = self.cache.store[self._memory_key()]
+        self.assertIsNot(renewed, first)
+        self.assertEqual(datetime.fromisoformat(renewed["checked_at"]), newer)
+        # The same list again: nothing is written.
+        await self._confirm({"selectedColumns": [F_NAME, F_AMOUNT]})
+        self.assertIs(self.cache.store[self._memory_key()], renewed)
+        self.assertEqual(self.airtable.schema_calls, 1)
+
+    async def test_a_field_any_list_has_again_is_no_longer_blocked(self) -> None:
+        self._deleted_and_cached(F_AMOUNT)
+        _res, d = await self._confirm({"selectedColumns": [F_NAME, F_AMOUNT]})
+        self.assertTrue(d.blocked)
+        # Restored from Airtable's trash; the next list read shows it.
+        self.airtable.add(F_AMOUNT, "Amount", {})
+        self.cache_list(read_at=HOUR_AGO())
+        _res, d = await self._confirm({"selectedColumns": [F_NAME, F_AMOUNT]})
+        self.assertFalse(d.blocked)
+
+    async def _walk_a_sum_metric(self):
+        res = await self.resolve({"aggregation": "sum", "sumField": F_AMOUNT})
+        await self.service.fetch_widget_metric_cached(
+            link="m1", url=URL, api_key="pat", caller_email="amy@x.org",
+            aggregation="sum", sum_field=F_AMOUNT, id_read=res.id_read,
+        )
+        return res
+
+    async def test_the_walk_s_probe_records_a_deleted_field(self) -> None:
+        self.cache_list(read_at=HOUR_AGO())  # the list still has the field
+        self.airtable.delete(F_AMOUNT)
+        res = await self._walk_a_sum_metric()
+        self.assertEqual(res.id_read.deleted_ids, {F_AMOUNT})
+        self.assertEqual(self.airtable.schema_calls, 1)
+
+    async def test_the_walk_s_probe_records_only_what_the_fresh_list_lacks(self) -> None:
+        # Airtable refuses the ID although the table still has the field:
+        # the 422 alone proves nothing, the fresh list decides.
+        self.cache_list(read_at=HOUR_AGO())
+        self.airtable.reject_ids_in = {"fields"}
+        res = await self._walk_a_sum_metric()
+        self.assertEqual(res.id_read.deleted_ids, set())
+        self.assertEqual(self.airtable.schema_calls, 1)
 
     async def test_the_cache_off_blocks_nothing(self) -> None:
         self.airtable.delete(F_AMOUNT)
@@ -465,6 +578,103 @@ class BlockedRouteTests(_RouterBase):
         self.assert_blocked(self.get("d-late/rows").json())
         self.assertEqual(self.airtable.schema_calls, 1, "remembered: no schema read")
         self.assertEqual(len(self.airtable.calls), calls, "and no records read")
+
+    # ── FI-4 review: fields a Metric or Chart walk never names ─────────
+
+    def test_a_metric_s_deleted_sum_field_is_found_by_the_walk(self) -> None:
+        # The cached list still has the field and the walk sends no
+        # `fields[]`, so Airtable rejects nothing: before the probe the
+        # Metric showed 0 until the list cache expired.
+        self._widget("p-metric", widget_type=AIRTABLE_METRIC_WIDGET_TYPE, aggregation="sum", sumField=F_AMOUNT)
+        self.airtable.delete(F_AMOUNT)
+        body = self.get("p-metric/metric").json()
+        self.assert_blocked(body)
+        self.assertIsNone(body["value"])
+        self.assertEqual(body["missing_fields"], ["Amount"])
+        self.assertEqual(self.airtable.schema_calls, 1)
+        calls = len(self.airtable.calls)
+        self.assert_blocked(self.get("p-metric/metric").json())
+        self.assertEqual(self.airtable.schema_calls, 1, "remembered: no schema read")
+        self.assertEqual(len(self.airtable.calls), calls, "and no records read")
+
+    def test_a_chart_s_deleted_group_field_is_found_by_the_walk(self) -> None:
+        self._widget("p-chart", widget_type=AIRTABLE_CHART_WIDGET_TYPE, groupField=F_STATUS)
+        self.airtable.delete(F_STATUS)
+        body = self.get("p-chart/chart").json()
+        self.assert_blocked(body)
+        self.assertEqual(body["groups"], [])
+        self.assertEqual(body["missing_fields"], ["Status"])
+
+    def test_a_deleted_detail_field_found_by_the_walk_never_blocks(self) -> None:
+        self._widget("p-detail", widget_type=AIRTABLE_METRIC_WIDGET_TYPE, aggregation="count",
+                     clickAction="modal", drilldownTitleField=F_NAME, drilldownFields=[F_STATUS, F_AMOUNT])
+        self.airtable.delete(F_STATUS)
+        first = self.get("p-detail/metric").json()
+        self.assertFalse(first["personalize_blocked"], first)
+        self.assertEqual(first["value"], 3)
+        # The probe's refresh rewrote the shared list: the next view reports it.
+        second = self.get("p-detail/metric").json()
+        self.assertFalse(second["personalize_blocked"], second)
+        self.assertEqual(second["value"], 3)
+        self.assertEqual(second["missing_detail_fields"], ["Status"])
+
+    def test_the_probe_leaves_out_a_field_the_list_already_lacks(self) -> None:
+        # A deleted detail field never blocks, so the widget keeps walking:
+        # each walk must not ask about it again (a 422 and a schema read
+        # per walk, for something already known).
+        self._widget("p-known", widget_type=AIRTABLE_METRIC_WIDGET_TYPE, aggregation="count",
+                     clickAction="modal", drilldownTitleField=F_NAME, drilldownFields=[F_STATUS, F_AMOUNT])
+        self.delete(F_STATUS)
+        body = self.get("p-known/metric").json()
+        self.assertEqual(body["value"], 3)
+        self.assertEqual(body["missing_detail_fields"], ["Status"])
+        self.assertEqual(sorted(self.airtable.calls[-1]["fields"]), sorted([F_NAME, F_AMOUNT]))
+        self.assertEqual(self.airtable.schema_calls, 1)
+
+    def test_the_probe_costs_one_call_per_walk_and_none_per_view(self) -> None:
+        self._widget("p-cost", widget_type=AIRTABLE_METRIC_WIDGET_TYPE, aggregation="sum", sumField=F_AMOUNT)
+        self.assertEqual(self.get("p-cost/metric").json()["value"], 22)
+        self.assertEqual(len(self.airtable.calls), 2, "the walk and its one probe")
+        probe = self.airtable.calls[1]
+        self.assertEqual(probe["fields"], [F_AMOUNT])
+        self.assertEqual(probe["max_records"], 1)
+        self.assertEqual(self.get("p-cost/metric").json()["value"], 22)
+        self.assertEqual(len(self.airtable.calls), 2, "a cached view asks nothing")
+        self.assertEqual(self.airtable.schema_calls, 0)
+
+    def test_a_table_walk_that_names_its_columns_is_not_probed(self) -> None:
+        self._widget("p-table", selectedColumns=[F_NAME, F_AMOUNT])
+        self.assertEqual(len(self.get("p-table/rows").json()["rows"]), 3)
+        self.assertEqual(len(self.airtable.calls), 1)
+
+    def test_an_id_the_probe_rejects_but_the_list_still_has_is_not_deleted(self) -> None:
+        self._widget("p-kept", widget_type=AIRTABLE_METRIC_WIDGET_TYPE, aggregation="sum", sumField=F_AMOUNT)
+        self.airtable.reject_ids_in = {"fields"}
+        body = self.get("p-kept/metric").json()
+        self.assertFalse(body["personalize_blocked"], body)
+        self.assertEqual(body["value"], 22)
+        self.assertEqual(body["missing_fields"], [])
+
+    def test_index_snapshot_labels_from_the_list_it_finally_used(self) -> None:
+        # The cached list is from before a rename AND before a new field the
+        # widget shows: the new field looks missing, the list is read again,
+        # and every label must come from that fresh list (before the fix the
+        # renamed column went into the walk by its old name).
+        self._widget("s-labels", level="view", selectedColumns=[F_NAME, F_STATUS, F_NEW],
+                     fieldNames={**RECORD, F_NEW: ["New"]})
+        self.airtable.rename(F_STATUS, "State")
+        self.airtable.add(F_NEW, "New", {"rec1": "n1"})
+        resp = self.client.get("/data/airtable/component/s-labels/index-snapshot",
+                               headers={"X-Sync-Token": "sync"})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        body = resp.json()
+        self.assertTrue(body["available"], body)
+        self.assertEqual(body["fields"], ["Name", "State", "New"])
+        self.assertEqual(body["selected_columns"], ["Name", "State", "New"])
+        first = {k: v for k, v in body["rows"][0].items() if k != "id"}
+        self.assertEqual(first, {"Name": "A", "State": "Open", "New": "n1"})
+        for call in self.airtable.calls:
+            self.assertTrue(all(fi.is_field_id(f) for f in call.get("fields") or []), call)
 
     def test_index_snapshot_returns_no_rows_and_stays_available(self) -> None:
         self._widget("d-snap", level="view", selectedColumns=[F_NAME, F_AMOUNT])

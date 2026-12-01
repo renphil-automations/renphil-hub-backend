@@ -16,19 +16,29 @@ A widget whose settings name a field that was deleted in Airtable:
   filter is off, a filter condition the compiler drops): never blocks,
   reported in `inactive_missing_fields` (owner, 2026-12-01).
 
-"Deleted" is decided ONLY from a field list read successfully just now with
-the widget's own token: a list this request refreshed (`FieldIdRead
-.refresh_once`), or one whose `read_at` is within
-`AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS` (owner, 2026-12-01). A cached list, a
-failed read, a rate limit or the cache being off never blocks anything. The
-answer is remembered per component and reference for the same TTL
-(`AirtableService.remember_deleted_fields`), "there after all" too, so a
-widget that stays blocked costs no schema read per view. Previews decide from
-their own list and never write that memory (owner, 2026-12-01).
+"Deleted" is decided ONLY from a field list read successfully just now: a
+list this request refreshed (`FieldIdRead.refresh_once`), or one whose
+`read_at` is within `AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS` (owner,
+2026-12-01). Whose token read that list doesn't matter: a deleted field is a
+fact of the table, so a widget whose own token lost `schema.bases:read` is
+blocked too once another token's read shows the deletion (owner, 2026-12-01,
+after the FI-4 review). An older cached list, a failed read, a rate limit or
+the cache being off never CONFIRMS a deletion.
+
+The answer is remembered per component and reference
+(`AirtableService.remember_deleted_fields`): "deleted" for
+`AIRTABLE_DELETED_FIELD_MEMORY_SECONDS` (hours), "there after all" for
+`AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS`. So a widget that stays blocked costs
+no schema read per view, and a deletion once confirmed stays blocked when a
+later schema read fails or is refused, instead of going back to Airtable's
+422 or a wrong number. A newer list read just now decides again, which renews
+the answer or ends it; it also ends when any list has the field again or an
+editor removes the reference (it is then no longer missing). Previews decide
+from their own list and never write that memory (owner, 2026-12-01).
 
 Only a read by field ID can get here: the name path (no `fieldNames` record,
-F5) reads no list and reports nothing missing, so a widget whose token lacks
-`schema.bases:read` is never blocked by this module.
+F5) reads no list and reports nothing missing, so a widget that never had
+`schema.bases:read` (it holds names) is never blocked by this module.
 """
 
 from __future__ import annotations
@@ -146,16 +156,25 @@ def decide(missing: Iterable[MissingField], deleted_refs: Iterable[str]) -> Dele
     )
 
 
+def _aware(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
 def read_just_now(field_list: FieldList | None, ttl_seconds: float, now: datetime | None = None) -> bool:
     """Was this list read from Airtable within the last `ttl_seconds`? A
     list with no read time is not."""
     if field_list is None or field_list.read_at is None:
         return False
-    read_at = field_list.read_at
-    if read_at.tzinfo is None:
-        read_at = read_at.replace(tzinfo=timezone.utc)
     now = now or datetime.now(timezone.utc)
-    return now - read_at <= timedelta(seconds=ttl_seconds)
+    return now - _aware(field_list.read_at) <= timedelta(seconds=ttl_seconds)
+
+
+def _read_after(field_list: FieldList | None, checked_at: datetime | None) -> bool:
+    """Was this list read after the one the remembered answers came from?
+    True when that time is unknown."""
+    if field_list is None or field_list.read_at is None:
+        return False
+    return checked_at is None or _aware(field_list.read_at) > _aware(checked_at)
 
 
 def _replan(
@@ -207,12 +226,16 @@ async def confirm_deleted(
     in order:
 
     1. `marker_link` given and every reference remembered: decided from the
-       memory, no Airtable call;
-    2. the list the resolve step used was read just now: decided from it;
+       memory, no Airtable call, unless the list the resolve step used was
+       read just now AND after the remembered answers (then 2 decides again
+       and renews or ends them);
+    2. the list the resolve step used was read just now (by any token: a
+       deleted field is a fact of the table): decided from it;
     3. else the request's one live list read (`refresh_once`). None (a
-       recent failure, the cache off, the read failed): nothing is blocked.
-       Otherwise the read is resolved again with the fresh list and decided
-       from it.
+       recent failure, the cache off, the read failed or was refused):
+       nothing NEW is confirmed, and what the memory still holds as deleted
+       stays deleted. Otherwise the read is resolved again with the fresh
+       list and decided from it.
 
     `settings` / `field_names` are what the resolve step got (to resolve
     again). With `marker_link`, the answer of 2 or 3 is remembered. Returns
@@ -225,18 +248,23 @@ async def confirm_deleted(
         return resolution, NOTHING_DELETED
     refs = {ref_of(item) for item in found}
 
+    ttl = airtable_service._settings.AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS
+    just_now = read_just_now(id_read.field_list, ttl)
+    known: dict[str, bool] = {}
     if marker_link:
-        known = await airtable_service.deleted_fields_known(marker_link, url)
-        if refs <= known.keys():
+        known, checked_at = await airtable_service.deleted_fields_memory(marker_link, url)
+        newer_list = just_now and _read_after(id_read.field_list, checked_at)
+        if refs <= known.keys() and not newer_list:
             return resolution, decide(found, {ref for ref in refs if known[ref]})
 
-    ttl = airtable_service._settings.AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS
-    if read_just_now(id_read.field_list, ttl):
+    if just_now:
         outcome = resolution
     else:
         fresh = await id_read.refresh_once()
         if fresh is None:
-            return resolution, NOTHING_DELETED
+            # Nothing new can be confirmed. A deletion confirmed earlier and
+            # still remembered stays: the table has not been read since.
+            return resolution, decide(found, {ref for ref in refs if known.get(ref)})
         outcome = _replan(
             resolution,
             fresh,
@@ -248,8 +276,12 @@ async def confirm_deleted(
     confirmed = candidates(outcome.missing)
     deleted = {ref_of(item) for item in confirmed}
     if marker_link:
+        used = outcome.id_read.field_list if outcome.id_read is not None else None
         await airtable_service.remember_deleted_fields(
-            marker_link, url, {ref: ref in deleted for ref in refs | deleted}
+            marker_link,
+            url,
+            {ref: ref in deleted for ref in refs | deleted},
+            checked_at=used.read_at if used is not None else None,
         )
     return outcome, decide(confirmed, deleted)
 
@@ -286,7 +318,10 @@ async def confirm_from_rejection(
         return None
     if marker_link:
         await airtable_service.remember_deleted_fields(
-            marker_link, url, {ref: True for ref in deleted}
+            marker_link,
+            url,
+            {ref: True for ref in deleted},
+            checked_at=id_read.field_list.read_at,
         )
     return decide(confirmed, deleted)
 
