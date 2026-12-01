@@ -547,23 +547,26 @@ def _verify_view_as(
     anonymous: bool = False,
 ) -> view_as_service.ViewAsSelection:
     """Verify already-normalized View As pairs, with the logging and the
-    400/403 body every View As endpoint shares."""
-    logger.info(
-        "View As requested by %s: view_as=%r view_as_from=%r anonymous=%s",
-        current.email,
-        values,
-        view_as_from,
-        anonymous,
-    )
+    400/403 body every View As endpoint shares.
+
+    Logs carry Hub user ids, never email addresses: ``view_as_from`` is
+    logged as the id it resolves to (``None`` when unknown)."""
     caller_id = view_as_service.resolve_user_id(db, current.email)
     if caller_id is None:
         caller_id = current.hub_user_id
+    from_user_id = view_as_service.resolve_user_id(db, view_as_from) if view_as_from else None
+    logger.info(
+        "View As requested by user %s: view_as=%r view_as_from=%s anonymous=%s",
+        caller_id,
+        values,
+        f"user {from_user_id}" if view_as_from else None,
+        anonymous,
+    )
     try:
         selection = view_as_service.resolve_view_as_selection(db, caller_id, values, view_as_from=view_as_from)
     except view_as_service.ViewAsPairsError as e:
         logger.warning(
-            "View As verification failed for %s (user %s): %s — %s",
-            current.email,
+            "View As verification failed for user %s: %s — %s",
             caller_id,
             e.code,
             "; ".join(f"{f['source']} {f['pair']!r}: {f['code']}" for f in e.failures) or e.message,
@@ -573,10 +576,9 @@ def _verify_view_as(
         )
 
     logger.info(
-        "View As verified for %s (user %s): view_as_from=%r; adopting %s",
-        current.email,
+        "View As verified for user %s: view_as_from=%s; adopting %s",
         caller_id,
-        view_as_from,
+        f"user {from_user_id}" if view_as_from else None,
         ", ".join(
             f"role {t.role_key!r} ({t.role_name!r}, id {t.role_id}) in scope "
             f"{t.scope_key!r} ({t.scope_name!r}, id {t.scope_id})"
@@ -631,9 +633,11 @@ def get_view_as_selection(
     from_email = view_as_service.normalize_email(view_as_from)
     if not values:
         if from_email is not None:
-            logger.info("view_as_from=%r sent by %s without view_as pairs; ignored", from_email, current.email)
+            logger.info("view_as_from sent by user %s without view_as pairs; ignored", current.hub_user_id)
         if anonymous:
-            logger.info("Anonymous view requested by %s (own assignments, no direct shares)", current.email)
+            logger.info(
+                "Anonymous view requested by user %s (own assignments, no direct shares)", current.hub_user_id
+            )
         return None
 
     return _verify_view_as(db, current, values, from_email, anonymous=anonymous)
