@@ -239,11 +239,17 @@ class RowFilter:
             return None
         return program_coarse_clause(self.program_column or "", self.program_names)
 
-    def fetch_columns(self, selected_columns: list[str] | None) -> list[str] | None:
+    def fetch_columns(
+        self, selected_columns: list[str] | None, *, with_email_field: bool = False
+    ) -> list[str] | None:
         """The Airtable `fields` projection for a live fetch: the admin's
         selection plus the program field whenever the program filter is on
         and the admin didn't select it. None (= every field) stays None. The
         caller strips the extra column from the response.
+
+        `with_email_field` (a read by field ID, plan_airtable_field_ids F10):
+        the email filter's field is added too, so `apply` can check each row
+        in Python; without it (the name path) the request is as before.
 
         Added for All Scopes holders too, who don't need its value: naming
         the field is what makes Airtable reject the read when the field was
@@ -255,6 +261,10 @@ class RowFilter:
         extra = self.program_column
         if extra and extra not in columns:
             columns.append(extra)
+        if with_email_field and self.personalize_enabled:
+            email_column = self.personalize_column
+            if email_column and email_column not in columns:
+                columns.append(email_column)
         return columns
 
 

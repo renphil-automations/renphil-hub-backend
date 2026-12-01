@@ -218,6 +218,16 @@ class FieldList:
         info = self._by_name.get(name)
         return info.id if info else None
 
+    def id_of_ignoring_case(self, name: str) -> str | None:
+        """The ID of the ONE field whose name equals `name` without regard to
+        case (`casefold`), None when no field or several fields do. Airtable
+        formulas match field names without regard to case (FI-0), so a name
+        saved as `status` for a field named `Status` works today and must not
+        look like a deleted field (FI-1 note 1)."""
+        wanted = name.casefold()
+        found = [info.id for info in self._fields if info.name.casefold() == wanted]
+        return found[0] if len(found) == 1 else None
+
     def has_id(self, field_id: str) -> bool:
         return field_id in self._by_id
 
@@ -553,12 +563,16 @@ def _map_get(mapping: Mapping[str, str], name: str) -> str | None:
 
 
 def _list_id_of(field_list: FieldList, name: str) -> str | None:
-    """`field_list.id_of(name)`, else by the stripped name (see `_map_get`)."""
+    """`field_list.id_of(name)`, else by the stripped name (see `_map_get`),
+    else by the stripped name without regard to case when exactly one field
+    matches that way (`FieldList.id_of_ignoring_case`, FI-1 note 1)."""
     field_id = field_list.id_of(name)
     if field_id is None:
         stripped = name.strip()
         if stripped != name:
             field_id = field_list.id_of(stripped)
+        if field_id is None and stripped:
+            field_id = field_list.id_of_ignoring_case(stripped)
     return field_id
 
 
@@ -738,6 +752,172 @@ def build_field_names(
             if info.id not in out and is_field_id(info.id) and info.name:
                 out[info.id] = [info.name]
     return out
+
+
+# ── labels for reads by ID (FI-3, §4.3) ────────────────────────────────────
+
+
+def label_map(
+    field_list: FieldList | None, field_names: Mapping[str, Any] | None
+) -> dict[str, str]:
+    """id → the label a read by ID shows: the list's current name for every
+    field of the list, else the last known name in `fieldNames` (a field the
+    list doesn't have, or every field while no list can be read, §4.3
+    "Without a field list"). A last known name that a listed field now has is
+    left out, so two columns never get one label (the listed field wins)."""
+    out: dict[str, str] = {}
+    if field_list is not None:
+        for info in field_list.fields:
+            if info.name:
+                out[info.id] = info.name
+    taken = set(out.values())
+    for field_id, name in current_field_names(field_names).items():
+        if field_id not in out and name not in taken:
+            out[field_id] = name
+            taken.add(name)
+    return out
+
+
+def labelled_settings(
+    settings: Mapping[str, Any] | None, labels: Mapping[str, str]
+) -> dict[str, Any]:
+    """A copy of `settings` with every §3 ID replaced by its label (names and
+    unknown IDs as they are). What the Agent's index snapshot reports
+    (§4.5, "Agent"): current names, never the saved IDs."""
+
+    def _label(ref: FieldRef) -> str:
+        return labels.get(ref.name, ref.name) if is_field_id(ref.name) else ref.name
+
+    return _rewrite_settings(settings, _label)
+
+
+# ── the name fallback (F13, §4.3 "Retry once") ─────────────────────────────
+
+# `{...}` references in a formula. Field IDs only: a name reference is left
+# as it is by `formula_ids_to_names`.
+_FORMULA_REF_RE = re.compile(r"\{([^{}]*)\}")
+
+
+def _formula_outside_literals(formula: str) -> list[tuple[bool, str]]:
+    """`formula` cut into (is_literal, text) pieces. The builders
+    (`airtable_formulas`, `program_coarse_clause`) write every literal
+    single-quoted with backslash escapes (`af.escape`), so a `{fld…}` inside
+    a filter VALUE is never taken for a reference."""
+    pieces: list[tuple[bool, str]] = []
+    i, start, n = 0, 0, len(formula)
+    while i < n:
+        if formula[i] == "'":
+            if start < i:
+                pieces.append((False, formula[start:i]))
+            j = i + 1
+            while j < n:
+                if formula[j] == "\\":
+                    j += 2
+                    continue
+                if formula[j] == "'":
+                    break
+                j += 1
+            pieces.append((True, formula[i : j + 1]))
+            i = j + 1
+            start = i
+            continue
+        i += 1
+    if start < n:
+        pieces.append((False, formula[start:]))
+    return pieces
+
+
+def formula_references(formula: str | None) -> list[str]:
+    """Every `{...}` reference of a formula, outside its string literals."""
+    refs: list[str] = []
+    for is_literal, text in _formula_outside_literals(formula or ""):
+        if not is_literal:
+            refs.extend(_FORMULA_REF_RE.findall(text))
+    return refs
+
+
+def formula_ids_to_names(formula: str | None, names_by_id: Mapping[str, str]) -> str | None:
+    """`formula` with every `{ref}` reference (outside string literals) that
+    `names_by_id` holds (an ID, or a name rejected after a rename) replaced
+    by `{current name}`: the formula the same builders would have written
+    from names. Each name goes through `validate_field_name` (F9: only an ID
+    is ever put in `{...}` unvalidated); a name that can't be embedded raises
+    `FormulaFieldError`. A reference `names_by_id` lacks is left as it is."""
+    if not formula:
+        return formula
+    out: list[str] = []
+    for is_literal, text in _formula_outside_literals(formula):
+        if is_literal:
+            out.append(text)
+            continue
+
+        def _swap(match: re.Match[str]) -> str:
+            ref = match.group(1)
+            if ref in names_by_id:
+                return af.field_ref(af.validate_field_name(names_by_id[ref]))
+            return match.group(0)
+
+        out.append(_FORMULA_REF_RE.sub(_swap, text))
+    return "".join(out)
+
+
+def request_references(options: Mapping[str, Any]) -> list[str]:
+    """Every field reference a records request names: `fields`, `sort`
+    (without its `-`) and the formula's `{...}` references, each once."""
+    refs: list[str] = []
+
+    def _add(value: Any) -> None:
+        if isinstance(value, str) and value and value not in refs:
+            refs.append(value)
+
+    for value in options.get("fields") or []:
+        _add(value)
+    for value in options.get("sort") or []:
+        if isinstance(value, str):
+            _add(value[1:] if value.startswith("-") else value)
+    for value in formula_references(options.get("formula")):
+        _add(value)
+    return refs
+
+
+UNKNOWN_FIELD_NAME = "UNKNOWN_FIELD_NAME"
+INVALID_FILTER_BY_FORMULA = "INVALID_FILTER_BY_FORMULA"
+_UNKNOWN_NAME_RE = re.compile(r'Unknown field name:\s*"(.*)"', re.DOTALL)
+_UNKNOWN_NAMES_RE = re.compile(r"Unknown field names:\s*(.*)$", re.DOTALL)
+
+
+def rejected_references(
+    error_type: str, message: str, request_refs: Iterable[str]
+) -> list[str]:
+    """The references of this request Airtable says it doesn't know (FI-0):
+
+    * `UNKNOWN_FIELD_NAME` (`fields[]` or `sort`): `Unknown field name:
+      "<as sent>"`, in its original case;
+    * `INVALID_FILTER_BY_FORMULA` (a formula): `Unknown field names: <list>`,
+      LOWERCASED, names and IDs alike. Matched back against the request's
+      own references without regard to case (an ID is case-sensitive in a
+      formula, but this request only ever sent it one way).
+
+    A rejected name the request doesn't hold is left out: it can't be
+    rebuilt."""
+    refs = list(request_refs)
+    if error_type == UNKNOWN_FIELD_NAME:
+        match = _UNKNOWN_NAME_RE.search(message or "")
+        if not match:
+            return []
+        name = match.group(1)
+        return [ref for ref in refs if ref == name]
+    if error_type == INVALID_FILTER_BY_FORMULA:
+        match = _UNKNOWN_NAMES_RE.search(message or "")
+        if not match:
+            return []
+        listed = match.group(1).strip()
+        # One unknown name per formula was seen (FI-0); with several, the
+        # separator is unverified, so a reference counts when the whole
+        # list is it, or it is one of the comma-separated parts.
+        parts = {listed.casefold()} | {part.strip().casefold() for part in listed.split(",")}
+        return [ref for ref in refs if ref.casefold() in parts]
+    return []
 
 
 # ── relabelling rows read by ID (F8) ───────────────────────────────────────

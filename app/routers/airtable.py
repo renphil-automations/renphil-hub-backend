@@ -189,6 +189,7 @@ from app.services.gemini_service import GeminiService
 from app.services.gridstack_service import (
     AirtableComponentBundle,
     _require_live_session,
+    airtable_table_of,
     get_airtable_component_bundle,
     get_airtable_component_config,
     get_airtable_pat_for_component,
@@ -196,6 +197,16 @@ from app.services.gridstack_service import (
     update_airtable_component_config,
 )
 from app.services.airtable_field_id_sync import SyncTrigger, sync_field_ids
+from app.services.airtable_field_resolution import (
+    ReadResolution,
+    plan_read,
+    resolve_read,
+    widget_settings,
+)
+from app.services.agent_index_queue import queue_component_reindex
+from app.services.cache_service import get_cache_service
+from app.services.edit_lock_service import is_edit_locked
+from app.helpers import airtable_field_ids as field_ids
 from app.services.rbac_graph_service import RbacClosures
 from app.services import user_db_service
 
@@ -741,6 +752,200 @@ def _check_program_filter_schema_permission(
         )
 
 
+# ══════════════════════════════════════════════════════════════════════
+#   Reading by field ID (plan_airtable_field_ids_2026-11-26.md §4.3, FI-3)
+#
+#   Every widget read resolves the saved settings first (`resolve_read`,
+#   the one resolve step) and passes the RESOLVED settings and its
+#   `id_read` to the service, so every cache key builder (the readers, the
+#   warm-on-save, the scheduled refresh) sees the same IDs.
+# ══════════════════════════════════════════════════════════════════════
+
+
+async def _resolve_widget_read(
+    airtable_service: AirtableService,
+    bundle: AirtableComponentBundle,
+    source_url: str,
+    *,
+    check_sync: bool = True,
+) -> ReadResolution:
+    """The widget's stored settings resolved for this read (token rule:
+    the shared field list only with a `fieldNames` record)."""
+    return await resolve_read(
+        airtable_service,
+        url=source_url,
+        api_key=bundle.pat,
+        settings=widget_settings(bundle.data, bundle.config),
+        # `getattr`: a bundle without the attribute (only hand-built test
+        # stand-ins) reads as "no record", today's name path.
+        field_names=getattr(bundle, "field_names", None),
+        widget_type=bundle.widget_type,
+        check_sync=check_sync,
+    )
+
+
+def _with_field_maps(response: Any, resolution: ReadResolution) -> Any:
+    """`field_names` / `field_ids` (§5) on a widget response that has them.
+    Rows and `fields` are already labelled by current names."""
+    if resolution.id_read is None:
+        return response
+    update: dict[str, Any] = {}
+    if hasattr(response, "field_names"):
+        update["field_names"] = resolution.field_names_out()
+    if hasattr(response, "field_ids"):
+        columns = list(getattr(response, "fields", None) or [])
+        title = getattr(response, "title_field", None)
+        if isinstance(title, str) and title and title not in columns:
+            columns.insert(0, title)
+        update["field_ids"] = resolution.field_ids_out(columns)
+    return response.model_copy(update=update) if update else response
+
+
+# At most one background field-ID sync per component per this many seconds
+# (the lock is left to expire, never released: a sync that can't write, a
+# widget under an edit lock or a token that can't read, is not retried on
+# every view).
+_FIELD_ID_SYNC_LOCK_SECONDS = 60
+
+# A widget whose token can't read the field list (no `schema.bases:read`,
+# F5) never gets a `fieldNames` record, so every view of it asks for a sync,
+# forever. Once Airtable has refused the token, the background trigger
+# leaves that widget alone for this long (the scheduled job's cadence, §4.6:
+# it is the job that notices a permission added later). Remembered per
+# component AND token, so a replaced token is tried at once.
+_FIELD_ID_SYNC_REFUSED_SECONDS = 3600
+
+
+def _field_id_sync_refused_key(cache: Any, component_id: int, token: str) -> str:
+    fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+    return f"airtable:{cache.version}:field_id_sync_refused:{component_id}:{fingerprint}"
+
+
+def _schedule_field_id_sync(
+    background_tasks: BackgroundTasks | None,
+    link: str,
+    bundle: AirtableComponentBundle,
+    source_url: str,
+    resolution: ReadResolution,
+) -> None:
+    """The background-read trigger of `sync_field_ids` (§4.5): a read of an
+    unconverted widget (setting on), of a widget without a `fieldNames`
+    record, or of one whose list shows a newer name than `fieldNames`.
+    Runs after the response is sent; the viewer never waits. Never from an
+    editor preview (F2)."""
+    if background_tasks is None or not resolution.needs_sync:
+        return
+    if not (bundle.pat or "").strip():
+        return
+    background_tasks.add_task(
+        _background_field_id_sync,
+        link,
+        bundle.component_id,
+        source_url,
+        bundle.pat,
+        bundle.field_names is not None,
+    )
+
+
+async def _background_field_id_sync(
+    link: str, component_id: int, source_url: str, pat: str, has_record: bool
+) -> None:
+    """`sync_field_ids(trigger=BACKGROUND_READ)` for one component, after a
+    read. Never raises.
+
+    * One at a time per component: a short cache lock
+      (`_FIELD_ID_SYNC_LOCK_SECONDS`), left to expire. With the cache off
+      nothing runs (the sync could read no list anyway).
+    * A widget without a record whose token Airtable refused
+      (`no_permission`) is left alone for `_FIELD_ID_SYNC_REFUSED_SECONDS`:
+      it can never get a record, so without this every view of it would
+      end in a lock, a DB session and, once a minute, a refused schema read.
+    * Its OWN database sessions, never the request's (already closed).
+    * The edit lock is checked first, before any Airtable call (the sync
+      checks it again before it writes).
+    * The DB connection is never held during the Airtable call (FI-2 review
+      item): the field list is read BEFORE the sync's session opens, with
+      `read_field_list_for_sync`'s rule (cache-first with a record; live
+      without one unless a recent read failed), and handed in. The reader
+      answers `failed` if the stored token, table or record changed in
+      between, so a list is never applied to another table or token.
+    * Then the Agent re-index (`queue_component_reindex`) when the sync
+      changed a label (`reindex_needed`): a background write has no browser
+      receipt.
+    """
+    try:
+        cache = get_cache_service()
+        if not cache.enabled:
+            return
+        table = airtable_table_of(source_url)
+        token = (pat or "").strip()
+        if table is None or not token:
+            return
+        refused_key = _field_id_sync_refused_key(cache, component_id, token)
+        if not has_record and await cache.get(refused_key) is not None:
+            # This token was refused the field list within the last hour:
+            # no lock, no DB session, no Airtable call (one cache read).
+            return
+        lock = await cache.acquire_lock(
+            f"airtable:{cache.version}:field_id_sync:{component_id}",
+            ttl_seconds=_FIELD_ID_SYNC_LOCK_SECONDS,
+        )
+        if not lock:
+            return
+
+        def _locked() -> bool:
+            db = SessionLocalV2()
+            try:
+                return is_edit_locked(db, ("component", component_id))
+            finally:
+                db.close()
+
+        if await asyncio.to_thread(_locked):
+            return
+
+        service = get_airtable_service()
+        pre_read = await service.read_field_list_for_sync(
+            base_id=table[0], table_id=table[1], api_key=token, fresh=not has_record
+        )
+        if pre_read[0] is None and not has_record:
+            # No list and no record: nothing the sync could write (a
+            # `no_permission` only removes a record), so no DB work either.
+            if pre_read[1] == "no_permission":
+                await cache.set(
+                    refused_key,
+                    {"refused": True},
+                    ttl_seconds=_FIELD_ID_SYNC_REFUSED_SECONDS,
+                )
+            return
+
+        def _reader(base_id: str, table_id: str, api_key: str, fresh: bool):
+            if (base_id, table_id) != table or (api_key or "").strip() != token:
+                return None, "failed"
+            if fresh and has_record:
+                # The record went away since the read: this list was read
+                # cache-first, not live with the token.
+                return None, "failed"
+            return pre_read
+
+        def _run():
+            db = SessionLocalV2()
+            try:
+                return sync_field_ids(
+                    db, link, trigger=SyncTrigger.BACKGROUND_READ, read_field_list=_reader
+                )
+            finally:
+                db.close()
+
+        result = await asyncio.to_thread(_run)
+        logger.info(
+            "Airtable field ID background sync: link=%s -> %s", link, result.outcome
+        )
+        if result.reindex_needed:
+            await queue_component_reindex([component_id])
+    except Exception:
+        logger.exception("Airtable field ID background sync failed (link=%s)", link)
+
+
 async def _warm_after_config_save(link: str) -> None:
     """Fire-and-forget cache warm, scheduled right after an admin saves an
     Airtable widget's config (see `update_airtable_component_config_endpoint`).
@@ -767,21 +972,27 @@ async def _warm_after_config_save(link: str) -> None:
         source_url = (config.get("sourceUrl") or "").strip()
         if not source_url or not bundle.pat:
             return  # nothing to fetch yet — same guard `_refresh_one` uses
-        stored = bundle.data or {}
-        outcome = await get_airtable_service().warm_widget_cache(
+        service = get_airtable_service()
+        # The SAME resolve step every reader runs (FI-3), so the warmed key
+        # (resolved IDs + the ID marker, or today's key) is the key a viewer
+        # reads.
+        resolution = await _resolve_widget_read(service, bundle, source_url, check_sync=False)
+        stored = resolution.settings
+        outcome = await service.warm_widget_cache(
             widget_type=bundle.widget_type,
             link=link,
             url=source_url,
             api_key=bundle.pat,
             selected_columns=stored.get("selectedColumns") or None,
             filters=stored.get("filters") or None,
-            personalize_enabled=bool(config.get("personalizeEnabled")),
-            personalize_column=config.get("personalizeColumn"),
+            personalize_enabled=bool(stored.get("personalizeEnabled")),
+            personalize_column=stored.get("personalizeColumn"),
             # Same stored settings every reader uses, through the same
             # `program_cache_column` helper inside, so the warmed key is the
             # key a viewer reads (plan_airtable_program_filter §4.6).
-            program_filter_enabled=bool(config.get("programFilterEnabled")),
-            program_filter_column=config.get("programFilterColumn"),
+            program_filter_enabled=bool(stored.get("programFilterEnabled")),
+            program_filter_column=stored.get("programFilterColumn"),
+            id_read=resolution.id_read,
         )
         logger.info("Airtable warm-on-save: link=%s -> %s", link, outcome)
     except Exception:
@@ -814,6 +1025,7 @@ async def get_airtable_component_rows(
         default=None,
         description="Opaque next-page cursor from a previous response.",
     ),
+    background_tasks: BackgroundTasks = None,
     db: Session = Depends(get_db_v2),
     current: CurrentHubUser = Depends(get_current_hub_user),
     airtable_service: AirtableService = Depends(get_airtable_service),
@@ -861,7 +1073,9 @@ async def get_airtable_component_rows(
             detail="This Airtable widget has no access token configured",
         )
 
-    stored = bundle.data or {}
+    # FI-3: the saved settings resolved to field IDs (or today's names).
+    resolution = await _resolve_widget_read(airtable_service, bundle, source_url)
+    stored = resolution.settings
 
     # Cache sits strictly BELOW the access-control check above — never
     # decorate this handler with @airtable_cache, which would serve a
@@ -870,22 +1084,25 @@ async def get_airtable_component_rows(
     # The default order (group, then sort; advanced-filters plan §11) comes
     # from STORAGE only. There is deliberately no ordering query parameter:
     # the caller supplies a cursor and nothing else.
-    return await airtable_service.fetch_widget_rows_cached(
+    response = await airtable_service.fetch_widget_rows_cached(
         link=link,
         url=source_url,
         api_key=pat,
         caller_email=user.email,
         selected_columns=stored.get("selectedColumns") or None,
         filters=stored.get("filters") or None,
-        personalize_enabled=bool(config.get("personalizeEnabled")),
-        personalize_column=config.get("personalizeColumn"),
-        program_filter=ProgramFilter.from_config(config, program_access),
+        personalize_enabled=bool(stored.get("personalizeEnabled")),
+        personalize_column=stored.get("personalizeColumn"),
+        program_filter=ProgramFilter.from_config(stored, program_access),
         cursor=cursor,
         order=ao.widget_default_order(
             default_group=stored.get("defaultGroup"),
             default_sort=stored.get("defaultSort"),
         ),
+        id_read=resolution.id_read,
     )
+    _schedule_field_id_sync(background_tasks, link, bundle, source_url, resolution)
+    return _with_field_maps(response, resolution)
 
 
 @router.get(
@@ -912,6 +1129,7 @@ aggregate.
 )
 async def get_airtable_component_metric(
     link: str = Path(..., description="The component's stable `link`."),
+    background_tasks: BackgroundTasks = None,
     db: Session = Depends(get_db_v2),
     current: CurrentHubUser = Depends(get_current_hub_user),
     airtable_service: AirtableService = Depends(get_airtable_service),
@@ -946,10 +1164,11 @@ async def get_airtable_component_metric(
             detail="This Airtable widget has no access token configured",
         )
 
-    stored = bundle.data or {}
+    resolution = await _resolve_widget_read(airtable_service, bundle, source_url)
+    stored = resolution.settings
     aggregation = stored.get("aggregation") or "count"
 
-    return await airtable_service.fetch_widget_metric_cached(
+    response = await airtable_service.fetch_widget_metric_cached(
         link=link,
         url=source_url,
         api_key=pat,
@@ -957,11 +1176,14 @@ async def get_airtable_component_metric(
         aggregation=aggregation,
         sum_field=stored.get("sumField") or None,
         filters=stored.get("filters") or None,
-        personalize_enabled=bool(config.get("personalizeEnabled")),
-        personalize_column=config.get("personalizeColumn"),
-        program_filter=ProgramFilter.from_config(config, program_access),
+        personalize_enabled=bool(stored.get("personalizeEnabled")),
+        personalize_column=stored.get("personalizeColumn"),
+        program_filter=ProgramFilter.from_config(stored, program_access),
+        id_read=resolution.id_read,
         **_metric_count_options(stored),
     )
+    _schedule_field_id_sync(background_tasks, link, bundle, source_url, resolution)
+    return _with_field_maps(response, resolution)
 
 
 def _metric_count_options(stored: dict) -> dict:
@@ -1034,6 +1256,7 @@ async def preview_airtable_component_chart(
             )
         url, api_key = body_url, body_pat
         link = None
+        bundle_field_names = None
         if program_on:
             # Own token: no component to resolve, but the program filter
             # still uses the CALLER's own programs (PF-3), off the event
@@ -1089,6 +1312,7 @@ async def preview_airtable_component_chart(
             )
 
         url, api_key = stored_url, stored_pat
+        bundle_field_names = bundle.field_names
 
     else:
         raise HTTPException(
@@ -1096,21 +1320,49 @@ async def preview_airtable_component_chart(
             detail="Provide either a link, or a pat with a sourceUrl",
         )
 
-    return await airtable_service.preview_widget_chart(
+    # FI-3: the body's settings (IDs from a new panel, names from an old
+    # one) resolved like the widget's own read: the stored `fieldNames` and
+    # the cached list (token rule), so the cached branch builds the same key
+    # as `/chart`. Own-token shape: no record, so names stay names unless the
+    # body holds IDs. Never writes (F2): no background sync from here.
+    body_settings = {
+        "filters": body.filters,
+        "groupField": body.groupField,
+        "sumField": body.sumField,
+        "countField": (body.countField or "").strip() or None,
+        "aggregation": body.aggregation,
+        "countDistinct": bool(body.countDistinct),
+        "countIgnoreEmpty": bool(body.countIgnoreEmpty),
+        "personalizeEnabled": bool(body.personalizeEnabled),
+        "personalizeColumn": body.personalizeColumn,
+        "programFilterEnabled": program_on,
+        "programFilterColumn": body.programFilterColumn,
+    }
+    resolution = await resolve_read(
+        airtable_service,
+        url=url,
+        api_key=api_key,
+        settings=body_settings,
+        field_names=bundle_field_names,
+        check_sync=False,
+    )
+    rs = resolution.settings
+
+    response = await airtable_service.preview_widget_chart(
         link=link,
         url=url,
         api_key=api_key,
         caller_email=user.email,
-        group_field=body.groupField,
+        group_field=rs.get("groupField"),
         aggregation=body.aggregation,
-        sum_field=body.sumField,
-        filters=body.filters or None,
+        sum_field=rs.get("sumField"),
+        filters=rs.get("filters") or None,
         personalize_enabled=bool(body.personalizeEnabled),
-        personalize_column=body.personalizeColumn,
+        personalize_column=rs.get("personalizeColumn"),
         program_filter=(
             ProgramFilter(
                 enabled=True,
-                column=body.programFilterColumn,
+                column=rs.get("programFilterColumn"),
                 access=program_access,
             )
             if program_on
@@ -1120,9 +1372,18 @@ async def preview_airtable_component_chart(
         group_sort=body.groupSort,
         # The preview legitimately takes the UNSAVED dedupe settings from
         # the body — same as every other field here.
-        count_field=(body.countField or "").strip() or None,
+        count_field=rs.get("countField"),
         count_distinct=bool(body.countDistinct),
         count_ignore_empty=bool(body.countIgnoreEmpty),
+        id_read=resolution.id_read,
+    )
+    response = _with_field_maps(response, resolution)
+    return response.model_copy(
+        update={
+            "field_ids_enabled": bool(get_settings().AIRTABLE_FIELD_ID_CONVERSION)
+            and resolution.id_read is not None
+            and resolution.id_read.field_list is not None
+        }
     )
 
 
@@ -1149,6 +1410,7 @@ aggregate. High-cardinality group-by fields are folded into a single
 )
 async def get_airtable_component_chart(
     link: str = Path(..., description="The component's stable `link`."),
+    background_tasks: BackgroundTasks = None,
     db: Session = Depends(get_db_v2),
     current: CurrentHubUser = Depends(get_current_hub_user),
     airtable_service: AirtableService = Depends(get_airtable_service),
@@ -1181,9 +1443,10 @@ async def get_airtable_component_chart(
             detail="This Airtable widget has no access token configured",
         )
 
-    stored = bundle.data or {}
+    resolution = await _resolve_widget_read(airtable_service, bundle, source_url)
+    stored = resolution.settings
 
-    return await airtable_service.fetch_widget_chart_cached(
+    response = await airtable_service.fetch_widget_chart_cached(
         link=link,
         url=source_url,
         api_key=pat,
@@ -1192,14 +1455,17 @@ async def get_airtable_component_chart(
         aggregation=stored.get("aggregation") or "count",
         sum_field=stored.get("sumField") or None,
         filters=stored.get("filters") or None,
-        personalize_enabled=bool(config.get("personalizeEnabled")),
-        personalize_column=config.get("personalizeColumn"),
-        program_filter=ProgramFilter.from_config(config, program_access),
+        personalize_enabled=bool(stored.get("personalizeEnabled")),
+        personalize_column=stored.get("personalizeColumn"),
+        program_filter=ProgramFilter.from_config(stored, program_access),
         max_groups=stored.get("maxGroups"),
         group_sort=stored.get("groupSort") or "value_desc",
+        id_read=resolution.id_read,
         # Stored data only, never the request — the Metric's own reader.
         **_metric_count_options(stored),
     )
+    _schedule_field_id_sync(background_tasks, link, bundle, source_url, resolution)
+    return _with_field_maps(response, resolution)
 
 
 @router.get(
@@ -1230,6 +1496,7 @@ async def get_airtable_component_drilldown(
         default=False,
         description="Chart only: drill into the folded 'Other' bucket instead of `group`.",
     ),
+    background_tasks: BackgroundTasks = None,
     db: Session = Depends(get_db_v2),
     current: CurrentHubUser = Depends(get_current_hub_user),
     airtable_service: AirtableService = Depends(get_airtable_service),
@@ -1284,6 +1551,9 @@ async def get_airtable_component_drilldown(
             detail="This Airtable widget has no access token configured",
         )
 
+    resolution = await _resolve_widget_read(airtable_service, bundle, source_url)
+    stored = resolution.settings
+    title_field = str(stored.get("drilldownTitleField") or "").strip()
     raw_details = stored.get("drilldownFields")
     detail_fields = [
         str(f).strip()
@@ -1294,7 +1564,7 @@ async def get_airtable_component_drilldown(
     # 'Other' with the same dedupe its /chart response used.
     count_options = _metric_count_options(stored)
 
-    return await airtable_service.fetch_widget_drilldown_cached(
+    response = await airtable_service.fetch_widget_drilldown_cached(
         widget_type=widget_type,
         link=link,
         url=source_url,
@@ -1305,9 +1575,9 @@ async def get_airtable_component_drilldown(
         aggregation=stored.get("aggregation") or "count",
         sum_field=stored.get("sumField") or None,
         filters=stored.get("filters") or None,
-        personalize_enabled=bool(config.get("personalizeEnabled")),
-        personalize_column=config.get("personalizeColumn"),
-        program_filter=ProgramFilter.from_config(config, program_access),
+        personalize_enabled=bool(stored.get("personalizeEnabled")),
+        personalize_column=stored.get("personalizeColumn"),
+        program_filter=ProgramFilter.from_config(stored, program_access),
         count_field=count_options.get("count_field"),
         count_ignore_empty=bool(count_options.get("count_ignore_empty")),
         group_field=stored.get("groupField") or None,
@@ -1315,7 +1585,10 @@ async def get_airtable_component_drilldown(
         group=group if widget_type == "chart" else None,
         other=other if widget_type == "chart" else False,
         count_distinct=bool(count_options.get("count_distinct")),
+        id_read=resolution.id_read,
     )
+    _schedule_field_id_sync(background_tasks, link, bundle, source_url, resolution)
+    return _with_field_maps(response, resolution)
 
 
 
@@ -1610,6 +1883,26 @@ async def get_airtable_component_index_snapshot(
         bundle.widget_type or ""
     ).strip().lower()
 
+    # FI-3 (§4.5 "Agent"): the snapshot reports CURRENT NAMES, never the
+    # saved IDs, so a conversion (or a rename) changes nothing the Agent
+    # indexes except the new label; the walk itself reads by ID.
+    resolution: ReadResolution | None = None
+    source_for_resolve = str(config.get("sourceUrl") or "").strip()
+    if widget_type in {"airtable", "airtable_metric", "chart"} and source_for_resolve:
+        resolution = await _resolve_widget_read(
+            airtable_service, bundle, source_for_resolve, check_sync=False
+        )
+        if resolution.id_read is not None:
+            labelled = field_ids.labelled_settings(
+                resolution.settings, resolution.id_read.labels
+            )
+            stored = {**stored, **{k: labelled.get(k) for k in labelled if k in stored}}
+            config = {
+                **config,
+                "personalizeColumn": labelled.get("personalizeColumn"),
+                "programFilterColumn": labelled.get("programFilterColumn"),
+            }
+
     if widget_type not in {
         "airtable",
         "airtable_metric",
@@ -1828,11 +2121,23 @@ async def get_airtable_component_index_snapshot(
     # Shared indexing must not depend on the optional viewer cache.
     # Perform a bounded filters-only full walk; partial/oversized results are
     # reported unavailable so the Agent preserves the previous valid vectors.
+    # The walk reads by ID (resolved settings), its rows relabelled with
+    # current names; `selected_columns` above are those names.
+    walk_columns: list[str] | None = selected_columns or None
+    walk_filters: Any = filters or None
+    if resolution is not None and resolution.id_read is not None:
+        rs = resolution.settings
+        ids_by_label = {
+            label: fid for fid, label in resolution.id_read.labels.items()
+        }
+        walk_columns = [ids_by_label.get(name, name) for name in selected_columns] or None
+        walk_filters = rs.get("filters") or None
     full = await airtable_service.fetch_widget_index_rows(
         url=source_url,
         api_key=bundle.pat,
-        selected_columns=selected_columns or None,
-        filters=filters or None,
+        selected_columns=walk_columns,
+        filters=walk_filters,
+        id_read=resolution.id_read if resolution is not None else None,
     )
 
     available = bool(full.available)
@@ -1999,6 +2304,7 @@ async def get_airtable_personal_context(
         personalize_enabled = bool(config.get("personalizeEnabled"))
         personalize_column = str(config.get("personalizeColumn") or "").strip()
         program_filter_enabled = bool(config.get("programFilterEnabled"))
+        resolution: ReadResolution | None = None
 
         # Email filter usable, or program filter on. An email filter that is
         # on with no column is still passed through below when the program
@@ -2039,6 +2345,17 @@ async def get_airtable_personal_context(
         stored = bundle.data or {}
 
         try:
+            # FI-3: the same resolve step as the dashboard, so the Agent reads
+            # by ID and sees current names.
+            resolution = await _resolve_widget_read(
+                airtable_service, bundle, source_url, check_sync=False
+            )
+            if resolution.id_read is not None:
+                stored = resolution.settings
+                personalize_column = str(stored.get("personalizeColumn") or "").strip()
+                if program_filter is not None:
+                    program_filter = ProgramFilter.from_config(stored, agent_program_access)
+            id_read = resolution.id_read
             if widget_type == "airtable_metric":
                 metric = await airtable_service.fetch_widget_metric_cached(
                     link=link,
@@ -2051,6 +2368,7 @@ async def get_airtable_personal_context(
                     personalize_enabled=personalize_enabled,
                     personalize_column=personalize_column or None,
                     program_filter=program_filter,
+                    id_read=id_read,
                     **_metric_count_options(stored),
                 )
 
@@ -2099,6 +2417,7 @@ async def get_airtable_personal_context(
                     personalize_column=personalize_column or None,
                     program_filter=program_filter,
                     cursor=cursor,
+                    id_read=id_read,
                 )
 
                 if bool(getattr(page, "personalize_blocked", False)):
@@ -2244,6 +2563,7 @@ Every case falls back to the paginated `/rows` view rather than erroring.
 )
 async def get_airtable_component_rows_full(
     link: str = Path(..., description="The component's stable `link`."),
+    background_tasks: BackgroundTasks = None,
     db: Session = Depends(get_db_v2),
     current: CurrentHubUser = Depends(get_current_hub_user),
     airtable_service: AirtableService = Depends(get_airtable_service),
@@ -2298,17 +2618,22 @@ async def get_airtable_component_rows_full(
             page_size=settings.AIRTABLE_WIDGET_FULL_VIEW_PAGE_SIZE,
         )
 
-    return await airtable_service.fetch_widget_full_rows_cached(
+    resolution = await _resolve_widget_read(airtable_service, bundle, source_url)
+    rs = resolution.settings
+    response = await airtable_service.fetch_widget_full_rows_cached(
         link=link,
         url=source_url,
         api_key=pat,
         caller_email=user.email,
-        selected_columns=stored.get("selectedColumns") or None,
-        filters=stored.get("filters") or None,
-        personalize_enabled=bool(config.get("personalizeEnabled")),
-        personalize_column=config.get("personalizeColumn"),
-        program_filter=ProgramFilter.from_config(config, program_access),
+        selected_columns=rs.get("selectedColumns") or None,
+        filters=rs.get("filters") or None,
+        personalize_enabled=bool(rs.get("personalizeEnabled")),
+        personalize_column=rs.get("personalizeColumn"),
+        program_filter=ProgramFilter.from_config(rs, program_access),
+        id_read=resolution.id_read,
     )
+    _schedule_field_id_sync(background_tasks, link, bundle, source_url, resolution)
+    return _with_field_maps(response, resolution)
 
 
 def _check_cache_refresh_token(x_sync_token: str | None) -> None:
@@ -2399,7 +2724,12 @@ async def _refresh_one(
             # for a widget that isn't configured yet.
             return "skipped"
 
-        stored = bundle.data or {}
+        # The SAME resolve step every reader runs (FI-3), so the warmed key
+        # is the key a viewer reads.
+        resolution = await _resolve_widget_read(
+            airtable_service, bundle, source_url, check_sync=False
+        )
+        stored = resolution.settings
         outcome = await airtable_service.warm_widget_cache(
             widget_type=bundle.widget_type,
             link=link,
@@ -2407,13 +2737,14 @@ async def _refresh_one(
             api_key=pat,
             selected_columns=stored.get("selectedColumns") or None,
             filters=stored.get("filters") or None,
-            personalize_enabled=bool(config.get("personalizeEnabled")),
-            personalize_column=config.get("personalizeColumn"),
+            personalize_enabled=bool(stored.get("personalizeEnabled")),
+            personalize_column=stored.get("personalizeColumn"),
             # Same stored settings every reader uses, through the same
             # `program_cache_column` helper inside, so the warmed key is the
             # key a viewer reads (plan_airtable_program_filter §4.6).
-            program_filter_enabled=bool(config.get("programFilterEnabled")),
-            program_filter_column=config.get("programFilterColumn"),
+            program_filter_enabled=bool(stored.get("programFilterEnabled")),
+            program_filter_column=stored.get("programFilterColumn"),
+            id_read=resolution.id_read,
         )
         counter = _REFRESH_OUTCOME_COUNTER.get(outcome)
         if counter is None:
@@ -2577,6 +2908,7 @@ async def preview_airtable_component(
                 detail="sourceUrl is required when supplying a pat",
             )
         url, api_key = body_url, body_pat
+        preview_field_names = None
         if program_on:
             # Own token: no component to resolve, but the program filter
             # still uses the CALLER's own programs (PF-3), off the event
@@ -2654,6 +2986,7 @@ async def preview_airtable_component(
             )
 
         url, api_key = stored_url, stored_pat
+        preview_field_names = bundle.field_names
 
     else:
         raise HTTPException(
@@ -2661,27 +2994,80 @@ async def preview_airtable_component(
             detail="Provide either a link, or a pat with a sourceUrl",
         )
 
-    return await airtable_service.preview_widget_config(
+    # FI-3 (§4.3, F2, F9): the body holds IDs (a new panel) or names (an old
+    # one). The preview's ONE live schema read with this token now comes
+    # first, so its field list resolves the body's names and is reported as
+    # `field_list`; the service reuses the same read (`schema_read`). The
+    # read goes by ID when the widget has a `fieldNames` record or the body
+    # holds IDs; otherwise the records requests are exactly today's. Never
+    # writes: no sync from a preview.
+    body_settings = {
+        "selectedColumns": body.selectedColumns,
+        "filters": body.filters,
+        "personalizeEnabled": bool(body.personalizeEnabled),
+        "personalizeColumn": body.personalizeColumn,
+        "programFilterEnabled": program_on,
+        "programFilterColumn": body.programFilterColumn,
+        "defaultSort": body.defaultSort,
+        "defaultGroup": body.defaultGroup,
+    }
+    schema_read = None
+    field_list = None
+    list_status = None
+    try:
+        base_id, table_id, _view_id = AirtableService._parse_airtable_share_url(url)
+    except Exception:
+        base_id = table_id = None
+    if base_id and table_id:
+        schema_read, field_list, list_status = await airtable_service.preview_schema(
+            base_id=base_id, table_id=table_id, api_key=api_key
+        )
+    resolution = await resolve_read(
+        airtable_service,
+        url=url,
+        api_key=api_key,
+        settings=body_settings,
+        field_names=preview_field_names,
+        field_list_override=(field_list, list_status) if base_id and table_id else None,
+        check_sync=False,
+    )
+    rs = resolution.settings
+
+    response = await airtable_service.preview_widget_config(
         url=url,
         api_key=api_key,
         caller_email=user.email,
-        selected_columns=body.selectedColumns or None,
-        filters=body.filters or None,
+        selected_columns=rs.get("selectedColumns") or None,
+        filters=rs.get("filters") or None,
         personalize_enabled=bool(body.personalizeEnabled),
-        personalize_column=body.personalizeColumn,
+        personalize_column=rs.get("personalizeColumn"),
         program_filter=(
             ProgramFilter(
                 enabled=True,
-                column=body.programFilterColumn,
+                column=rs.get("programFilterColumn"),
                 access=program_access,
             )
             if program_on
             else None
         ),
         order=ao.widget_default_order(
-            default_group=body.defaultGroup, default_sort=body.defaultSort
+            default_group=rs.get("defaultGroup"), default_sort=rs.get("defaultSort")
         ),
         program_scope_names=program_scope_names,
+        id_read=resolution.id_read,
+        schema_read=schema_read,
+    )
+    return response.model_copy(
+        update={
+            "field_ids_enabled": bool(get_settings().AIRTABLE_FIELD_ID_CONVERSION)
+            and field_list is not None,
+            "field_list": (
+                [{"id": info.id, "name": info.name} for info in field_list.fields]
+                if field_list is not None
+                else None
+            ),
+            "field_names": resolution.field_names_out(),
+        }
     )
 
 
