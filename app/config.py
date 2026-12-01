@@ -552,6 +552,17 @@ class Settings(BaseSettings):
     # rather than riding the row cache's 30-minute one.
     AIRTABLE_SCHEMA_CACHE_TTL_SECONDS: int = 21_600   # 6h
 
+    # How long a widget remembers that a field it names was confirmed
+    # DELETED in Airtable (plan_airtable_field_ids §4.4). Much longer than
+    # AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS, which is how long "there after
+    # all" is remembered: a deletion rarely reverses, and forgetting it
+    # every minute meant a widget went back to a wrong number (a Metric sum
+    # of 0) whenever the next schema read failed. Longer than the field-ID
+    # job's hourly run, so each run's fresh list renews it. It ends early as
+    # soon as any field list has the field again (restored from Airtable's
+    # trash) or an editor removes the reference.
+    AIRTABLE_DELETED_FIELD_MEMORY_SECONDS: int = 21_600   # 6h
+
     # Hard cap on rows shipped in ONE /rows/full response, checked AFTER
     # personalization and projection (§2.4). Past it the endpoint reports
     # available=False and the widget falls back to the paginated view.

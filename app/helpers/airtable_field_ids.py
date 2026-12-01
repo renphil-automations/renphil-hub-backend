@@ -704,6 +704,31 @@ def referenced_field_ids(settings: Mapping[str, Any] | None) -> list[str]:
     return out
 
 
+# Roles a records request always names, or that never block: a filter field
+# is in the formula; the Table's default sort and group are ignored (§4.4).
+_NEVER_PROBED_ROLES = frozenset({ROLE_FILTER, ROLE_SORT, ROLE_GROUP})
+
+
+def probe_field_ids(settings: Mapping[str, Any] | None) -> list[str]:
+    """The field IDs the widget reads today that a records request may not
+    name (FI-4 review): the sum, count and group fields, the click-through
+    fields, the email and program fields, the Table's columns. A walk that
+    fetches every field (`fields[]` absent: every Metric and Chart) never
+    names them, so Airtable can't reject a deleted one; the walk asks about
+    them once (`AirtableService._probe_unnamed_fields`). In document order,
+    each once; inactive references and names are left out."""
+    out: list[str] = []
+    data = settings or {}
+    for ref in field_references(data):
+        if ref.role in _NEVER_PROBED_ROLES or not ref.in_use:
+            continue
+        if not is_field_id(ref.name) or ref.name in out:
+            continue
+        if _role_active(ref.role, data):
+            out.append(ref.name)
+    return out
+
+
 def holds_field_ids(settings: Mapping[str, Any] | None) -> bool:
     """Does any §3 reference hold an ID (a converted, or partly converted,
     widget)?"""

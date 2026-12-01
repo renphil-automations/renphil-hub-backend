@@ -19,7 +19,7 @@ import re
 import time
 import unicodedata
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Iterator
 
 from pyairtable import Api
@@ -344,6 +344,19 @@ def _options_with_names(options: dict[str, Any], names: dict[str, str]) -> dict[
     if out.get("formula"):
         out["formula"] = fi.formula_ids_to_names(out["formula"], names)
     return out
+
+
+def _parse_utc(value: Any) -> datetime | None:
+    """An ISO timestamp (or a datetime) as an aware UTC datetime, None when
+    unreadable. A naive value is read as UTC."""
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    if not isinstance(value, datetime):
+        return None
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
 
 
 def _probe_field_missing(api: Api, table: Any, column: str) -> bool | None:
@@ -888,13 +901,20 @@ class AirtableService:
     # ── Deleted fields (plan_airtable_field_ids §4.4, FI-4) ─────────────
     #
     # What a field list read just now said about the references a widget
-    # reported missing: `{ref: True}` deleted, `{ref: False}` there after all
-    # (a cached list older than the field). Per component (its `link`), by
-    # field ID (or the saved name a list could not place), for
-    # `AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS`, so a widget that stays blocked
-    # costs no schema read per view. Only viewer reads and the index
-    # snapshot write it; previews never do (F2). Tied to the table the list
-    # was read for, so a table change ignores it.
+    # reported missing: deleted, or there after all (a cached list older
+    # than the field). Per component (its `link`), by field ID (or the saved
+    # name a list could not place). Two lifetimes, kept per reference:
+    #
+    # * deleted: `AIRTABLE_DELETED_FIELD_MEMORY_SECONDS` (hours). A deletion
+    #   rarely reverses, and a short memory made a blocked widget fall back
+    #   to Airtable's 422 or a wrong number whenever the next schema read
+    #   failed or was refused;
+    # * there after all: `AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS`.
+    #
+    # `checked_at` is the read time of the list the answers came from, so a
+    # newer list read just now decides again (and renews or ends them). Only
+    # viewer reads and the index snapshot write it; previews never do (F2).
+    # Tied to the table the list was read for, so a table change ignores it.
     _DELETED_FIELDS_ENDPOINT = "widget_deleted_fields"
 
     def _deleted_fields_table(self, url: str) -> str | None:
@@ -904,23 +924,56 @@ class AirtableService:
             return None
         return f"{base_id}/{table_id}"
 
-    async def deleted_fields_known(self, link: str, url: str) -> dict[str, bool]:
-        """The remembered answers for this component, `{}` when none (or the
-        cache is off, or they were for another table). Never calls
-        Airtable."""
+    def _deleted_field_memory_seconds(self) -> int:
+        # `getattr`: hand-built settings stand-ins in older tests lack it.
+        return int(getattr(self._settings, "AIRTABLE_DELETED_FIELD_MEMORY_SECONDS", 21_600))
+
+    async def deleted_fields_memory(
+        self, link: str, url: str
+    ) -> tuple[dict[str, bool], datetime | None]:
+        """The remembered answers for this component that have not expired
+        (`{ref: deleted?}`) and the read time of the list they came from.
+        `({}, None)` when there are none (or the cache is off, or they were
+        for another table). Never calls Airtable."""
         cache = get_cache_service()
         table = self._deleted_fields_table(url)
         if not cache.enabled or not link or table is None:
-            return {}
+            return {}, None
         cached = await cache.get(cache.build_key(self._DELETED_FIELDS_ENDPOINT, {"link": link}))
         if not isinstance(cached, dict) or cached.get("table") != table:
-            return {}
+            return {}, None
         refs = cached.get("refs")
         if not isinstance(refs, dict):
-            return {}
-        return {str(ref): bool(deleted) for ref, deleted in refs.items()}
+            return {}, None
+        now = datetime.now(timezone.utc)
+        known: dict[str, bool] = {}
+        for ref, answer in refs.items():
+            # An entry written before the two lifetimes (a bare bool) is
+            # ignored: it lived a minute at most.
+            if not isinstance(answer, dict):
+                continue
+            until = _parse_utc(answer.get("until"))
+            if until is None or until <= now:
+                continue
+            known[str(ref)] = bool(answer.get("deleted"))
+        return known, _parse_utc(cached.get("checked_at"))
 
-    async def remember_deleted_fields(self, link: str, url: str, refs: dict[str, bool]) -> None:
+    async def deleted_fields_known(self, link: str, url: str) -> dict[str, bool]:
+        """`deleted_fields_memory` without the read time."""
+        known, _checked_at = await self.deleted_fields_memory(link, url)
+        return known
+
+    async def remember_deleted_fields(
+        self,
+        link: str,
+        url: str,
+        refs: dict[str, bool],
+        *,
+        checked_at: datetime | None = None,
+    ) -> None:
+        """Replace this component's remembered answers with `refs`.
+        `checked_at`: the read time of the list they came from (now when not
+        given)."""
         cache = get_cache_service()
         table = self._deleted_fields_table(url)
         if not cache.enabled or not link or table is None or not refs:
@@ -933,10 +986,23 @@ class AirtableService:
                 link,
                 ", ".join(deleted),
             )
+        now = datetime.now(timezone.utc)
+        short = int(self._settings.AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS)
+        long = max(self._deleted_field_memory_seconds(), short)
         await cache.set(
             cache.build_key(self._DELETED_FIELDS_ENDPOINT, {"link": link}),
-            {"table": table, "refs": dict(refs)},
-            ttl_seconds=self._settings.AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS,
+            {
+                "table": table,
+                "checked_at": (checked_at or now).isoformat(),
+                "refs": {
+                    ref: {
+                        "deleted": bool(gone),
+                        "until": (now + timedelta(seconds=long if gone else short)).isoformat(),
+                    }
+                    for ref, gone in refs.items()
+                },
+            },
+            ttl_seconds=long if deleted else short,
         )
 
     async def _program_field_missing(
@@ -1179,6 +1245,68 @@ class AirtableService:
 
         return rows, seen_fields, False
 
+    async def _probe_unnamed_fields(
+        self,
+        *,
+        api: Api,
+        table: Any,
+        fetch_fields: list[str] | None,
+        id_read: Any,
+    ) -> None:
+        """Ask Airtable once about the fields this walk did not name (FI-4
+        review, plan_airtable_field_ids §4.4).
+
+        A Metric or Chart walk fetches every field (no `fields[]`), so
+        Airtable never rejects a deleted sum, count, group or click-through
+        field, and while the cached field list still shows it nothing looks
+        missing: the Metric showed 0 until the list cache expired. Checking
+        the walked rows is not enough (Airtable leaves empty cells out, so a
+        field empty in every row looks the same as a missing one), hence one
+        extra one-record read whose `fields[]` names them, per walk, never
+        per view.
+
+        A 422 for an unknown field refreshes the field list (the request's
+        one refresh) and records every probed ID the fresh list lacks in
+        `id_read.deleted_ids`: the router then blocks the widget exactly as
+        for a Table column (`confirm_from_rejection`), and the refresh has
+        rewritten the shared list, so the next view sees the field missing
+        even when this walk was the scheduled refresh. The walk itself is
+        never failed by the probe: its rows are valid either way. Any other
+        failure decides nothing. Only on a read by ID (the name path has no
+        list to confirm with, F5)."""
+        if id_read is None:
+            return
+        named = set(fetch_fields or [])
+        probe = [
+            field_id
+            for field_id in getattr(id_read, "probe_fields", ())
+            if field_id not in named and field_id not in id_read.deleted_ids
+        ]
+        if not probe:
+            return
+        options = {"fields": probe, "max_records": 1, "page_size": 1, "use_field_ids": True}
+        try:
+            await asyncio.to_thread(
+                lambda: api.request("get", table.urls.records, options=options)
+            )
+            return
+        except HTTPError as exc:
+            if not _is_unknown_field_error(exc):
+                return
+        except Exception:
+            return
+        fresh = await id_read.refresh_once()
+        if fresh is None:
+            return
+        gone = [field_id for field_id in probe if not fresh.has_id(field_id)]
+        if gone:
+            id_read.deleted_ids.update(gone)
+            logger.warning(
+                "Airtable widget walk: fields the widget reads were deleted in "
+                "Airtable (%s)",
+                ", ".join(gone),
+            )
+
     async def _build_widget_cache_envelope(
         self,
         *,
@@ -1273,6 +1401,10 @@ class AirtableService:
                 api=api, table=table, view_id=view_id, fetch_fields=fetch_fields, formula=formula,
                 id_read=id_read,
             )
+            if not oversized:
+                await self._probe_unnamed_fields(
+                    api=api, table=table, fetch_fields=fetch_fields, id_read=id_read
+                )
         finally:
             await cache.release_lock(base_lock_key, base_lock_token)
 
