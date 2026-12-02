@@ -37,8 +37,10 @@ from app.db_v2.models.task_flow import BlueprintTaskPrerequisiteV2, BlueprintTas
 from app.services.flow_category_service import (
     blueprint_categories,
     categories_changed,
+    category_names,
     delete_blueprint_links,
     delete_task_links,
+    describe_categories,
     require_categories,
     task_categories,
 )
@@ -72,8 +74,8 @@ from app.services.task_flow_notification_service import (
     NOTIFICATION_TYPE_FLOW_BLUEPRINT_DELETED,
     NOTIFICATION_TYPE_FLOW_BLUEPRINT_TASK_ADDED,
     NOTIFICATION_TYPE_FLOW_BLUEPRINT_TASK_REMOVED,
-    NOTIFICATION_TYPE_FLOW_BLUEPRINT_UPDATED,
     FlowNotifier,
+    describe_detail_changes,
 )
 from app.services.task_notification_service import NOTIFICATION_CADENCES
 
@@ -132,10 +134,26 @@ def _edge_ends(edges: set[Edge]) -> set[int]:
     return {node for edge in edges for node in edge}
 
 
-def _notify_edited(notifier: FlowNotifier, blueprint: FlowBlueprintV2, blueprint_task_ids: set[int]) -> None:
-    """An edge change counts as an edit of both its tasks."""
-    for blueprint_task_id in sorted(blueprint_task_ids):
-        notifier.blueprint_task_edited(blueprint, blueprint_task_id)
+def _edge_changes(db: Session, added: set[Edge], removed: set[Edge]) -> dict[int, list[str]]:
+    """An edge change is an edit of both its tasks: task id -> phrases such as
+    "added the prerequisite X" / "removed the dependent Y"."""
+    ids = _edge_ends(added | removed)
+    titles = (
+        dict(db.query(BlueprintTaskV2.id, BlueprintTaskV2.title).filter(BlueprintTaskV2.id.in_(ids)).all())
+        if ids
+        else {}
+    )
+    changes: dict[int, list[str]] = {}
+    for verb, edges in (("added", added), ("removed", removed)):
+        for task_id, prerequisite_id in sorted(edges):
+            changes.setdefault(task_id, []).append(f"{verb} the prerequisite {titles.get(prerequisite_id)}")
+            changes.setdefault(prerequisite_id, []).append(f"{verb} the dependent {titles.get(task_id)}")
+    return changes
+
+
+def _notify_edited(notifier: FlowNotifier, blueprint: FlowBlueprintV2, changes: dict[int, list[str]]) -> None:
+    for blueprint_task_id in sorted(changes):
+        notifier.blueprint_task_edited(blueprint, blueprint_task_id, changes[blueprint_task_id])
 
 
 def _require_acyclic(edges: set[Edge]) -> None:
@@ -352,27 +370,28 @@ def update_blueprint(
 
     now = utc_now()
     try:
-        changed = False
+        old = {field: getattr(blueprint, field) for field in BLUEPRINT_FIELDS}
         for field, value in changes.items():
-            if getattr(blueprint, field) != value:
-                setattr(blueprint, field, value)
-                changed = True
-        affected_task_ids: list[int] = []
-        if category_ids is not None:
-            categories_differ, affected_task_ids = _set_blueprint_categories(db, blueprint.id, category_ids)
-            changed = changed or categories_differ
-        if changed:
+            setattr(blueprint, field, value)
+        described = describe_detail_changes(old, changes)
+        added, removed, removed_by_task = (
+            _set_blueprint_categories(db, blueprint.id, category_ids) if category_ids is not None else ([], [], {})
+        )
+        names = category_names(db, [*added, *removed])
+        described += describe_categories(names, added, removed)
+        if described:
             blueprint.last_updated_at = now
             blueprint.last_updated_by = caller_id
             touch_flows_of_blueprint(db, blueprint.id, caller_id=caller_id, now=now)
-            notifier = FlowNotifier(db, caller_id)
-            notifier.blueprint_event(
-                blueprint,
-                NOTIFICATION_TYPE_FLOW_BLUEPRINT_UPDATED,
-                f"{notifier.actor_name} updated the flow blueprint {blueprint.title}",
+            FlowNotifier(db, caller_id).blueprint_updated(blueprint, described)
+        if removed_by_task:
+            categories_changed(
+                db,
+                blueprint_changes={},
+                task_changes={i: describe_categories(names, removed=c) for i, c in removed_by_task.items()},
+                caller_id=caller_id,
+                now=now,
             )
-        if affected_task_ids:
-            categories_changed(db, blueprint_ids=[], task_ids=affected_task_ids, caller_id=caller_id, now=now)
         db.commit()
     except Exception:
         db.rollback()
@@ -494,7 +513,9 @@ def create_blueprint_task(
         propagate_new_blueprint_task(
             db, task, added, made_transitive, caller_id=caller_id, now=now, notifier=notifier
         )
-        _notify_edited(notifier, blueprint, _edge_ends(added | made_transitive) - {task.id})
+        neighbours = _edge_changes(db, added, made_transitive)
+        neighbours.pop(task.id, None)
+        _notify_edited(notifier, blueprint, neighbours)
         notifier.enablement_changed()
         db.commit()
     except Exception:
@@ -545,11 +566,14 @@ def update_blueprint_task(
     notifier = FlowNotifier(db, caller_id)
     try:
         notifier.snapshot_enabled(f.id for f in flows_of_blueprint(db, blueprint.id))
-        changed = {f: v for f, v in values.items() if getattr(task, f) != v}
+        old = {field: getattr(task, field) for field in BLUEPRINT_TASK_FIELDS}
+        changed = {f: v for f, v in values.items() if old[f] != v}
         for field, value in changed.items():
             setattr(task, field, value)
-        categories_differ = category_ids is not None and _set_task_categories(db, task.id, category_ids)
-        if changed or added or removed or categories_differ:
+        added_categories, removed_categories = (
+            _set_task_categories(db, task.id, category_ids) if category_ids is not None else ([], [])
+        )
+        if changed or added or removed or added_categories or removed_categories:
             task.last_updated_at = now
             task.last_updated_by = caller_id
             blueprint.last_updated_at = now
@@ -559,9 +583,14 @@ def update_blueprint_task(
         db.flush()
         propagate_task_fields(db, task.id, changed, caller_id=caller_id, now=now)
         propagate_edge_changes(db, blueprint.id, added, removed, caller_id=caller_id, now=now)
-        edited = _edge_ends(added | removed)
-        if set(changed) & set(DETAIL_FIELDS) or categories_differ:
-            edited.add(task.id)
+        # Notification settings changes aren't described: they don't notify.
+        own = describe_detail_changes(old, {f: v for f, v in changed.items() if f in DETAIL_FIELDS})
+        own += describe_categories(
+            category_names(db, [*added_categories, *removed_categories]), added_categories, removed_categories
+        )
+        edited = _edge_changes(db, added, removed)
+        if own:
+            edited[task.id] = [*own, *edited.get(task.id, [])]
         _notify_edited(notifier, blueprint, edited)
         notifier.enablement_changed()
         db.commit()
@@ -590,7 +619,11 @@ def delete_blueprint_task(db: Session, task_id: int, *, caller_id: int, is_admin
             NOTIFICATION_TYPE_FLOW_BLUEPRINT_TASK_REMOVED,
             f"{notifier.actor_name} removed the task {task.title} from the flow blueprint {blueprint.title}",
         )
-        _add_edges(db, bridge_edges_on_removal(edges, task.id))
+        linked = {(t, p) for t, p in edges if task.id in (t, p)}
+        bridged = bridge_edges_on_removal(edges, task.id)
+        neighbours = _edge_changes(db, bridged, linked)
+        neighbours.pop(task.id, None)
+        _add_edges(db, bridged)
         db.query(BlueprintTaskPrerequisiteV2).filter(
             or_(
                 BlueprintTaskPrerequisiteV2.task_id == task.id,
@@ -602,8 +635,7 @@ def delete_blueprint_task(db: Session, task_id: int, *, caller_id: int, is_admin
         db.delete(task)
         blueprint.last_updated_at = now
         blueprint.last_updated_by = caller_id
-        linked = {(t, p) for t, p in edges if task.id in (t, p)}
-        _notify_edited(notifier, blueprint, _edge_ends(linked) - {task.id})
+        _notify_edited(notifier, blueprint, neighbours)
         notifier.enablement_changed()
         db.commit()
     except Exception:
@@ -636,45 +668,47 @@ def _require_on_blueprint(category_ids: list[int], blueprint_category_ids: set[i
         )
 
 
-def _set_blueprint_categories(db: Session, blueprint_id: int, category_ids: list[int]) -> tuple[bool, list[int]]:
+def _set_blueprint_categories(
+    db: Session, blueprint_id: int, category_ids: list[int]
+) -> tuple[list[int], list[int], dict[int, list[int]]]:
     """Replace the blueprint's categories; removed ones leave its tasks too.
-    Returns (changed, ids of the tasks that lost a category)."""
+    Returns (added, removed, task id -> the categories it lost)."""
     current = _blueprint_category_ids(db, blueprint_id)
     added = [i for i in category_ids if i not in current]
-    removed = current - set(category_ids)
+    removed = sorted(current - set(category_ids))
     for category_id in added:
         db.add(FlowCategoryV2(flow_id=blueprint_id, category_id=category_id))
-    task_ids: list[int] = []
+    removed_by_task: dict[int, list[int]] = {}
     if removed:
-        task_ids = dedupe(
-            row[0]
-            for row in db.query(TaskCategoryV2.task_id)
+        for task_id, category_id in (
+            db.query(TaskCategoryV2.task_id, TaskCategoryV2.category_id)
             .join(BlueprintTaskV2, BlueprintTaskV2.id == TaskCategoryV2.task_id)
             .filter(BlueprintTaskV2.flow_blueprint_id == blueprint_id, TaskCategoryV2.category_id.in_(removed))
             .all()
-        )
-        if task_ids:
+        ):
+            removed_by_task.setdefault(task_id, []).append(category_id)
+        if removed_by_task:
             db.query(TaskCategoryV2).filter(
-                TaskCategoryV2.task_id.in_(task_ids), TaskCategoryV2.category_id.in_(removed)
+                TaskCategoryV2.task_id.in_(list(removed_by_task)), TaskCategoryV2.category_id.in_(removed)
             ).delete(synchronize_session=False)
         db.query(FlowCategoryV2).filter(
             FlowCategoryV2.flow_id == blueprint_id, FlowCategoryV2.category_id.in_(removed)
         ).delete(synchronize_session=False)
-    return bool(added or removed), task_ids
+    return added, removed, removed_by_task
 
 
-def _set_task_categories(db: Session, task_id: int, category_ids: list[int]) -> bool:
-    """Replace the blueprint task's categories; returns whether they changed."""
+def _set_task_categories(db: Session, task_id: int, category_ids: list[int]) -> tuple[list[int], list[int]]:
+    """Replace the blueprint task's categories; returns (added, removed)."""
     current = _task_category_ids(db, task_id)
     added = [i for i in category_ids if i not in current]
-    removed = current - set(category_ids)
+    removed = sorted(current - set(category_ids))
     for category_id in added:
         db.add(TaskCategoryV2(task_id=task_id, category_id=category_id))
     if removed:
         db.query(TaskCategoryV2).filter(
             TaskCategoryV2.task_id == task_id, TaskCategoryV2.category_id.in_(removed)
         ).delete(synchronize_session=False)
-    return bool(added or removed)
+    return added, removed
 
 
 def _blueprint_categories_payload(db: Session, blueprint: FlowBlueprintV2) -> dict[str, Any]:
@@ -701,7 +735,13 @@ def assign_blueprint_categories(
         for category_id in new_ids:
             db.add(FlowCategoryV2(flow_id=blueprint.id, category_id=category_id))
         if new_ids:
-            categories_changed(db, blueprint_ids=[blueprint.id], task_ids=[], caller_id=caller_id, now=utc_now())
+            categories_changed(
+                db,
+                blueprint_changes={blueprint.id: describe_categories(category_names(db, new_ids), added=new_ids)},
+                task_changes={},
+                caller_id=caller_id,
+                now=utc_now(),
+            )
         db.commit()
     except Exception:
         db.rollback()
@@ -730,7 +770,14 @@ def revoke_blueprint_category(
         db.query(FlowCategoryV2).filter(
             FlowCategoryV2.flow_id == blueprint.id, FlowCategoryV2.category_id == category_id
         ).delete(synchronize_session=False)
-        categories_changed(db, blueprint_ids=[blueprint.id], task_ids=task_ids, caller_id=caller_id, now=utc_now())
+        removed = describe_categories(category_names(db, [category_id]), removed=[category_id])
+        categories_changed(
+            db,
+            blueprint_changes={blueprint.id: removed},
+            task_changes={i: removed for i in task_ids},
+            caller_id=caller_id,
+            now=utc_now(),
+        )
         db.commit()
     except Exception:
         db.rollback()
@@ -753,7 +800,13 @@ def assign_task_categories(
         for category_id in new_ids:
             db.add(TaskCategoryV2(task_id=task.id, category_id=category_id))
         if new_ids:
-            categories_changed(db, blueprint_ids=[], task_ids=[task.id], caller_id=caller_id, now=utc_now())
+            categories_changed(
+                db,
+                blueprint_changes={},
+                task_changes={task.id: describe_categories(category_names(db, new_ids), added=new_ids)},
+                caller_id=caller_id,
+                now=utc_now(),
+            )
         db.commit()
     except Exception:
         db.rollback()
@@ -772,7 +825,13 @@ def revoke_task_category(
         raise TaskFlowError(404, "The category isn't assigned to this blueprint task", "CATEGORY_NOT_ASSIGNED")
     try:
         delete_task_links(db, [task.id], category_id)
-        categories_changed(db, blueprint_ids=[], task_ids=[task.id], caller_id=caller_id, now=utc_now())
+        categories_changed(
+            db,
+            blueprint_changes={},
+            task_changes={task.id: describe_categories(category_names(db, [category_id]), removed=[category_id])},
+            caller_id=caller_id,
+            now=utc_now(),
+        )
         db.commit()
     except Exception:
         db.rollback()

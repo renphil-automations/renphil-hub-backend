@@ -785,6 +785,41 @@ class NotificationTests(_DbTestCase):
             self.assertEqual(len(self._sent(user, "flow_task_updated")), 1)
         self.assertEqual(self._sent(self.carol), [])
 
+    def test_messages_describe_the_change(self):
+        bp_id, ids = self._blueprint()
+        [flow] = self._flow(bp_id, caller_id=self.bob.id)
+        hr = cats.create_category(self.db, caller_id=self.carol.id, is_admin=False, name="HR", description=None)["id"]
+        admin = dict(caller_id=self.carol.id, is_admin=True)
+
+        def excerpt(user, kind):
+            [n] = self._sent(user, kind)
+            return n.excerpt
+
+        self._clear()
+        bps.update_blueprint(self.db, bp_id, changes={"title": "Onboarding 2", "category_ids": [hr]}, **admin)
+        self.assertTrue(excerpt(self.bob, "flow_blueprint_updated").endswith(
+            "updated the flow blueprint Onboarding 2: renamed it from Onboarding; added the category HR"))
+        self._clear()
+        bps.update_blueprint_task(self.db, ids["A"], **admin, changes={
+            "title": "A2", "description": "Read it", "editable_by_assignee": False, "category_ids": [hr]})
+        self.assertTrue(excerpt(self.alice, "flow_task_updated").endswith(
+            "updated the task A2 of the flow blueprint Onboarding 2: renamed it from A; added a description; "
+            "stopped assignees from updating its status; added the category HR"))
+        self._clear()
+        bps.update_blueprint_task(self.db, ids["C"], changes={"prerequisite_task_ids": [ids["A"]]}, **admin)
+        by_task = {n.excerpt.split(" of the flow blueprint")[0].rsplit(" ", 1)[1]: n.excerpt.split(": ", 1)[1]
+                   for n in self._sent(self.bob, "flow_task_updated")}
+        self.assertEqual(by_task, {
+            "A2": "added the dependent C",
+            "B": "removed the dependent C",
+            "C": "added the prerequisite A2; removed the prerequisite B",
+        })
+        self._clear()
+        self._set_status(self._task_by_title(flow, "A")["id"], "Completed", caller=self.carol, is_admin=True)  # the snapshot predates the rename
+        self.assertRegex(excerpt(self.bob, "flow_task_status_changed"),
+                         r"changed the status of the task A2 in the flow Onboarding 2 from \w[\w ]* to Completed$")
+
+
 class CategoryTests(_DbTestCase):
     def _category(self, name, caller=None):
         return cats.create_category(self.db, caller_id=(caller or self.owner).id, is_admin=False,
@@ -834,6 +869,20 @@ class CategoryTests(_DbTestCase):
         with self.assertRaises(svc.TaskFlowError) as ctx:
             bps.revoke_task_category(self.db, ids["A"], hr, caller_id=self.owner.id, is_admin=False)
         self.assertEqual(ctx.exception.code, "CATEGORY_NOT_ASSIGNED")
+
+    def test_flows_show_blueprint_categories(self):
+        bp_id, ids = self._blueprint()
+        hr = self._category("HR")
+        self._assign_bp(bp_id, [hr])
+        self._assign_task(ids["A"], [hr])
+        [flow] = self._flow(bp_id)
+        self.assertEqual(flow["categories"], [{"id": hr, "name": "HR"}])
+        self.assertEqual(self._task_by_title(flow, "A")["categories"], [{"id": hr, "name": "HR"}])
+        self.assertEqual(self._task_by_title(flow, "B")["categories"], [])
+        bps.revoke_blueprint_category(self.db, bp_id, hr, caller_id=self.owner.id, is_admin=False)
+        [flow] = svc.list_flows(self.db, self.component.id, caller_id=self.owner.id, access=VIEWER)["flows"]
+        self.assertEqual(flow["categories"], [])
+        self.assertEqual(self._task_by_title(flow, "A")["categories"], [])
 
     def test_delete_categories(self):
         bp_id, ids = self._blueprint()

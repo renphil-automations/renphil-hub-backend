@@ -24,13 +24,16 @@ When a notification is sent:
   flow: its owner and its tasks' assignees), mode changed (flow owner only)
   — always.
 
-Changing the notification settings themselves never notifies.
+Changing the notification settings themselves never notifies. Edit
+messages say what changed, e.g. "… updated the task X of the flow blueprint
+B: renamed it from Y; added the prerequisite Z".
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable
 from datetime import datetime, timezone
+from typing import Any
 
 from sqlalchemy.orm import Session
 
@@ -63,6 +66,44 @@ NOTIFICATION_TYPE_FLOW_TASK_DISABLED = "flow_task_disabled"
 NOTIFICATION_TYPE_FLOW_ON_HOLD = "flow_on_hold"
 NOTIFICATION_TYPE_FLOW_RELEASED = "flow_released"
 NOTIFICATION_TYPE_FLOW_MODE_CHANGED = "flow_mode_changed"
+
+
+# Detail field -> (phrase when set / true, phrase when cleared / false).
+_FLAG_PHRASES = {
+    "editable_by_assignee": ("let assignees update its status", "stopped assignees from updating its status"),
+    "editable_via_webhook": ("allowed status updates via webhook", "blocked status updates via webhook"),
+}
+
+
+def describe_detail_changes(old: dict[str, Any], new: dict[str, Any]) -> list[str]:
+    """Short phrases for the detail fields that differ between ``old`` and ``new``."""
+    changes: list[str] = []
+    if "title" in new and new["title"] != old.get("title"):
+        changes.append(f"renamed it from {old.get('title')}")
+    if "description" in new and (new["description"] or None) != (old.get("description") or None):
+        if not new["description"]:
+            changes.append("removed its description")
+        elif not old.get("description"):
+            changes.append("added a description")
+        else:
+            changes.append("changed its description")
+    for field, (on, off) in _FLAG_PHRASES.items():
+        if field in new and bool(new[field]) != bool(old.get(field)):
+            changes.append(on if new[field] else off)
+    return changes
+
+
+def describe_list_change(noun: str, plural: str, added: list[str], removed: list[str]) -> list[str]:
+    """E.g. ``["added the category A", "removed the categories B, C"]``."""
+    return [
+        f"{verb} the {noun if len(names) == 1 else plural} {', '.join(names)}"
+        for verb, names in (("added", added), ("removed", removed))
+        if names
+    ]
+
+
+def _with_changes(message: str, changes: list[str] | None) -> str:
+    return f"{message}: {'; '.join(changes)}" if changes else message
 
 
 class FlowNotifier(TaskNotifier):
@@ -148,9 +189,19 @@ class FlowNotifier(TaskNotifier):
         owners = [flow.owner_id for flow in self._flows_of(blueprint.id)]
         self._send(kind, [blueprint.owner_id, *owners], message, link=FLOW_BLUEPRINTS_LINK)
 
-    def blueprint_task_edited(self, blueprint: FlowBlueprintV2, blueprint_task_id: int) -> None:
+    def blueprint_updated(self, blueprint: FlowBlueprintV2, changes: list[str]) -> None:
+        self.blueprint_event(
+            blueprint,
+            NOTIFICATION_TYPE_FLOW_BLUEPRINT_UPDATED,
+            _with_changes(f"{self.actor_name} updated the flow blueprint {blueprint.title}", changes),
+        )
+
+    def blueprint_task_edited(
+        self, blueprint: FlowBlueprintV2, blueprint_task_id: int, changes: list[str] | None = None
+    ) -> None:
         """The blueprint owner and the flow owners always; the assignees of
-        the task's instances only with cadence ``always``."""
+        the task's instances only with cadence ``always``. ``changes``: what
+        changed, as short phrases."""
         blueprint_task = self.db.get(BlueprintTaskV2, blueprint_task_id)
         if blueprint_task is None:
             return
@@ -159,8 +210,9 @@ class FlowNotifier(TaskNotifier):
         instances = (
             self.db.query(TaskV2).filter(TaskV2.blueprint_task_id == blueprint_task_id).order_by(TaskV2.id).all()
         )
-        message = (
-            f"{self.actor_name} updated the task {blueprint_task.title} of the flow blueprint {blueprint.title}"
+        message = _with_changes(
+            f"{self.actor_name} updated the task {blueprint_task.title} of the flow blueprint {blueprint.title}",
+            changes,
         )
         seen: set[int] = set()
         self._send(
@@ -235,14 +287,16 @@ class FlowNotifier(TaskNotifier):
                 component_id=flow.component_id,
             )
 
-    def task_status_changed(self, task: TaskV2, flow: TaskFlowV2, assignee_ids: list[int]) -> None:
+    def task_status_changed(
+        self, task: TaskV2, flow: TaskFlowV2, assignee_ids: list[int], previous_status: str | None = None
+    ) -> None:
         """The flow owner always; the assignees only with cadence ``always`` or ``on_status_change``."""
         if cadence_of(task) not in (CADENCE_ALWAYS, CADENCE_ON_STATUS_CHANGE):
             assignee_ids = []
         self._send(
             NOTIFICATION_TYPE_FLOW_TASK_STATUS_CHANGED, [flow.owner_id, *assignee_ids],
-            f"{self.actor_name} updated the status of the task {task.title} in the flow "
-            f"{self._flow_name(flow)} to {task.status}",
+            f"{self.actor_name} changed the status of the task {task.title} in the flow "
+            f"{self._flow_name(flow)}" + (f" from {previous_status}" if previous_status else "") + f" to {task.status}",
             component_id=flow.component_id,
         )
 
