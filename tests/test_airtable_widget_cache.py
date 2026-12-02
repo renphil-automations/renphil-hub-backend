@@ -1947,9 +1947,10 @@ class AirtableCacheHttpTests(_AirtableCacheFixture):
         # `field_names` (plan_airtable_field_ids FI-2) is the cleaned
         # `fieldNames` map, field ID to names: not secret and not the raw
         # blob, kept off `data` only because the browser must not hold it.
+        # `legacy` (FI-5) is a bool off the ROW (`page_content_id is None`).
         self.assertEqual(
             set(AirtableComponentBundle.__dataclass_fields__),
-            {"config", "pat", "data", "widget_type", "component_id", "field_names"},
+            {"config", "pat", "data", "widget_type", "component_id", "field_names", "legacy"},
         )
         self.assertNotIn("pat", repr(bundle.field_names))
         self.assertEqual(bundle.widget_type, AIRTABLE_WIDGET_TYPE)

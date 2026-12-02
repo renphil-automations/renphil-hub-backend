@@ -695,6 +695,38 @@ def translate_names(
     return _rewrite_settings(data, _translate), translated
 
 
+def ids_to_names(
+    data: Mapping[str, Any] | None,
+    field_names: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, str], list[str]]:
+    """IDs back to current names through `fieldNames` (F16, the reverse
+    script, FI-5): each §3 reference holding an ID `fieldNames` knows
+    becomes that field's current name (the first entry). An ID it doesn't
+    know stays an ID and is reported, never guessed. Names are left as they
+    are; nothing else changes and `fieldNames` itself is kept. No Airtable
+    call. The input is never mutated.
+
+    Returns the copy, `{id: name}` for what was turned back, and the IDs
+    left as they were (document order, each once)."""
+    current = current_field_names(field_names)
+    reverted: dict[str, str] = {}
+    unknown: list[str] = []
+
+    def _revert(ref: FieldRef) -> str:
+        value = ref.name
+        if not is_field_id(value):
+            return value
+        name = current.get(value)
+        if name is None:
+            if value not in unknown:
+                unknown.append(value)
+            return value
+        reverted.setdefault(value, name)
+        return name
+
+    return _rewrite_settings(data, _revert), reverted, unknown
+
+
 def referenced_field_ids(settings: Mapping[str, Any] | None) -> list[str]:
     """The IDs the §3 references hold, in document order, each once."""
     out: list[str] = []
