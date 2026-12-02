@@ -104,7 +104,7 @@ class _DbTestCase(unittest.TestCase):
         engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
         event.listen(engine, "connect", lambda conn, _rec: conn.execute("PRAGMA foreign_keys=ON"))
         BaseV2.metadata.create_all(engine)
-        self.db = sessionmaker(bind=engine)()
+        self.db = sessionmaker(bind=engine, autoflush=False)()  # same as SessionLocalV2
         self.db.add(HubV2(document_id="hub"))
         nav_tab = NavTabV2(slug="nav", title="Nav", order=0, protected=False)
         self.db.add(nav_tab)
