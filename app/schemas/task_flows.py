@@ -184,6 +184,7 @@ class FlowTaskResponse(BaseModel):
     blueprint_task_id: int | None = None
     title: str
     description: str | None = None
+    categories: list[CategorySummary] = Field(default_factory=list, description="The blueprint task's categories.")
     status: FlowTaskStatus
     is_on_hold: bool
     owner: UserSummary | None = None
@@ -216,6 +217,7 @@ class FlowResponse(BaseModel):
     id: int
     flow_blueprint_id: int
     flow_blueprint_title: str | None = None
+    categories: list[CategorySummary] = Field(default_factory=list, description="The flow blueprint's categories.")
     component_id: int
     status: FlowStatus
     mode: FlowMode
