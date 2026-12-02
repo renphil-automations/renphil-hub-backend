@@ -519,6 +519,21 @@ class Settings(BaseSettings):
     # conversions; it does not turn IDs back into names (F16: the reverse
     # script, FI-5). Read where used, never captured at import.
     AIRTABLE_FIELD_ID_CONVERSION: bool = False
+    # The field-ID hook in POST /data/airtable/cache/refresh (FI-5,
+    # design_airtable_field_ids_fi5_refresh_hook_2026-12-01.md §3): after
+    # each widget's cache warm, keep its `fieldNames` current and, while
+    # AIRTABLE_FIELD_ID_CONVERSION is on, convert it (the hook follows that
+    # flag like every other trigger). Off: the refresh behaves exactly as
+    # before FI-5; reads and config saves keep their own triggers. Read
+    # where used, never captured at import.
+    AIRTABLE_FIELD_ID_SYNC_ON_REFRESH: bool = True
+    # The hook re-reads a widget's cached field list live (its own token)
+    # once the list is older than this, so a renamed field's new name shows
+    # within about this long plus one refresh pass, whatever
+    # AIRTABLE_SCHEMA_CACHE_TTL_SECONDS is. Only for a widget with a
+    # `fieldNames` record. 0 re-reads on every pass (for a live test only:
+    # one schema call per base per pass).
+    AIRTABLE_FIELD_LIST_MAX_AGE_SECONDS: int = 3600
 
     # ── Airtable widget lock-contention retry (no-live-fallback callers) ──
     # Metric/Chart widgets have no live fallback: a base-lock loss to a

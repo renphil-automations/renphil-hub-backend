@@ -17,7 +17,8 @@ writes, through this one function used by every trigger:
    and `fieldNames`.
 
 Lock rule per trigger (§4.5 step 5, recommendation c, owner 2026-11-30):
-the hourly job (FI-5) and a background read (FI-3) skip a component while
+the cache refresh hook and the conversion script (FI-5, `SyncTrigger.JOB`)
+and a background read (FI-3) skip a component while
 anyone holds its edit lock, an ancestor's or a sub-grid's included
 (`edit_lock_service.is_edit_locked`); the config save runs, because its
 caller IS the lock holder and has just saved. The editor preview is not a
@@ -68,7 +69,10 @@ class SyncTrigger(str, Enum):
 
     CONFIG_SAVE = "config_save"  # the lock holder's config PUT (FI-2)
     BACKGROUND_READ = "background_read"  # a widget read (FI-3)
-    JOB = "job"  # the field-ID sync endpoint and its hourly job (FI-5)
+    # FI-5: the cache refresh hook (POST /airtable/cache/refresh, after each
+    # widget's warm) and the conversion script's `--apply`
+    # (scripts/airtable_field_ids_convert.py).
+    JOB = "job"
 
 
 # Triggers that must not rewrite a widget an editor has open.
@@ -213,8 +217,8 @@ def sync_field_ids(
             if component is None or component.type not in AIRTABLE_LIKE_WIDGET_TYPES:
                 return SyncResult(FAILED)
             if component.page_content_id is None:
-                # Legacy data still in `props` (Dev has none, FI-1; FI-5
-                # counts Sandbox and prod).
+                # Legacy data still in `props` (Dev has none, FI-1; the
+                # conversion script's dry run reports Sandbox and prod).
                 return SyncResult(FAILED)
             if trigger in _SKIP_WHILE_LOCKED and is_edit_locked(db, ("component", component.id)):
                 return SyncResult(LOCKED)

@@ -190,6 +190,7 @@ from app.services.gridstack_service import (
     AirtableComponentBundle,
     _require_live_session,
     airtable_table_of,
+    airtable_tables_in_use,
     get_airtable_component_bundle,
     get_airtable_component_config,
     get_airtable_pat_for_component,
@@ -1054,10 +1055,11 @@ _FIELD_ID_SYNC_LOCK_SECONDS = 60
 
 # A widget whose token can't read the field list (no `schema.bases:read`,
 # F5) never gets a `fieldNames` record, so every view of it asks for a sync,
-# forever. Once Airtable has refused the token, the background trigger
-# leaves that widget alone for this long (the scheduled job's cadence, §4.6:
-# it is the job that notices a permission added later). Remembered per
-# component AND token, so a replaced token is tried at once.
+# forever. Once Airtable has refused the token, the background trigger AND
+# the cache refresh hook (FI-5) leave that widget alone for this long: a
+# permission added later to the same token is noticed within the hour, by a
+# read or by the hook. Remembered per component AND token, so a replaced
+# token is tried at once.
 _FIELD_ID_SYNC_REFUSED_SECONDS = 3600
 
 
@@ -1095,17 +1097,49 @@ def _schedule_field_id_sync(
 async def _background_field_id_sync(
     link: str, component_id: int, source_url: str, pat: str, has_record: bool
 ) -> None:
-    """`sync_field_ids(trigger=BACKGROUND_READ)` for one component, after a
-    read. Never raises.
+    """The background-read trigger (FI-3): `_run_field_id_sync` with
+    `SyncTrigger.BACKGROUND_READ`, after a read. Never raises."""
+    await _run_field_id_sync(
+        link, component_id, source_url, pat, has_record, trigger=SyncTrigger.BACKGROUND_READ
+    )
+
+
+# What the shared routine logs each trigger as.
+_FIELD_ID_SYNC_LOG_NAMES = {
+    SyncTrigger.BACKGROUND_READ: "background sync",
+    SyncTrigger.JOB: "cache refresh hook",
+}
+
+
+async def _run_field_id_sync(
+    link: str,
+    component_id: int,
+    source_url: str,
+    pat: str,
+    has_record: bool,
+    *,
+    trigger: SyncTrigger,
+) -> str | None:
+    """`sync_field_ids` for one component, shared by the background read
+    (`SyncTrigger.BACKGROUND_READ`, FI-3) and the cache refresh hook
+    (`SyncTrigger.JOB`, FI-5). Returns the outcome (`sync_field_ids`'
+    outcomes; `locked` when the per-component lock or an edit lock is held,
+    `no_permission` for a refused token without a record, `failed` for no
+    list or an exception), or None when nothing ran because the cache is
+    off. Never raises.
 
     * One at a time per component: a short cache lock
-      (`_FIELD_ID_SYNC_LOCK_SECONDS`), left to expire. With the cache off
+      (`_FIELD_ID_SYNC_LOCK_SECONDS`), left to expire, shared by both
+      triggers, so a view and the hook never both run. Lock held: `locked`
+      (owner, 2026-12-02), tried again next time. With the cache off
       nothing runs (the sync could read no list anyway).
     * A widget without a record whose token Airtable refused
       (`no_permission`) is left alone for `_FIELD_ID_SYNC_REFUSED_SECONDS`:
-      it can never get a record, so without this every view of it would
-      end in a lock, a DB session and, once a minute, a refused schema read.
-    * Its OWN database sessions, never the request's (already closed).
+      it can never get a record, so without this every view (and every
+      refresh pass) of it would end in a lock, a DB session and a refused
+      schema read.
+    * Its OWN database sessions, never the request's (a background task's
+      request is already closed).
     * The edit lock is checked first, before any Airtable call (the sync
       checks it again before it writes).
     * The DB connection is never held during the Airtable call (FI-2 review
@@ -1115,28 +1149,29 @@ async def _background_field_id_sync(
       answers `failed` if the stored token, table or record changed in
       between, so a list is never applied to another table or token.
     * Then the Agent re-index (`queue_component_reindex`) when the sync
-      changed a label (`reindex_needed`): a background write has no browser
-      receipt.
+      changed a label (`reindex_needed`): a server write has no browser
+      receipt. Best effort; it never changes the outcome.
     """
+    name = _FIELD_ID_SYNC_LOG_NAMES.get(trigger, trigger.value)
     try:
         cache = get_cache_service()
         if not cache.enabled:
-            return
+            return None
         table = airtable_table_of(source_url)
         token = (pat or "").strip()
         if table is None or not token:
-            return
+            return "failed"
         refused_key = _field_id_sync_refused_key(cache, component_id, token)
         if not has_record and await cache.get(refused_key) is not None:
             # This token was refused the field list within the last hour:
             # no lock, no DB session, no Airtable call (one cache read).
-            return
+            return "no_permission"
         lock = await cache.acquire_lock(
             f"airtable:{cache.version}:field_id_sync:{component_id}",
             ttl_seconds=_FIELD_ID_SYNC_LOCK_SECONDS,
         )
         if not lock:
-            return
+            return "locked"
 
         def _locked() -> bool:
             db = SessionLocalV2()
@@ -1146,7 +1181,7 @@ async def _background_field_id_sync(
                 db.close()
 
         if await asyncio.to_thread(_locked):
-            return
+            return "locked"
 
         service = get_airtable_service()
         pre_read = await service.read_field_list_for_sync(
@@ -1161,7 +1196,8 @@ async def _background_field_id_sync(
                     {"refused": True},
                     ttl_seconds=_FIELD_ID_SYNC_REFUSED_SECONDS,
                 )
-            return
+                return "no_permission"
+            return "failed"
 
         def _reader(base_id: str, table_id: str, api_key: str, fresh: bool):
             if (base_id, table_id) != table or (api_key or "").strip() != token:
@@ -1175,20 +1211,23 @@ async def _background_field_id_sync(
         def _run():
             db = SessionLocalV2()
             try:
-                return sync_field_ids(
-                    db, link, trigger=SyncTrigger.BACKGROUND_READ, read_field_list=_reader
-                )
+                return sync_field_ids(db, link, trigger=trigger, read_field_list=_reader)
             finally:
                 db.close()
 
         result = await asyncio.to_thread(_run)
-        logger.info(
-            "Airtable field ID background sync: link=%s -> %s", link, result.outcome
-        )
+        logger.info("Airtable field ID %s: link=%s -> %s", name, link, result.outcome)
         if result.reindex_needed:
-            await queue_component_reindex([component_id])
+            try:
+                await queue_component_reindex([component_id])
+            except Exception:
+                logger.exception(
+                    "Airtable field ID %s: Agent re-index failed (link=%s)", name, link
+                )
+        return result.outcome
     except Exception:
-        logger.exception("Airtable field ID background sync failed (link=%s)", link)
+        logger.exception("Airtable field ID %s failed (link=%s)", name, link)
+        return "failed"
 
 
 async def _warm_after_config_save(link: str) -> None:
@@ -3116,8 +3155,106 @@ _REFRESH_OUTCOME_COUNTER = {
 }
 
 
+def _field_id_hook_on() -> bool:
+    """The field-ID hook runs (FI-5): the setting on and a cache configured
+    (with the cache off nothing could be read or compared, as for the
+    background read). Off: `_refresh_one` behaves exactly as before FI-5."""
+    # `getattr` with the default: a hand-built settings stand-in (older
+    # tests) may lack the attribute.
+    on = getattr(get_settings(), "AIRTABLE_FIELD_ID_SYNC_ON_REFRESH", True)
+    return bool(on) and get_cache_service().enabled
+
+
+async def _refresh_field_list_if_old(
+    db: Session,
+    airtable_service: AirtableService,
+    bundle: AirtableComponentBundle,
+    source_url: str,
+) -> None:
+    """The hook's age check (FI-5, design §3.2), before the resolve step.
+
+    Only for a widget with a `fieldNames` record (one without reads live
+    with its own token in the sync anyway, §4.2). When the table's cached
+    field list is older than `AIRTABLE_FIELD_LIST_MAX_AGE_SECONDS` (or has
+    no `read_at`, or is not cached), and no recent read failed for this
+    token or table, ONE live read with the widget's own token rewrites it,
+    and with it (`also_cache`, §3.2.1) every other table of the base that a
+    Table, Metric or Chart widget uses: the used-tables query runs only
+    here, at most once per base per age window. The resolve step then reads
+    the fresh entry. Never writes FI-4's per-component memory (only the
+    read paths' `confirm_deleted` does); the fresh `read_at` does make the
+    list "read just now" for FI-4 for a minute, which is intended."""
+    if getattr(bundle, "field_names", None) is None:
+        return
+    table = airtable_table_of(source_url)
+    if table is None:
+        return
+    base_id, table_id = table
+    max_age = getattr(get_settings(), "AIRTABLE_FIELD_LIST_MAX_AGE_SECONDS", 3600)
+    if not await airtable_service.field_list_needs_refresh(
+        base_id=base_id, table_id=table_id, api_key=bundle.pat, max_age_seconds=max_age
+    ):
+        return
+    used = await asyncio.to_thread(airtable_tables_in_use, db, base_id)
+    _list, status_ = await airtable_service.refresh_field_list(
+        base_id=base_id,
+        table_id=table_id,
+        api_key=bundle.pat,
+        also_cache=sorted(used - {table_id}),
+    )
+    logger.info(
+        "Airtable cache refresh hook: field list of base=%s table=%s re-read (%s, %d other "
+        "used table(s))",
+        base_id,
+        table_id,
+        status_,
+        len(used - {table_id}),
+    )
+
+
+async def _field_id_hook(
+    airtable_service: AirtableService,
+    link: str,
+    bundle: AirtableComponentBundle,
+    source_url: str,
+    resolution: ReadResolution | None,
+) -> str | None:
+    """The hook after the warm (FI-5, design §3.3): the outcome for the
+    response's `field_ids` counts, or None when nothing ran. Nothing to
+    write (`needs_sync` False, computed in memory) costs no DB session and
+    no Airtable call. Never raises; its outcome never feeds a cache
+    counter."""
+    try:
+        if resolution is None or getattr(bundle, "legacy", False):
+            # Legacy data in `props`: `sync_field_ids` answers `failed` for
+            # it, so no schema read is spent on finding that out each pass.
+            return "failed"
+        if not resolution.needs_sync:
+            status_ = resolution.list_status
+            if status_ in (None, "ok"):
+                return "missing" if resolution.missing else "unchanged"
+            return "no_permission" if status_ == "no_permission" else "failed"
+        outcome = await _run_field_id_sync(
+            link,
+            bundle.component_id,
+            source_url,
+            bundle.pat,
+            getattr(bundle, "field_names", None) is not None,
+            trigger=SyncTrigger.JOB,
+        )
+    except Exception:
+        logger.exception("Airtable cache refresh hook failed (link=%s)", link)
+        return "failed"
+    if outcome is not None and outcome != "unchanged":
+        logger.info("Airtable cache refresh hook: link=%s field IDs -> %s", link, outcome)
+    return outcome
+
+
 async def _refresh_one(
-    db: Session, airtable_service: AirtableService, link: str
+    db: Session,
+    airtable_service: AirtableService,
+    link: str,
+    field_ids: dict[str, int] | None = None,
 ) -> str:
     """Re-warm ONE widget's row cache. Returns the summary counter it belongs
     to — one of `_REFRESH_COUNTERS`.
@@ -3125,7 +3262,19 @@ async def _refresh_one(
     Never raises: a per-widget failure is logged and counted so that one bad
     token or misconfigured widget cannot abort a sweep over every other
     widget. Shared by both the sweep and the single-widget path.
+
+    The field-ID hook (FI-5, `AIRTABLE_FIELD_ID_SYNC_ON_REFRESH`): the age
+    check before the resolve, `check_sync=True`, and after the warm,
+    WHATEVER its outcome, the shared routine with `SyncTrigger.JOB` when the
+    widget needs a sync. Its outcome goes into `field_ids` (when given),
+    never into the returned counter: a field-ID problem can't turn the
+    cache updater's run red.
     """
+    hook = False
+    try:
+        hook = _field_id_hook_on()
+    except Exception:
+        logger.exception("Airtable cache refresh hook: setting check failed (link=%s)", link)
     try:
         # One bundle rather than three accessors — 6 queries to 2 per widget,
         # which across a sweep is 6N to 2N and directly widens the time
@@ -3149,37 +3298,65 @@ async def _refresh_one(
             # for a widget that isn't configured yet.
             return "skipped"
 
+        if hook:
+            # The hook's age check (FI-5): a fresh list for the resolve step
+            # below. Never fails the warm.
+            try:
+                await _refresh_field_list_if_old(db, airtable_service, bundle, source_url)
+            except Exception:
+                logger.exception(
+                    "Airtable cache refresh hook: age check failed (link=%s)", link
+                )
+
         # The SAME resolve step every reader runs (FI-3), so the warmed key
-        # is the key a viewer reads.
+        # is the key a viewer reads. `check_sync` only adds the in-memory
+        # `needs_sync` (FI-5); the resolved settings and key are the same.
         resolution = await _resolve_widget_read(
-            airtable_service, bundle, source_url, check_sync=False
+            airtable_service, bundle, source_url, check_sync=hook
         )
         stored = resolution.settings
-        outcome = await airtable_service.warm_widget_cache(
-            widget_type=bundle.widget_type,
-            link=link,
-            url=source_url,
-            api_key=pat,
-            selected_columns=stored.get("selectedColumns") or None,
-            filters=stored.get("filters") or None,
-            personalize_enabled=bool(stored.get("personalizeEnabled")),
-            personalize_column=stored.get("personalizeColumn"),
-            # Same stored settings every reader uses, through the same
-            # `program_cache_column` helper inside, so the warmed key is the
-            # key a viewer reads (plan_airtable_program_filter §4.6).
-            program_filter_enabled=bool(stored.get("programFilterEnabled")),
-            program_filter_column=stored.get("programFilterColumn"),
-            id_read=resolution.id_read,
-        )
-        counter = _REFRESH_OUTCOME_COUNTER.get(outcome)
-        if counter is None:
-            logger.error(
-                "Airtable cache refresh: widget link=%s returned unrecognised "
-                "outcome %r — counting as failed",
-                link,
-                outcome,
+        try:
+            outcome = await airtable_service.warm_widget_cache(
+                widget_type=bundle.widget_type,
+                link=link,
+                url=source_url,
+                api_key=pat,
+                selected_columns=stored.get("selectedColumns") or None,
+                filters=stored.get("filters") or None,
+                personalize_enabled=bool(stored.get("personalizeEnabled")),
+                personalize_column=stored.get("personalizeColumn"),
+                # Same stored settings every reader uses, through the same
+                # `program_cache_column` helper inside, so the warmed key is
+                # the key a viewer reads (plan_airtable_program_filter §4.6).
+                program_filter_enabled=bool(stored.get("programFilterEnabled")),
+                program_filter_column=stored.get("programFilterColumn"),
+                id_read=resolution.id_read,
             )
-            return "failed"
+        except Exception:
+            if not hook:
+                raise
+            # With the hook on, a raising warm is still counted `failed`
+            # exactly as before, and the hook still runs after it.
+            logger.exception("Airtable cache refresh: widget link=%s failed", link)
+            outcome = None
+        if outcome is None:
+            counter = "failed"
+        else:
+            counter = _REFRESH_OUTCOME_COUNTER.get(outcome)
+            if counter is None:
+                logger.error(
+                    "Airtable cache refresh: widget link=%s returned unrecognised "
+                    "outcome %r — counting as failed",
+                    link,
+                    outcome,
+                )
+                counter = "failed"
+        if hook:
+            field_id_outcome = await _field_id_hook(
+                airtable_service, link, bundle, source_url, resolution
+            )
+            if field_id_outcome is not None and field_ids is not None:
+                field_ids[field_id_outcome] = field_ids.get(field_id_outcome, 0) + 1
         return counter
     except Exception:
         logger.exception("Airtable cache refresh: widget link=%s failed", link)
@@ -3215,6 +3392,15 @@ The summary separates outcomes so only `failed` is a warning signal:
 `refreshed` (walked and cached), `skipped` (nothing to warm, already fresh,
 or another run holds the lock), `oversized` (too large to cache — served
 live, which is expected behavior, not an error) and `failed`.
+
+While `AIRTABLE_FIELD_ID_SYNC_ON_REFRESH` is on (and a cache is configured),
+each widget's warm is followed by the field-ID hook: it keeps the widget's
+saved field names current (re-reading the table's field list once it is
+older than `AIRTABLE_FIELD_LIST_MAX_AGE_SECONDS`) and, while
+`AIRTABLE_FIELD_ID_CONVERSION` is on, converts a widget still saving field
+names to field IDs. Its outcomes are counted under `field_ids` (`unchanged`,
+`renamed`, `converted`, `missing`, `no_permission`, `locked`, `failed`),
+which never feeds the four counters above.
 """,
     responses={
         401: {"description": "Missing or invalid X-Sync-Token"},
@@ -3250,10 +3436,19 @@ async def refresh_airtable_widget_cache(
         else await asyncio.to_thread(list_airtable_component_links, db)
     )
 
+    # The field-ID hook's own counts (FI-5): a separate key, never summed
+    # into the four counters above (the cache updater sums only those and
+    # logs the whole response). Left out while the hook is off, so the
+    # response is then exactly what it was before FI-5.
+    field_ids: dict[str, int] = {}
     for target in links:
-        counts[await _refresh_one(db, airtable_service, target)] += 1
+        counts[await _refresh_one(db, airtable_service, target, field_ids)] += 1
 
-    return {**counts, "elapsed_seconds": round(time.monotonic() - started, 1)}
+    response: dict[str, Any] = dict(counts)
+    if _field_id_hook_on():
+        response["field_ids"] = field_ids
+    response["elapsed_seconds"] = round(time.monotonic() - started, 1)
+    return response
 
 
 @router.get(

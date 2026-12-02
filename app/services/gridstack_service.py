@@ -1178,6 +1178,38 @@ def list_airtable_component_links(db: Session) -> list[str]:
     return [link for (link,) in rows if link and link.strip()]
 
 
+def airtable_tables_in_use(db: Session, base_id: str) -> set[str]:
+    """The table IDs of base `base_id` that any Table, Metric or Chart
+    widget reads (its `sourceUrl`), for `also_cache` (FI-5,
+    design_airtable_field_ids_fi5_refresh_hook §3.2.1): the cache refresh
+    hook writes the field lists of these tables, and only these, from one
+    schema read of the base. Read through the same raw-data reader as the
+    bundle, so a legacy widget whose data is still in `props` counts too.
+    Two queries (the components, their page contents in one batch);
+    server-internal, never returns a token."""
+    components = (
+        db.query(ComponentV2)
+        .filter(ComponentV2.type.in_(AIRTABLE_LIKE_WIDGET_TYPES))
+        .all()
+    )
+    content_ids = [c.page_content_id for c in components if c.page_content_id is not None]
+    preloaded: dict[int, Any] = {}
+    if content_ids:
+        for row_id, content in (
+            db.query(PageContentV2.id, PageContentV2.content)
+            .filter(PageContentV2.id.in_(content_ids))
+            .all()
+        ):
+            preloaded[row_id] = content
+    tables: set[str] = set()
+    for component in components:
+        raw = _raw_component_data(db, component, preloaded)
+        table = airtable_table_of(raw.get("sourceUrl"))
+        if table is not None and table[0] == base_id:
+            tables.add(table[1])
+    return tables
+
+
 def get_airtable_component_config(db: Session, link: str) -> dict[str, Any] | None:
     """Non-secret view of one airtable widget's stored configuration.
 
@@ -1313,6 +1345,10 @@ class AirtableComponentBundle:
     #: name-only path). Not secret, but server-only (the client-facing
     #: `data` leaves it out), so the read paths (FI-3) take it from here.
     field_names: dict[str, list[str]] | None = None
+    #: True when the component has no `page_content_id` (its data is still
+    #: in `props`). `sync_field_ids` can't write such a widget, so the cache
+    #: refresh hook (FI-5) skips it without a schema read.
+    legacy: bool = False
 
 
 def get_airtable_component_bundle(
@@ -1353,6 +1389,7 @@ def get_airtable_component_bundle(
             if isinstance(raw.get(field_ids.FIELD_NAMES_KEY), dict)
             else None
         ),
+        legacy=component.page_content_id is None,
     )
 
 

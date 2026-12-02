@@ -1802,6 +1802,8 @@ class AirtableService:
         base_id: str,
         table_id: str,
         api_key: str,
+        also_cache: Iterable[str] = (),
+        also_lists: dict[str, FieldList] | None = None,
     ) -> tuple[Any | None, str, datetime]:
         """ONE live Metadata read of the table with `api_key`, and the shared
         cache write either way (the full entry on success, the negative
@@ -1811,13 +1813,43 @@ class AirtableService:
         doesn't reach), or `(None, "failed", read_at)` for anything else
         (network, rate limit, 5xx, a table id the schema doesn't list).
         `read_at` is taken BEFORE the call, so the list is never claimed to
-        be newer than it is. Never raises."""
+        be newer than it is. Never raises.
+
+        `also_cache` (FI-5, design §3.2.1): other table IDs of the SAME base.
+        Airtable's schema call returns every table of the base, so when it
+        succeeds the entry of each of these tables found in the response is
+        written too, with the same `read_at` and TTL: one schema read then
+        serves every used table of the base. Positive entries only: another
+        table's failure marker is left as it is (a fresh entry already wins
+        over it in `get_field_list`). A table missing from the response is
+        skipped; when the REQUESTED table is missing, the others are still
+        written and the requested one fails as before. A failed base read
+        writes no sibling. The caller decides which tables (the router: the
+        tables a Table, Metric or Chart widget uses); this service never
+        reads the database. `also_lists`, when given, is filled with the
+        field list of each sibling written (the conversion script, whose
+        local cache may be off). Without either argument the behaviour is
+        exactly what it was before FI-5."""
         read_at = datetime.now(timezone.utc)
+        siblings = tuple(
+            dict.fromkeys(
+                t for t in also_cache if isinstance(t, str) and t and t != table_id
+            )
+        )
         try:
             api = Api(api_key.strip(), retry_strategy=_WIDGET_RETRY_STRATEGY)
-            table_schema = await asyncio.to_thread(
-                lambda: api.base(base_id).schema().table(table_id)
-            )
+            if not siblings:
+                table_schema = await asyncio.to_thread(
+                    lambda: api.base(base_id).schema().table(table_id)
+                )
+            else:
+                base_schema = await asyncio.to_thread(lambda: api.base(base_id).schema())
+                await self._cache_sibling_tables(
+                    cache, base_id, base_schema, siblings, read_at, also_lists
+                )
+                # Requested table missing: the same KeyError as before, and
+                # the same handling below.
+                table_schema = base_schema.table(table_id)
         except RequestException as exc:
             # PAT lacks `schema.bases:read` → 403, until the token is rotated.
             logger.warning(
@@ -1850,15 +1882,87 @@ class AirtableService:
         fields = list(table_schema.fields)
         await cache.set(
             cache_key,
-            {
-                "field_list_v": self._FIELD_LIST_CACHE_VERSION,
-                "hints": self._hints_from_schema_fields(fields),
-                "fields": FieldList.from_schema_fields(fields).to_cache(),
-                "read_at": read_at.isoformat(),
-            },
+            self._field_list_entry(fields, read_at),
             ttl_seconds=self._settings.AIRTABLE_SCHEMA_CACHE_TTL_SECONDS,
         )
         return table_schema, "ok", read_at
+
+    def _field_list_entry(self, fields: list[Any], read_at: datetime) -> dict[str, Any]:
+        """The shared cache entry of one table's field list (see above)."""
+        return {
+            "field_list_v": self._FIELD_LIST_CACHE_VERSION,
+            "hints": self._hints_from_schema_fields(fields),
+            "fields": FieldList.from_schema_fields(fields).to_cache(),
+            "read_at": read_at.isoformat(),
+        }
+
+    async def _cache_sibling_tables(
+        self,
+        cache: CacheService,
+        base_id: str,
+        base_schema: Any,
+        table_ids: tuple[str, ...],
+        read_at: datetime,
+        also_lists: dict[str, FieldList] | None,
+    ) -> None:
+        """`also_cache`'s writes: the entry of each of `table_ids` found in
+        the base schema just read (by table ID only, never by name), with
+        the read's own `read_at`. A table the response lacks is skipped."""
+        by_id = {
+            getattr(t, "id", None): t for t in (getattr(base_schema, "tables", None) or [])
+        }
+        for other in table_ids:
+            other_schema = by_id.get(other)
+            if other_schema is None:
+                continue
+            fields = list(other_schema.fields)
+            await cache.set(
+                cache.build_key(
+                    self._SCHEMA_CACHE_ENDPOINT, {"base_id": base_id, "table_id": other}
+                ),
+                self._field_list_entry(fields, read_at),
+                ttl_seconds=self._settings.AIRTABLE_SCHEMA_CACHE_TTL_SECONDS,
+            )
+            if also_lists is not None:
+                also_lists[other] = FieldList.from_schema_fields(fields, read_at=read_at)
+
+    async def field_list_needs_refresh(
+        self, *, base_id: str, table_id: str, api_key: str, max_age_seconds: float
+    ) -> bool:
+        """The cache refresh hook's age check (FI-5, design §3.2): should the
+        table's shared field list be re-read live now? True when the cached
+        entry is older than `max_age_seconds`, has no `read_at` (written
+        before FI-3, or a bare hints entry: treated as older than any limit,
+        owner 2026-12-02) or is not there at all. False with the cache off
+        (no call on the degraded path) and when a recent read failed for
+        this token or table (`_schema_read_recently_failed`: no call until
+        that marker expires). Cache reads only; never calls Airtable."""
+        cache = get_cache_service()
+        if not cache.enabled:
+            return False
+        cache_key = cache.build_key(
+            self._SCHEMA_CACHE_ENDPOINT, {"base_id": base_id, "table_id": table_id}
+        )
+        cached = await cache.get(cache_key)
+        if self._is_field_list_entry(cached):
+            read_at = self._parse_read_at(cached.get("read_at"))
+            if read_at is not None:
+                age = (datetime.now(timezone.utc) - read_at).total_seconds()
+                if age < max_age_seconds:
+                    return False
+        return not await self._schema_read_recently_failed(cache, cache_key, api_key)
+
+    @staticmethod
+    def _parse_read_at(value: Any) -> datetime | None:
+        """An entry's `read_at` as an aware UTC time; None when missing or
+        unreadable (the age check then treats the entry as old)."""
+        if not isinstance(value, str) or not value:
+            return None
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
     async def get_field_list(
         self, *, base_id: str, table_id: str, api_key: str
@@ -1945,8 +2049,8 @@ class AirtableService:
 
         With the cache disabled it makes no Airtable call at all
         (`cache_disabled`), like `get_field_list`: a live schema read per PUT
-        would multiply on exactly the degraded path. The job (FI-5)
-        refreshes on its own schedule instead."""
+        would multiply on exactly the degraded path. The cache refresh
+        hook's age check (FI-5) re-reads it once the cache is back."""
         cache = get_cache_service()
         if not cache.enabled:
             return None, "cache_disabled"
@@ -1978,22 +2082,36 @@ class AirtableService:
         )
 
     async def refresh_field_list(
-        self, *, base_id: str, table_id: str, api_key: str
+        self,
+        *,
+        base_id: str,
+        table_id: str,
+        api_key: str,
+        also_cache: Iterable[str] = (),
+        also_lists: dict[str, FieldList] | None = None,
     ) -> tuple[FieldList | None, str]:
         """One live schema read with THIS `api_key`, bypassing the cache, and
         the cache rewritten from it (§4.2). Returns `(list, "ok")`, `(None,
         "no_permission")` or `(None, "failed")`.
 
         For: at most once per request when Airtable rejected a field
-        reference or a row carries an unknown ID (FI-3), and the sync
-        endpoint on every run (FI-5). "Deleted" (§4.4) may only be decided
-        from a list this returned with `"ok"`."""
+        reference or a row carries an unknown ID (FI-3), the cache refresh
+        hook's age check and the conversion script (FI-5). Those two pass
+        `also_cache` / `also_lists` (see `_read_table_schema_live`); every
+        other caller passes neither and writes only its own table. "Deleted"
+        (§4.4) may only be decided from a list this returned with `"ok"`."""
         cache = get_cache_service()
         cache_key = cache.build_key(
             self._SCHEMA_CACHE_ENDPOINT, {"base_id": base_id, "table_id": table_id}
         )
         table_schema, status, read_at = await self._read_table_schema_live(
-            cache, cache_key, base_id=base_id, table_id=table_id, api_key=api_key
+            cache,
+            cache_key,
+            base_id=base_id,
+            table_id=table_id,
+            api_key=api_key,
+            also_cache=also_cache,
+            also_lists=also_lists,
         )
         if table_schema is None:
             return None, status
