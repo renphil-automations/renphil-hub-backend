@@ -15,8 +15,8 @@ When a notification is sent:
 * Blueprint task edited (details or prerequisite edges; for an edge, both
   of its tasks): the blueprint owner and the owners of its flows always, and
   the assignees of that task in each flow with cadence ``always``.
-* Task status changed — cadence ``always`` or ``on_status_change``: the
-  task's assignees and the flow owner.
+* Task status changed: the flow owner always; the task's assignees with
+  cadence ``always`` or ``on_status_change``.
 * Assigned / unassigned, flow creation and deletion included —
   ``notify_on_create_and_delete``; on deletion only when the task isn't
   Completed or Skipped: the users added / removed and the flow owner.
@@ -236,8 +236,9 @@ class FlowNotifier(TaskNotifier):
             )
 
     def task_status_changed(self, task: TaskV2, flow: TaskFlowV2, assignee_ids: list[int]) -> None:
+        """The flow owner always; the assignees only with cadence ``always`` or ``on_status_change``."""
         if cadence_of(task) not in (CADENCE_ALWAYS, CADENCE_ON_STATUS_CHANGE):
-            return
+            assignee_ids = []
         self._send(
             NOTIFICATION_TYPE_FLOW_TASK_STATUS_CHANGED, [flow.owner_id, *assignee_ids],
             f"{self.actor_name} updated the status of the task {task.title} in the flow "
