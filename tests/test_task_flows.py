@@ -655,8 +655,12 @@ class NotificationTests(_DbTestCase):
         self.assertEqual(len(self._sent(self.owner, "flow_task_enabled")), 1)  # B
         self.assertEqual(self._sent(self.alice, "flow_task_enabled"), [])
         self._clear()
+        self._set_status(self._task_by_title(flow, "B")["id"], "In Progress", caller=self.carol, is_admin=True)
+        self.assertEqual(self._sent(self.alice, "flow_task_status_changed"), [])  # B's cadence is never
+        self.assertEqual(len(self._sent(self.owner, "flow_task_status_changed")), 1)  # the owner ignores cadence
+        self._clear()
         self._set_status(self._task_by_title(flow, "B")["id"], "Completed", caller=self.alice)
-        self.assertEqual(self._sent(self.owner, "flow_task_status_changed"), [])  # B's cadence is never
+        self.assertEqual(len(self._sent(self.owner, "flow_task_status_changed")), 1)
         self.assertEqual(len(self._sent(self.owner, "flow_task_enabled")), 1)  # C
         self._clear()
         self._set_status(self._task_by_title(flow, "A")["id"], "Pending")
