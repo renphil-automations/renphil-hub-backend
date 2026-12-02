@@ -26,6 +26,7 @@ from app.routers import (
     bot_management,
     auth,
     calendar,
+    categories,
     dify,
     drive,
     flow_blueprints,
@@ -134,6 +135,7 @@ def create_app() -> FastAPI:
     app.include_router(forms.router, prefix=api_prefix)
     app.include_router(task_manager.router, prefix=api_prefix)
     app.include_router(flow_blueprints.router, prefix=api_prefix)
+    app.include_router(categories.router, prefix=api_prefix)
     app.include_router(task_flows.router, prefix=api_prefix)
     app.include_router(view_as.router, prefix=api_prefix)
 

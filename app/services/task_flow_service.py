@@ -30,12 +30,17 @@ task. A flow on hold puts all its tasks on hold; their status can't change
 while held.
 
 Modes: ``Individual`` (exactly one assignee), ``Shared`` (one flow for every
-assignee), ``Replica`` (one ``Individual``-like flow per assignee). Only an
-``Individual`` flow may change mode.
+assignee), ``Replica`` (one ``Individual``-like flow per assignee). Any mode
+change is allowed, except that a flow becomes ``Individual`` only with a
+single assignee. Shared -> Replica keeps the flow, its tasks and their
+statuses with its earliest kept assignee (every task assigned to them) and
+creates a ``Pending`` Replica flow for each other assignee.
 
 A user can't be assigned a second flow of the same blueprint, in any
 component, while a flow of it already assigned to them isn't Completed or
 Skipped.
+
+Notifications: ``task_flow_notification_service``.
 
 Service functions raise ``TaskFlowError`` (carrying the HTTP status).
 """
@@ -67,6 +72,7 @@ from app.services.task_flow_graph import (
     find_cycle,
     prerequisites_of,
 )
+from app.services.task_flow_notification_service import FlowNotifier
 from app.services.task_manager_service import TASK_MODE_GROUP, TASK_MODE_INDIVIDUAL
 
 TASK_FLOW_WIDGET_TYPE = "task_flow"
@@ -653,6 +659,7 @@ def propagate_new_blueprint_task(
     *,
     caller_id: int,
     now: datetime,
+    notifier: FlowNotifier | None = None,
 ) -> None:
     """Instantiate a new blueprint task (Pending, assigned to the flow's
     assignees) in every flow of its blueprint, with its edges mirrored. Its
@@ -660,7 +667,7 @@ def propagate_new_blueprint_task(
     flows = flows_of_blueprint(db, blueprint_task.flow_blueprint_id)
     assignees = flow_assignees(db, [f.id for f in flows])
     for flow in flows:
-        _instantiate_task(
+        task = _instantiate_task(
             db,
             flow,
             blueprint_task,
@@ -669,6 +676,9 @@ def propagate_new_blueprint_task(
             caller_id=caller_id,
             now=now,
         )
+        if notifier is not None:
+            # The flow owner hears of it through the blueprint notification.
+            notifier.tasks_created(flow, [task], notify_owner=False)
     db.flush()
     propagate_edge_changes(db, blueprint_task.flow_blueprint_id, add, remove, caller_id=caller_id, now=now)
     refresh_enabled(db, [f.id for f in flows])
@@ -678,13 +688,15 @@ def propagate_new_blueprint_task(
 
 
 def propagate_blueprint_task_removal(
-    db: Session, blueprint_task_id: int, *, caller_id: int, now: datetime
+    db: Session, blueprint_task_id: int, *, caller_id: int, now: datetime, notifier: FlowNotifier | None = None
 ) -> None:
     """Delete a blueprint task's instances, bridging their prerequisites to
     their dependents so no dependency is lost, then re-enable the tasks
     whose remaining prerequisites are all done."""
     for task in db.query(TaskV2).filter(TaskV2.blueprint_task_id == blueprint_task_id).all():
         flow = db.get(TaskFlowV2, task.flow_id) if task.flow_id is not None else None
+        if flow is not None and notifier is not None:
+            notifier.tasks_deleted(flow, [task], notify_owner=False)
         if flow is not None:
             sibling_ids = [row[0] for row in db.query(TaskV2.id).filter(TaskV2.flow_id == flow.id).all()]
             _add_task_edges(db, bridge_edges_on_removal(task_edges(db, sibling_ids), task.id))
@@ -980,6 +992,10 @@ def create_flows(
                     now=now,
                 )
             )
+        notifier = FlowNotifier(db, caller_id)
+        tasks_by_flow = flow_tasks(db, [f.id for f in flows])
+        for flow in flows:
+            notifier.tasks_created(flow, tasks_by_flow[flow.id])
         db.commit()
     except Exception:
         db.rollback()
@@ -1019,12 +1035,14 @@ def update_flow(
     new_mode = flow.mode
     if "mode" in changes:
         new_mode = validate_mode(changes["mode"])
-        if new_mode != flow.mode and flow.mode != MODE_INDIVIDUAL:
-            raise TaskFlowError(
-                422, "Only an Individual flow can change its mode", "INVALID_MODE_TRANSITION"
-            )
 
     current_assignees = flow_assignees(db, [flow.id])[flow.id]
+    if new_mode == MODE_INDIVIDUAL and flow.mode != MODE_INDIVIDUAL and len(current_assignees) != 1:
+        raise TaskFlowError(
+            422,
+            f"A {flow.mode} flow can only become Individual while it has a single assignee",
+            "INVALID_MODE_TRANSITION",
+        )
     wanted = current_assignees
     if "assignees" in changes:
         if changes["assignees"] is None:
@@ -1032,6 +1050,8 @@ def update_flow(
         wanted = dedupe(changes["assignees"])
     replica_users: list[int] = []
     if new_mode == MODE_REPLICA:
+        # The flow stays with its earliest kept assignee; everyone else gets a
+        # new Replica flow.
         kept = [uid for uid in current_assignees if uid in wanted]
         if current_assignees and not kept:
             raise TaskFlowError(
@@ -1039,8 +1059,10 @@ def update_flow(
                 "A Replica flow keeps its own assignee; delete the flow to unassign them",
                 "INVALID_ASSIGNEES",
             )
-        replica_users = [uid for uid in wanted if uid not in current_assignees]
-        wanted = current_assignees
+        replica_users = [*kept[1:], *(uid for uid in wanted if uid not in current_assignees)]
+        wanted = kept[:1]
+    # Shared -> Replica: every task goes to the flow's remaining assignee.
+    reassign_all = flow.mode == MODE_SHARED and new_mode == MODE_REPLICA
     _validate_assignee_count(new_mode, wanted)
     added = [uid for uid in wanted if uid not in current_assignees]
     removed = [uid for uid in current_assignees if uid not in wanted]
@@ -1055,16 +1077,20 @@ def update_flow(
     tasks = flow_tasks(db, [flow.id])[flow.id]
     now = utc_now()
     new_flows: list[TaskFlowV2] = []
+    notifier = FlowNotifier(db, caller_id)
     try:
         changed = False
         if new_mode != flow.mode:
             flow.mode = new_mode
+            notifier.mode_changed(flow)
             changed = True
-        if added or removed:
+        if added or removed or reassign_all:
             assignees_by_task = task_assignees(db, [t.id for t in tasks])
             for task in tasks:
                 current = assignees_by_task[task.id]
-                if new_mode == MODE_INDIVIDUAL:
+                if reassign_all:
+                    task_wanted = list(wanted)
+                elif new_mode == MODE_INDIVIDUAL:
                     # Swap the single assignee wherever the old one was.
                     task_wanted = [added[0] if uid in removed else uid for uid in current]
                 else:
@@ -1072,6 +1098,12 @@ def update_flow(
                 task_wanted = dedupe(task_wanted)
                 if _set_task_assignees(db, task, current, task_wanted):
                     _touch(task, caller_id, now)
+                    notifier.task_assignees_changed(
+                        task,
+                        flow,
+                        [uid for uid in task_wanted if uid not in current],
+                        [uid for uid in current if uid not in task_wanted],
+                    )
             _set_flow_assignees(db, flow.id, current_assignees, wanted)
             changed = True
         if new_hold != flow.is_on_hold:
@@ -1079,6 +1111,7 @@ def update_flow(
             for task in tasks:
                 task.is_on_hold = new_hold
                 _touch(task, caller_id, now)
+            notifier.flow_hold_changed(flow, tasks)
             changed = True
         if changed:
             _touch(flow, caller_id, now)
@@ -1106,11 +1139,21 @@ def update_flow(
                         now=now,
                     )
                 )
+            tasks_by_flow = flow_tasks(db, [f.id for f in new_flows])
+            for new_flow in new_flows:
+                notifier.tasks_created(new_flow, tasks_by_flow[new_flow.id])
         db.commit()
     except Exception:
         db.rollback()
         raise
     return _serialize_managed(db, [flow, *new_flows], caller_id, is_admin, can_edit_component)
+
+
+def _notify_flows_deleted(db: Session, flows: list[TaskFlowV2], caller_id: int) -> None:
+    notifier = FlowNotifier(db, caller_id)
+    tasks_by_flow = flow_tasks(db, [f.id for f in flows])
+    for flow in flows:
+        notifier.tasks_deleted(flow, tasks_by_flow[flow.id])
 
 
 def delete_flow(
@@ -1125,6 +1168,7 @@ def delete_flow(
             "FORBIDDEN",
         )
     try:
+        _notify_flows_deleted(db, [flow], caller_id)
         delete_flow_rows(db, [flow.id])
         db.commit()
     except Exception:
@@ -1159,6 +1203,7 @@ def delete_component_flows(
                 "FORBIDDEN",
             )
     try:
+        _notify_flows_deleted(db, flows, caller_id)
         delete_flow_rows(db, unique_ids)
         db.commit()
     except Exception:
@@ -1240,9 +1285,17 @@ def update_flow_task(
         _require_not_already_assigned(db, flow.flow_blueprint_id, new_flow_assignees, exclude_flow_ids=[flow.id])
 
     now = utc_now()
+    notifier = FlowNotifier(db, caller_id)
     try:
+        notifier.snapshot_enabled([flow.id])
         if _set_task_assignees(db, task, current_assignees, wanted):
             _touch(task, caller_id, now)
+            notifier.task_assignees_changed(
+                task,
+                flow,
+                [uid for uid in wanted if uid not in current_assignees],
+                [uid for uid in current_assignees if uid not in wanted],
+            )
         if new_flow_assignees:
             _set_flow_assignees(
                 db, flow.id, current_flow_assignees, [*current_flow_assignees, *new_flow_assignees]
@@ -1253,6 +1306,8 @@ def update_flow_task(
             task.status_last_updated_at = now
             task.status_last_updated_by = caller_id
             refresh_enabled(db, [flow.id])
+            notifier.task_status_changed(task, flow, wanted)
+            notifier.enablement_changed()
         recompute_flow_status(db, flow, caller_id=caller_id, now=now)
         db.commit()
     except Exception:

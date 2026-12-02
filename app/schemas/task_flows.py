@@ -30,6 +30,11 @@ class UserSummary(BaseModel):
     email: str | None = None
 
 
+class CategorySummary(BaseModel):
+    id: int = Field(..., description="categories.id")
+    name: str
+
+
 class _ViewAsEcho(BaseModel):
     view_as: bool = Field(default=False, description=VIEW_AS_FLAG_DESCRIPTION)
     view_as_from: str | None = Field(default=None, description=VIEW_AS_FROM_DESCRIPTION)
@@ -44,7 +49,7 @@ class FlowBlueprintResponse(BaseModel):
     id: int
     title: str
     description: str | None = None
-    category: str | None = None
+    categories: list[CategorySummary] = Field(default_factory=list)
     owner: UserSummary | None = None
     created_at: datetime | None = None
     last_updated_at: datetime | None = None
@@ -56,7 +61,7 @@ class BlueprintTaskResponse(BaseModel):
     flow_blueprint_id: int
     title: str
     description: str | None = None
-    category: str | None = None
+    categories: list[CategorySummary] = Field(default_factory=list)
     owner: UserSummary | None = None
     created_at: datetime | None = None
     last_updated_at: datetime
@@ -80,9 +85,19 @@ class FlowBlueprintWithTasksResponse(BaseModel):
     tasks: list[BlueprintTaskResponse]
 
 
+class CreatedBlueprintTaskResponse(BlueprintTaskResponse):
+    key: str = Field(..., description="The task's `key` from the request.")
+
+
+class CreateFlowBlueprintResponse(FlowBlueprintWithTasksResponse):
+    tasks: list[CreatedBlueprintTaskResponse]
+
+
 class _BlueprintTaskFields(BaseModel):
     description: str | None = None
-    category: str | None = None
+    category_ids: list[int] = Field(
+        default_factory=list, description="categories.id; each must be one of the blueprint's categories."
+    )
     editable_by_assignee: bool = True
     editable_via_webhook: bool = False
     notification_cadence: NotificationCadence = Field(default="always", description=_CADENCE_DESCRIPTION)
@@ -100,7 +115,7 @@ class NewBlueprintTaskItem(_BlueprintTaskFields):
 class CreateFlowBlueprintRequest(BaseModel):
     title: str = Field(..., min_length=1)
     description: str | None = None
-    category: str | None = None
+    category_ids: list[int] = Field(default_factory=list, description="categories.id")
     tasks: list[NewBlueprintTaskItem] = Field(default_factory=list)
 
 
@@ -109,7 +124,9 @@ class UpdateFlowBlueprintRequest(BaseModel):
 
     title: str | None = Field(default=None, min_length=1)
     description: str | None = None
-    category: str | None = None
+    category_ids: list[int] | None = Field(
+        default=None, description="Replaces the categories; removed ones are also removed from its tasks."
+    )
 
 
 class ListBlueprintTasksResponse(BaseModel):
@@ -135,7 +152,9 @@ class UpdateBlueprintTaskRequest(BaseModel):
 
     title: str | None = Field(default=None, min_length=1)
     description: str | None = None
-    category: str | None = None
+    category_ids: list[int] | None = Field(
+        default=None, description="Replaces the categories; each must be one of the blueprint's categories."
+    )
     editable_by_assignee: bool | None = None
     editable_via_webhook: bool | None = None
     notification_cadence: NotificationCadence | None = Field(default=None, description=_CADENCE_DESCRIPTION)
@@ -244,7 +263,7 @@ class UpdateFlowRequest(BaseModel):
     """Partial update: only the fields present in the body change."""
 
     assignees: list[int] | None = Field(default=None, description="Replaces the flow's assignees (users.id).")
-    mode: FlowMode | None = Field(default=None, description="Only an Individual flow can change mode.")
+    mode: FlowMode | None = Field(default=None, description="Becomes Individual only with a single assignee.")
     is_on_hold: bool | None = None
 
 
@@ -288,3 +307,58 @@ class DeleteFlowsResponse(_ViewAsEcho):
     success: bool = True
     component_id: int
     deleted_ids: list[int]
+
+
+# ---------------------------------------------------------
+# Categories
+# ---------------------------------------------------------
+
+
+class CategoryResponse(BaseModel):
+    id: int
+    name: str
+    description: str | None = None
+    created_by: UserSummary | None = None
+    created_at: datetime
+    can_delete: bool = Field(..., description="The caller created it or is an Admin on All Scopes.")
+
+
+class ListCategoriesResponse(BaseModel):
+    success: bool = True
+    categories: list[CategoryResponse]
+
+
+class CreateCategoryRequest(BaseModel):
+    name: str = Field(..., min_length=1, description="Unique, case-insensitive.")
+    description: str | None = None
+
+
+class CategoryMutationResponse(BaseModel):
+    success: bool = True
+    category: CategoryResponse
+
+
+class DeleteCategoriesRequest(BaseModel):
+    category_ids: list[int] = Field(..., min_length=1)
+
+
+class DeleteCategoriesResponse(BaseModel):
+    success: bool = True
+    deleted_ids: list[int]
+
+
+class AssignCategoriesRequest(BaseModel):
+    category_ids: list[int] = Field(..., min_length=1, description="Already assigned ones are ignored.")
+
+
+class BlueprintCategoriesResponse(BaseModel):
+    success: bool = True
+    flow_blueprint_id: int
+    categories: list[CategorySummary]
+
+
+class BlueprintTaskCategoriesResponse(BaseModel):
+    success: bool = True
+    task_id: int
+    flow_blueprint_id: int
+    categories: list[CategorySummary]
