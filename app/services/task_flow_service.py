@@ -726,6 +726,9 @@ def serialize_flows(
     *,
     can_manage: Callable[[TaskFlowV2], bool],
 ) -> list[dict[str, Any]]:
+    # Imported here: flow_category_service builds on this module.
+    from app.services.flow_category_service import blueprint_categories, task_categories
+
     flow_ids = [f.id for f in flows]
     assignees = flow_assignees(db, flow_ids)
     tasks = flow_tasks(db, flow_ids)
@@ -733,6 +736,9 @@ def serialize_flows(
     t_assignees = task_assignees(db, all_task_ids)
     edges = task_edges(db, all_task_ids)
     blueprint_ids = {f.flow_blueprint_id for f in flows}
+    # A flow and its tasks show their blueprint's and blueprint tasks' categories.
+    flow_cats = blueprint_categories(db, blueprint_ids)
+    task_cats = task_categories(db, {t.blueprint_task_id for ts in tasks.values() for t in ts if t.blueprint_task_id})
     titles = (
         dict(db.query(FlowBlueprintV2.id, FlowBlueprintV2.title).filter(FlowBlueprintV2.id.in_(blueprint_ids)).all())
         if blueprint_ids
@@ -763,6 +769,7 @@ def serialize_flows(
                     "blueprint_task_id": task.blueprint_task_id,
                     "title": task.title,
                     "description": task.description,
+                    "categories": task_cats.get(task.blueprint_task_id, []),
                     "status": task.status,
                     "is_on_hold": task.is_on_hold,
                     "owner": user_summary(users, task.owner_id),
@@ -788,6 +795,7 @@ def serialize_flows(
                 "id": flow.id,
                 "flow_blueprint_id": flow.flow_blueprint_id,
                 "flow_blueprint_title": titles.get(flow.flow_blueprint_id),
+                "categories": flow_cats.get(flow.flow_blueprint_id, []),
                 "component_id": flow.component_id,
                 "status": flow.status,
                 "mode": flow.mode,
@@ -1302,11 +1310,12 @@ def update_flow_task(
             )
             _touch(flow, caller_id, now)
         if new_status != task.status:
+            previous_status = task.status
             task.status = new_status
             task.status_last_updated_at = now
             task.status_last_updated_by = caller_id
             refresh_enabled(db, [flow.id])
-            notifier.task_status_changed(task, flow, wanted)
+            notifier.task_status_changed(task, flow, wanted, previous_status)
             notifier.enablement_changed()
         recompute_flow_status(db, flow, caller_id=caller_id, now=now)
         db.commit()

@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 
 from app.db_v2.models.category import CategoryV2, FlowCategoryV2, TaskCategoryV2
 from app.db_v2.models.task_flow import BlueprintTaskV2, FlowBlueprintV2
-from app.services.task_flow_notification_service import NOTIFICATION_TYPE_FLOW_BLUEPRINT_UPDATED, FlowNotifier
+from app.services.task_flow_notification_service import FlowNotifier, describe_list_change
 from app.services.task_flow_service import (
     TaskFlowError,
     dedupe,
@@ -99,17 +99,37 @@ def delete_task_links(db: Session, blueprint_task_ids: list[int], category_id: i
     query.delete(synchronize_session=False)
 
 
+def category_names(db: Session, category_ids: Iterable[int]) -> dict[int, str]:
+    ids = set(category_ids)
+    return dict(db.query(CategoryV2.id, CategoryV2.name).filter(CategoryV2.id.in_(ids)).all()) if ids else {}
+
+
+def describe_categories(
+    names: dict[int, str], added: Iterable[int] = (), removed: Iterable[int] = ()
+) -> list[str]:
+    """E.g. ``["added the category A", "removed the categories B, C"]``."""
+    def named(ids: Iterable[int]) -> list[str]:
+        return sorted((names[i] for i in ids if i in names), key=str.lower)
+
+    return describe_list_change("category", "categories", named(added), named(removed))
+
+
 def categories_changed(
-    db: Session, *, blueprint_ids: Iterable[int], task_ids: Iterable[int], caller_id: int, now: datetime
+    db: Session,
+    *,
+    blueprint_changes: dict[int, list[str]],
+    task_changes: dict[int, list[str]],
+    caller_id: int,
+    now: datetime,
 ) -> None:
     """Record category changes on blueprints and blueprint tasks as detail
     edits: last update bumped (a blueprint's flows too) and the blueprint /
-    blueprint task "updated" notifications sent."""
+    blueprint task "updated" notifications sent. Both map an id to what
+    changed (``describe_categories``)."""
     tasks = sorted(
-        db.query(BlueprintTaskV2).filter(BlueprintTaskV2.id.in_(set(task_ids))).all(), key=lambda t: t.id
+        db.query(BlueprintTaskV2).filter(BlueprintTaskV2.id.in_(set(task_changes))).all(), key=lambda t: t.id
     )
-    edited_ids = set(blueprint_ids)
-    all_ids = edited_ids | {t.flow_blueprint_id for t in tasks}
+    all_ids = set(blueprint_changes) | {t.flow_blueprint_id for t in tasks}
     if not all_ids:
         return
     blueprints = {b.id: b for b in db.query(FlowBlueprintV2).filter(FlowBlueprintV2.id.in_(all_ids)).all()}
@@ -118,16 +138,11 @@ def categories_changed(
         item.last_updated_by = caller_id
     db.flush()
     notifier = FlowNotifier(db, caller_id)
-    for blueprint_id in sorted(edited_ids):
-        blueprint = blueprints[blueprint_id]
-        touch_flows_of_blueprint(db, blueprint.id, caller_id=caller_id, now=now)
-        notifier.blueprint_event(
-            blueprint,
-            NOTIFICATION_TYPE_FLOW_BLUEPRINT_UPDATED,
-            f"{notifier.actor_name} updated the flow blueprint {blueprint.title}",
-        )
+    for blueprint_id in sorted(blueprint_changes):
+        touch_flows_of_blueprint(db, blueprint_id, caller_id=caller_id, now=now)
+        notifier.blueprint_updated(blueprints[blueprint_id], blueprint_changes[blueprint_id])
     for task in tasks:
-        notifier.blueprint_task_edited(blueprints[task.flow_blueprint_id], task.id)
+        notifier.blueprint_task_edited(blueprints[task.flow_blueprint_id], task.id, task_changes[task.id])
 
 
 # ---------------------------------------------------------
@@ -188,15 +203,28 @@ def delete_categories(db: Session, category_ids: list[int], *, caller_id: int, i
                 f"Only the creator or an Admin on All Scopes can delete category(ies) {', '.join(map(str, sorted(foreign)))}",
                 "FORBIDDEN",
             )
-    blueprint_ids = {
-        row[0] for row in db.query(FlowCategoryV2.flow_id).filter(FlowCategoryV2.category_id.in_(ids)).all()
-    }
-    task_ids = {row[0] for row in db.query(TaskCategoryV2.task_id).filter(TaskCategoryV2.category_id.in_(ids)).all()}
+    names = category_names(db, ids)
+    removed_from_blueprints: dict[int, list[int]] = defaultdict(list)
+    for flow_id, category_id in db.query(FlowCategoryV2.flow_id, FlowCategoryV2.category_id).filter(
+        FlowCategoryV2.category_id.in_(ids)
+    ):
+        removed_from_blueprints[flow_id].append(category_id)
+    removed_from_tasks: dict[int, list[int]] = defaultdict(list)
+    for task_id, category_id in db.query(TaskCategoryV2.task_id, TaskCategoryV2.category_id).filter(
+        TaskCategoryV2.category_id.in_(ids)
+    ):
+        removed_from_tasks[task_id].append(category_id)
     try:
         db.query(TaskCategoryV2).filter(TaskCategoryV2.category_id.in_(ids)).delete(synchronize_session=False)
         db.query(FlowCategoryV2).filter(FlowCategoryV2.category_id.in_(ids)).delete(synchronize_session=False)
         db.query(CategoryV2).filter(CategoryV2.id.in_(ids)).delete(synchronize_session=False)
-        categories_changed(db, blueprint_ids=blueprint_ids, task_ids=task_ids, caller_id=caller_id, now=utc_now())
+        categories_changed(
+            db,
+            blueprint_changes={i: describe_categories(names, removed=c) for i, c in removed_from_blueprints.items()},
+            task_changes={i: describe_categories(names, removed=c) for i, c in removed_from_tasks.items()},
+            caller_id=caller_id,
+            now=utc_now(),
+        )
         db.commit()
     except Exception:
         db.rollback()
