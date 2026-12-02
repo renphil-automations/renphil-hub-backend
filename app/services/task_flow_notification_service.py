@@ -120,6 +120,8 @@ class FlowNotifier(TaskNotifier):
         ids = list(task_ids)
         result: dict[int, list[int]] = {tid: [] for tid in ids}
         if ids:
+            # The session doesn't autoflush: rows added in this request must be visible.
+            self.db.flush()
             rows = (
                 self.db.query(TaskAssigneeV2.task_id, TaskAssigneeV2.assignee_id)
                 .filter(TaskAssigneeV2.task_id.in_(ids))
@@ -131,6 +133,7 @@ class FlowNotifier(TaskNotifier):
         return result
 
     def _flows_of(self, blueprint_id: int) -> list[TaskFlowV2]:
+        self.db.flush()
         return (
             self.db.query(TaskFlowV2)
             .filter(TaskFlowV2.flow_blueprint_id == blueprint_id)
@@ -152,6 +155,7 @@ class FlowNotifier(TaskNotifier):
         if blueprint_task is None:
             return
         notify_assignees = (blueprint_task.notification_cadence or CADENCE_ALWAYS) == CADENCE_ALWAYS
+        self.db.flush()
         instances = (
             self.db.query(TaskV2).filter(TaskV2.blueprint_task_id == blueprint_task_id).order_by(TaskV2.id).all()
         )
@@ -267,6 +271,7 @@ class FlowNotifier(TaskNotifier):
         ids = list(flow_ids)
         if not ids:
             return
+        self.db.flush()
         for task_id, is_enabled in self.db.query(TaskV2.id, TaskV2.is_enabled).filter(TaskV2.flow_id.in_(ids)).all():
             self._enabled[task_id] = bool(is_enabled)
 
