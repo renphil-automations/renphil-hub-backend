@@ -186,6 +186,39 @@ class OAuthErrorShapeTests(_Base):
         self._activate({**ENABLED_EXTERNAL, "mcp_claude_enabled": False})
         self.assertOAuthError(http.get("/mcp/oauth/authorize", params=params), 403, "access_denied")
 
+    def test_authorize_errors_are_a_readable_page_in_a_browser(self):
+        # A person's browser (Accept: text/html) never sees the JSON error;
+        # nothing is redirected and no internal reason is shown.
+        http = self.client()
+        params = self.authorize_params()
+        browser = {"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"}
+        for settings, heading in (
+            ({**ENABLED_EXTERNAL, "mcp_claude_enabled": False}, "Claude can&#x27;t connect to RenPhil Hub right now"),
+            ({**ENABLED_EXTERNAL, "mcp_external_connections_enabled": False}, "Claude can&#x27;t connect to RenPhil Hub right now"),
+        ):
+            with self.subTest(settings=settings):
+                self._activate(settings)
+                response = http.get("/mcp/oauth/authorize", params=params, headers=browser)
+                self.assertEqual(response.status_code, 403)
+                self.assertTrue(response.headers["content-type"].startswith("text/html"))
+                self.assertNotIn("location", response.headers)
+                self.assertIn("Bot Management", response.text)
+                self.assertIn(heading.replace("&#x27;", "'"), response.text.replace("&#x27;", "'"))
+                self.assertNotIn("access_denied", response.text)
+                self.assertNotIn("provider_disabled", response.text)
+        self._activate(ENABLED_EXTERNAL)
+        unknown = http.get("/mcp/oauth/authorize", params={**params, "client_id": "someone-else"}, headers=browser)
+        self.assertEqual(unknown.status_code, 403)
+        self.assertIn("This app can", unknown.text)
+        self.assertNotIn("someone-else", unknown.text)
+        malformed = http.get("/mcp/oauth/authorize", params={**params, "response_type": "token"}, headers=browser)
+        self.assertEqual(malformed.status_code, 400)
+        self.assertIn("connection request isn", malformed.text)
+        self.assertNotIn("unsupported_response_type", malformed.text)
+        # API callers keep the RFC 6749 JSON error.
+        self._activate({**ENABLED_EXTERNAL, "mcp_claude_enabled": False})
+        self.assertOAuthError(http.get("/mcp/oauth/authorize", params=params, headers={"Accept": "application/json"}), 403, "access_denied")
+
     # -- registration -------------------------------------------------------
     def test_registration_disabled_body_and_headers(self):
         http = self.client()
