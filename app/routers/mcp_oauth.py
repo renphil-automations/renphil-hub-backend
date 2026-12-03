@@ -745,6 +745,57 @@ def _consent_problem(status_code: int = status.HTTP_400_BAD_REQUEST) -> HTMLResp
     )
 
 
+def _client_off_page(client_kind: str | None, reason: str | None) -> HTMLResponse:
+    """What a person sees when their AI app may not connect (never JSON)."""
+    label = PROVIDER_LABELS.get(client_kind or "")
+    if label and reason in ("provider_disabled", "external_disabled"):
+        name = html.escape(label)
+        return _consent_html(
+            f"{label} is turned off",
+            f"<h1>{name} can't connect to RenPhil Hub right now</h1>"
+            f"<p>A Hub administrator has turned off {name} access. You can close this window.</p>"
+            "<p>If you need it, ask a Hub administrator to turn it on in Bot Management.</p>",
+            status_code=status.HTTP_403_FORBIDDEN,
+        )
+    return _consent_html(
+        "Connection not available",
+        "<h1>This app can't connect to RenPhil Hub</h1>"
+        "<p>It isn't approved to connect. You can close this window.</p>"
+        "<p>If you think this is a mistake, contact a Hub administrator.</p>",
+        status_code=status.HTTP_403_FORBIDDEN,
+    )
+
+
+def _wants_html(request: Request | None) -> bool:
+    # Browsers ask for text/html on a navigation; OAuth libraries and API
+    # clients do not, and keep receiving the RFC 6749 JSON error.
+    return request is not None and "text/html" in request.headers.get("accept", "").lower()
+
+
+def _authorize_problem_page(exc: OAuthErrorResponse) -> HTMLResponse:
+    """A readable page for an /authorize error shown in a person's browser."""
+    if exc.body.get("error") == "access_denied":
+        return _client_off_page(getattr(exc, "client_kind", None), getattr(exc, "admission_reason", None))
+    if exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
+        page = _consent_html(
+            "RenPhil Hub is temporarily unavailable",
+            "<h1>RenPhil Hub is temporarily unavailable</h1>"
+            "<p>Wait a minute, then go back to the app and connect again.</p>",
+            status_code=exc.status_code,
+        )
+    else:
+        page = _consent_html(
+            "Connection request not valid",
+            "<h1>This connection request isn't valid</h1>"
+            "<p>Go back to the app and start connecting again. "
+            "If it keeps happening, contact a Hub administrator.</p>",
+            status_code=exc.status_code,
+        )
+    if exc.headers and "Retry-After" in exc.headers:
+        page.headers["Retry-After"] = exc.headers["Retry-After"]
+    return page
+
+
 def _verified_consent(request: Request, request_id: str, issuer: str):
     """``(key, binding, pending_hash)`` when this browser started ``request_id``."""
     if not isinstance(request_id, str) or not request_id or len(request_id) > 128:
@@ -771,13 +822,27 @@ def authorize(
     code_challenge_method: Annotated[str | None, Query()] = None,
     db: Session = Depends(get_db_v2),
     resource: Annotated[list[str] | None, Query()] = None,
+    request: Request = None,  # injected by FastAPI; absent when called directly
 ):
     """Begin authorization, then reuse normal Hub Google sign-in.
 
-    Every error here is returned to the browser as an RFC 6749 JSON error and
-    never redirected: the client and its exact callback are not yet trusted
-    (§4.1.2.1), so nothing is sent to an unverified redirect URI.
+    Errors are never redirected: the client and its exact callback are not
+    yet trusted (§4.1.2.1), so nothing is sent to an unverified redirect URI.
+    A person's browser gets a readable page; other callers get the RFC 6749
+    JSON error.
     """
+    try:
+        return _authorize(
+            response_type=response_type, client_id=client_id, redirect_uri=redirect_uri, state=state,
+            code_challenge=code_challenge, code_challenge_method=code_challenge_method, db=db, resource=resource,
+        )
+    except OAuthErrorResponse as exc:
+        if _wants_html(request):
+            return _authorize_problem_page(exc)
+        raise
+
+
+def _authorize(*, response_type, client_id, redirect_uri, state, code_challenge, code_challenge_method, db, resource):
     invalid_request = "The authorization request is missing a required parameter or is malformed."
     if not response_type:
         raise _bad_request("invalid_request", invalid_request)
@@ -791,7 +856,9 @@ def authorize(
     admission = _external_admission(db, client_id)
     if not admission.allowed:
         _audit_refusal("authorize", admission.reason, client_kind=admission.client_kind or "unknown")
-        raise OAuthErrorResponse(status.HTTP_403_FORBIDDEN, "access_denied", "External MCP access is not available for this client.")
+        denied = OAuthErrorResponse(status.HTTP_403_FORBIDDEN, "access_denied", "External MCP access is not available for this client.")
+        denied.client_kind, denied.admission_reason = admission.client_kind, admission.reason
+        raise denied
     service = _oauth_service("authorize")
     try:
         request_id = service.start_authorization(db,
@@ -837,7 +904,7 @@ def consent_page(request: Request, request_id: str = Query(default=""), db: Sess
     client_id, email = pending
     decision = _external_admission(db, client_id)
     if not decision.allowed or decision.client_kind not in PROVIDER_LABELS:
-        return _consent_problem(status.HTTP_403_FORBIDDEN)
+        return _client_off_page(decision.client_kind, decision.reason)
     label = html.escape(PROVIDER_LABELS[decision.client_kind])
     action = html.escape(f"{service.issuer}/consent", quote=True)
     hidden = (
@@ -886,9 +953,10 @@ def consent_decision(
             pending = service.pending_consent(db, request_id=request_id, pending_hash=pending_hash)
             if pending is None:
                 return _consent_problem()
-            if not _external_admission(db, pending[0]).allowed:
+            admission = _external_admission(db, pending[0])
+            if not admission.allowed:
                 # Switched off since sign-in: nothing is issued.
-                return _consent_problem(status.HTTP_403_FORBIDDEN)
+                return _client_off_page(admission.client_kind, admission.reason)
             code, redirect_uri, client_state = service.approve_consent(db, request_id=request_id, pending_hash=pending_hash)
             target = _redirect_with_code(redirect_uri=redirect_uri, code=code, state=client_state, issuer=service.issuer)
     except McpOAuthError:
