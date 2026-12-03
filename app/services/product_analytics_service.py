@@ -161,6 +161,7 @@ _STATIC_SECTIONS: dict[str, frozenset[str]] = {
     # activity would be stored as a generic Hub page (/:nav_tab).
     "hub-analytics": frozenset(),
     "feedbacks": frozenset(),
+    "flow-blueprints": frozenset(),
     "admin": frozenset({"llm", "bot-management", "access-control", "roles-and-scopes", "external-resources", "hub-analytics"}),
     # `management` / `revisions` only redirect to `review` now (Thread
     # Review merge); kept so a stray visit still templates readably.

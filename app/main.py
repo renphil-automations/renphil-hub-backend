@@ -28,8 +28,10 @@ from app.routers import (
     external_resources,
     auth,
     calendar,
+    categories,
     dify,
     drive,
+    flow_blueprints,
     forms,
     knowledge,
     locks_v2,
@@ -43,6 +45,7 @@ from app.routers import (
     resource_grants,
     super_blocknote_v2,
     tabs_v2,
+    task_flows,
     task_manager,
     threads,
     view_as,
@@ -178,6 +181,9 @@ def create_app() -> FastAPI:
     app.include_router(bookmarks.router, prefix=api_prefix)
     app.include_router(forms.router, prefix=api_prefix)
     app.include_router(task_manager.router, prefix=api_prefix)
+    app.include_router(flow_blueprints.router, prefix=api_prefix)
+    app.include_router(categories.router, prefix=api_prefix)
+    app.include_router(task_flows.router, prefix=api_prefix)
     app.include_router(view_as.router, prefix=api_prefix)
 
     # ── Health check ───────────────────────────────────────────────────
