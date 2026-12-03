@@ -751,17 +751,15 @@ def _client_off_page(client_kind: str | None, reason: str | None) -> HTMLRespons
     if label and reason in ("provider_disabled", "external_disabled"):
         name = html.escape(label)
         return _consent_html(
-            f"{label} is turned off",
-            f"<h1>{name} can't connect to RenPhil Hub right now</h1>"
-            f"<p>A Hub administrator has turned off {name} access. You can close this window.</p>"
-            "<p>If you need it, ask a Hub administrator to turn it on in Bot Management.</p>",
+            f"{label} is not available",
+            f"<h1>{name} is not available</h1>"
+            "<p>Contact your Hub administrator if you need it.</p>",
             status_code=status.HTTP_403_FORBIDDEN,
         )
     return _consent_html(
-        "Connection not available",
+        "Not available",
         "<h1>This app can't connect to RenPhil Hub</h1>"
-        "<p>It isn't approved to connect. You can close this window.</p>"
-        "<p>If you think this is a mistake, contact a Hub administrator.</p>",
+        "<p>Contact your Hub administrator if you need it.</p>",
         status_code=status.HTTP_403_FORBIDDEN,
     )
 
@@ -780,15 +778,14 @@ def _authorize_problem_page(exc: OAuthErrorResponse) -> HTMLResponse:
         page = _consent_html(
             "RenPhil Hub is temporarily unavailable",
             "<h1>RenPhil Hub is temporarily unavailable</h1>"
-            "<p>Wait a minute, then go back to the app and connect again.</p>",
+            "<p>Please try again in a minute.</p>",
             status_code=exc.status_code,
         )
     else:
         page = _consent_html(
             "Connection request not valid",
-            "<h1>This connection request isn't valid</h1>"
-            "<p>Go back to the app and start connecting again. "
-            "If it keeps happening, contact a Hub administrator.</p>",
+            "<h1>Something went wrong</h1>"
+            "<p>Go back to the app and try connecting again.</p>",
             status_code=exc.status_code,
         )
     if exc.headers and "Retry-After" in exc.headers:

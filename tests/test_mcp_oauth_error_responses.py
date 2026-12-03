@@ -193,8 +193,8 @@ class OAuthErrorShapeTests(_Base):
         params = self.authorize_params()
         browser = {"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"}
         for settings, heading in (
-            ({**ENABLED_EXTERNAL, "mcp_claude_enabled": False}, "Claude can&#x27;t connect to RenPhil Hub right now"),
-            ({**ENABLED_EXTERNAL, "mcp_external_connections_enabled": False}, "Claude can&#x27;t connect to RenPhil Hub right now"),
+            ({**ENABLED_EXTERNAL, "mcp_claude_enabled": False}, "Claude is not available"),
+            ({**ENABLED_EXTERNAL, "mcp_external_connections_enabled": False}, "Claude is not available"),
         ):
             with self.subTest(settings=settings):
                 self._activate(settings)
@@ -202,7 +202,8 @@ class OAuthErrorShapeTests(_Base):
                 self.assertEqual(response.status_code, 403)
                 self.assertTrue(response.headers["content-type"].startswith("text/html"))
                 self.assertNotIn("location", response.headers)
-                self.assertIn("Bot Management", response.text)
+                self.assertIn("Contact your Hub administrator", response.text)
+                self.assertNotIn("Bot Management", response.text)
                 self.assertIn(heading.replace("&#x27;", "'"), response.text.replace("&#x27;", "'"))
                 self.assertNotIn("access_denied", response.text)
                 self.assertNotIn("provider_disabled", response.text)
@@ -213,7 +214,7 @@ class OAuthErrorShapeTests(_Base):
         self.assertNotIn("someone-else", unknown.text)
         malformed = http.get("/mcp/oauth/authorize", params={**params, "response_type": "token"}, headers=browser)
         self.assertEqual(malformed.status_code, 400)
-        self.assertIn("connection request isn", malformed.text)
+        self.assertIn("Something went wrong", malformed.text)
         self.assertNotIn("unsupported_response_type", malformed.text)
         # API callers keep the RFC 6749 JSON error.
         self._activate({**ENABLED_EXTERNAL, "mcp_claude_enabled": False})
