@@ -437,6 +437,7 @@ _CONFIG_FIELDS = (
     "MCP_OAUTH_REFRESH_FAMILY_MAX_SECONDS", "MCP_OAUTH_REFRESH_TOKENS_ENABLED", "MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED",
     "MCP_OAUTH_BEARER_PROVIDERS", "MCP_OAUTH_PROVIDER_SOURCE_CIDRS_JSON", "MCP_OAUTH_SINGLE_FAMILY_PROVIDERS",
     "MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON", "MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON", "TRUSTED_PROXY_CIDRS",
+    "MCP_OAUTH_CONSENT_REQUIRED",
 )
 
 
@@ -461,9 +462,9 @@ def consent_off_outside_loopback(settings: Any) -> bool:
 
     Without the consent page the authorization request is not bound to the
     browser that signs in, which reopens authorization-request forgery (a
-    victim completing an attacker's request). Hub logs an ERROR at start-up.
-    It is not a fail-closed configuration error because the OAuth test suite
-    drives the code flow without consent on a public test issuer.
+    victim completing an attacker's request). It is a configuration error:
+    MCP OAuth fails closed (every MCP OAuth endpoint answers 503) until
+    consent is turned back on or the issuer is a local one.
     """
     return getattr(settings, "MCP_OAUTH_ENABLED", False) is True and getattr(
         settings, "MCP_OAUTH_CONSENT_REQUIRED", True
@@ -515,6 +516,8 @@ def _oauth_core_problems(settings: Any) -> list[str]:
             problems.append("MCP_OAUTH_CLIENTS_JSON")
     if trusted_proxy_cidrs_problem(getattr(settings, "TRUSTED_PROXY_CIDRS", "") or "") is not None:
         problems.append("TRUSTED_PROXY_CIDRS")
+    if consent_off_outside_loopback(settings):
+        problems.append("MCP_OAUTH_CONSENT_REQUIRED")
     return problems
 
 
@@ -615,8 +618,9 @@ def log_startup_configuration(settings: Any) -> None:
             )
         if consent_off_outside_loopback(settings):
             config_logger.error(
-                "MCP_OAUTH_CONSENT_REQUIRED=false on a non-local issuer: the authorization request is not bound to "
-                "the browser that signs in (authorization-request forgery). Use it for local development only."
+                "MCP_OAUTH_CONSENT_REQUIRED=false on a non-local issuer: the authorization request would not be bound "
+                "to the browser that signs in (authorization-request forgery), so MCP OAuth is refused until consent "
+                "is turned back on. Turn consent off for local development only."
             )
         if (
             getattr(settings, "MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED", None) is False
@@ -824,13 +828,6 @@ def audit_fingerprint_changed(*, family_id: str, subject: object, client_id: str
         pass
 
 
-def notify_user_of_anomaly(*, provider: str, subject_digest: str, family_digest: str) -> None:
-    """TODO(mcp-anomaly-notify): tell the user (and/or admins) that a
-    connector session was revoked for unusual volume. Deliberately a no-op:
-    no email or message is sent until a channel and wording are approved."""
-    return None
-
-
 __all__ = [
     "INVALID",
     "MAX_BEARER_ACCESS_TOKEN_TTL_SECONDS",
@@ -856,7 +853,6 @@ __all__ = [
     "is_valid_sid",
     "log_startup_configuration",
     "network_label",
-    "notify_user_of_anomaly",
     "parse_anomaly_limits",
     "parse_provider_set",
     "parse_provider_source_cidrs",

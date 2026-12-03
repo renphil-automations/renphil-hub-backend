@@ -27,7 +27,7 @@ class KillSwitchWithAgentDownTests(_Base):
     def _save(self, *, model: str = HAIKU, **fields):
         fields.setdefault("expected_version_id", bot_management._active_version(self.db).id)
         request = bot_management.UpdateBotSettingsRequest(active_model_key=model, **fields)
-        http_request = SimpleNamespace(headers={"Authorization": "Bearer admin-session"})
+        http_request = SimpleNamespace(headers={"Authorization": "Bearer admin-session"}, query_params={})
         return bot_management.update_settings(request, http_request, current_user=ADMIN, db=self.db)
 
     def _enable_external_access(self):

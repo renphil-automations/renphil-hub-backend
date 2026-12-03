@@ -1012,6 +1012,7 @@ def update_settings(
     current_user: UserInfo = Depends(require_bot_management_admin),
     db: Session = Depends(get_db_v2),
 ):
+    _refuse_view_as(http_request, "change bot settings")
     active_model_key = request.active_model_key.strip().lower()
     if not active_model_key:
         raise HTTPException(status_code=422, detail="active_model_key is required")
@@ -1075,9 +1076,11 @@ def update_settings(
 
 @router.post("/settings/reset")
 def reset_settings(
+    http_request: Request,
     current_user: UserInfo = Depends(require_bot_management_admin),
     db: Session = Depends(get_db_v2),
 ):
+    _refuse_view_as(http_request, "reset bot settings")
     defaults = _normalized_settings(_default_version(db).settings)
     _refuse_if_edited_by_another_admin(
         current_user, before=_normalized_settings(_active_version(db).settings), after=defaults,
@@ -1147,8 +1150,10 @@ def get_settings_lock(current_user: UserInfo = Depends(require_bot_management_ad
 
 
 @router.post("/settings/lock")
-def acquire_settings_lock(current_user: UserInfo = Depends(require_bot_management_admin)):
-    """Take (or refresh while editing) the settings edit lock."""
+def acquire_settings_lock(http_request: Request, current_user: UserInfo = Depends(require_bot_management_admin)):
+    """Take (or refresh while editing) the settings edit lock. Refused under
+    View As, which is view-only (releasing the lock stays allowed)."""
+    _refuse_view_as(http_request, "edit bot settings")
     granted, holder = edit_lock.acquire(current_user)
     if not granted and holder is not None:
         raise HTTPException(
@@ -1288,8 +1293,7 @@ def revoke_mcp_user_sessions(
     is enabled. Returns ``{"revoked": <families newly revoked>}``.
     """
     headers = {"Cache-Control": "no-store", "Vary": "Authorization"}
-    if any(request.query_params.get(key) for key in ("view_as", "view_as_from", "view_as_role", "view_as_scope", "anonymous")):
-        raise HTTPException(403, "Exit View As to revoke MCP sessions.", headers=headers)
+    _refuse_view_as(request, "revoke MCP sessions")
     response.headers.update(headers)
     if user_id < 1:
         raise HTTPException(422, "Invalid user id.")
@@ -1321,7 +1325,8 @@ _SESSIONS_TIMEZONE = "Asia/Beirut"
 
 
 def _refuse_view_as(request: Request, action: str) -> None:
-    """Same rule as revoke-sessions: any View As parameter is a 403."""
+    """View As is view-only: any View As parameter on a write (settings save,
+    reset, edit lock, session revoke) or on the sessions list is a 403."""
     if any(request.query_params.get(key) for key in _VIEW_AS_PARAMS):
         raise HTTPException(403, f"Exit View As to {action}.", headers=_NO_STORE)
 

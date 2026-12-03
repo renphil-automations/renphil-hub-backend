@@ -493,9 +493,13 @@ class LiveSessionTests(unittest.TestCase):
         sid = self._family()
         other = self._family()
         self.assertEqual([self.call(sid=sid).status_code for _ in range(3)], [200, 200, 200])
-        with patch.object(hardening, "notify_user_of_anomaly") as notify, self.assertLogs(AUDIT_LOGGER, level="WARNING") as logs:
+        from app.routers import agent_access
+
+        with patch.object(agent_access, "notify_session_ended_for_anomaly", return_value=1) as notify,                 self.assertLogs(AUDIT_LOGGER, level="WARNING") as logs:
             self.assertEqual(self.call(sid=sid).status_code, 403)
         notify.assert_called_once()
+        self.assertEqual(notify.call_args.kwargs["provider"], "claude")
+        self.assertEqual(notify.call_args.kwargs["limit"], 3)
         joined = "\n".join(logs.output)
         self.assertIn("category=anomaly", joined)
         self.assertIn("event=family_revoked reason=anomaly", joined)
@@ -506,6 +510,12 @@ class LiveSessionTests(unittest.TestCase):
         self.assertIsNone(revoked[other])  # only the offending session
         keys = [key for keys, _ in self.redis.calls for key in keys]
         self.assertTrue(all(":mcp-daily:claude:" in key for key in keys))
+        # Counted per Asia/Beirut day, like the MCP server's quota (3 Dec follow-up).
+        from datetime import datetime, timezone
+        from zoneinfo import ZoneInfo
+
+        beirut_today = datetime.now(timezone.utc).astimezone(ZoneInfo("Asia/Beirut")).strftime("%Y%m%d")
+        self.assertTrue(all(key.endswith(":" + beirut_today) for key in keys), keys)
         self.assertFalse(any(refresh_tests.USER_EMAIL in key for key in keys))
 
     def test_anomaly_store_outage_fails_closed(self):

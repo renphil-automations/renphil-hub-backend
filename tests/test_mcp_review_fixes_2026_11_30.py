@@ -46,12 +46,12 @@ class EditLockNeverBlocksNarrowingTests(_Base):
                        patch.dict(os.environ, {"AGENT_API_URL": "https://agent.internal.example"})):
             target.start()
             self.addCleanup(target.stop)
-        bot_management.acquire_settings_lock(current_user=ADMIN)
+        bot_management.acquire_settings_lock(SimpleNamespace(query_params={}), current_user=ADMIN)
 
     def _save(self, user, **fields):
         fields.setdefault("expected_version_id", bot_management._active_version(self.db).id)
         request = bot_management.UpdateBotSettingsRequest(active_model_key=HAIKU, **fields)
-        http_request = SimpleNamespace(headers={"Authorization": "Bearer admin-session"})
+        http_request = SimpleNamespace(headers={"Authorization": "Bearer admin-session"}, query_params={})
         return bot_management.update_settings(request, http_request, current_user=user, db=self.db)
 
     def test_another_admin_can_switch_access_off_while_the_form_is_locked(self):
@@ -120,7 +120,7 @@ class ProbeBeforeRowLockTests(_Base):
                 active_model_key=HAIKU, hub_ai_tool_mode="mcp",
                 expected_version_id=bot_management._active_version(self.db).id,
             )
-            bot_management.update_settings(request, SimpleNamespace(headers={}), current_user=ADMIN, db=self.db)
+            bot_management.update_settings(request, SimpleNamespace(headers={}, query_params={}), current_user=ADMIN, db=self.db)
         self.assertEqual(order[0], "probe")
         self.assertIn("lock", order)
 
@@ -369,16 +369,32 @@ class StoreRetryTests(unittest.TestCase):
 
 
 class ConsentRequiredTests(unittest.TestCase):
+    REAL_CONSENT_CHECK = True  # see tests/conftest.py
+
     def test_turning_consent_off_outside_loopback_logs_an_error_at_start_up(self):
         from app.services import mcp_oauth_hardening as hardening
 
         with self.assertLogs(hardening.config_logger, level="ERROR") as logs:
             hardening.log_startup_configuration(mcp_settings(MCP_OAUTH_CONSENT_REQUIRED=False))
         self.assertIn("MCP_OAUTH_CONSENT_REQUIRED=false on a non-local issuer", " ".join(logs.output))
+        self.assertIn("MCP OAuth is refused until consent is turned back on", " ".join(logs.output))
         self.assertFalse(hardening.consent_off_outside_loopback(mcp_settings(
             MCP_OAUTH_CONSENT_REQUIRED=False, MCP_OAUTH_ISSUER="http://127.0.0.1:8000/mcp/oauth",
         )))
         self.assertFalse(hardening.consent_off_outside_loopback(mcp_settings(MCP_OAUTH_CONSENT_REQUIRED=True)))
+
+    def test_consent_off_outside_loopback_fails_closed(self):
+        """Follow-up of 3 Dec: it used to log an ERROR and keep serving."""
+        from app.services import mcp_oauth_hardening as hardening
+
+        self.assertIn("MCP_OAUTH_CONSENT_REQUIRED", hardening.configuration_errors(mcp_settings(MCP_OAUTH_CONSENT_REQUIRED=False)))
+        for allowed in (
+            mcp_settings(MCP_OAUTH_CONSENT_REQUIRED=True),
+            mcp_settings(MCP_OAUTH_CONSENT_REQUIRED=False, MCP_OAUTH_ISSUER="http://localhost:8000/mcp/oauth"),
+            mcp_settings(MCP_OAUTH_CONSENT_REQUIRED=False, MCP_OAUTH_ENABLED=False),
+        ):
+            with self.subTest(issuer=allowed.MCP_OAUTH_ISSUER, enabled=allowed.MCP_OAUTH_ENABLED):
+                self.assertNotIn("MCP_OAUTH_CONSENT_REQUIRED", hardening.configuration_errors(allowed))
 
 
 if __name__ == "__main__":

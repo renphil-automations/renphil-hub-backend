@@ -307,6 +307,28 @@ class ConfigurationFailClosedTests(_AclHarness):
 # ── 4: Hub OAuth refusals are audited ─────────────────────────────────────
 
 
+class ConsentOffFailsClosedTests(_AclHarness):
+    """Follow-up of 3 Dec: consent off on a public issuer used to log an
+    ERROR and keep serving; now every MCP OAuth endpoint answers 503."""
+
+    REAL_CONSENT_CHECK = True  # see tests/conftest.py
+
+    def test_consent_off_on_a_public_issuer_refuses_every_mcp_oauth_endpoint(self):
+        self.configure(MCP_OAUTH_CONSENT_REQUIRED=False)
+        http = self.client()
+        for method, path in (("get", "/mcp/oauth/jwks.json"), ("get", "/.well-known/oauth-authorization-server"),
+                             ("post", "/mcp/oauth/token"), ("post", "/mcp/oauth/revoke")):
+            with self.subTest(path=path):
+                response = getattr(http, method)(path)
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(response.json()["error"], "temporarily_unavailable")
+        self.assertEqual(http.get("/mcp/oauth/authorize", params=self.authorize_params()).status_code, 503)
+
+    def test_consent_on_serves_normally(self):
+        self.configure(MCP_OAUTH_CONSENT_REQUIRED=True)
+        self.assertEqual(self.client().get("/mcp/oauth/jwks.json").status_code, 200)
+
+
 class OAuthRefusalAuditTests(_Base):
     def _logs(self, call):
         with self.assertLogs(AUDIT, level="WARNING") as logs:

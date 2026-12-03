@@ -16,7 +16,7 @@ The full documentation set lives in the MCP server repository
 | `docs/DEPLOYMENT_RUNBOOK.md` | deployment phases, database scripts, emergency stops |
 | `docs/DETECTION_AND_RESPONSE.md` | every log event and what to do about it |
 | `docs/SECURITY_FINDINGS.md` | every review and red-team finding |
-| `docs/TEST_CATALOGUE.md` | every test, including this repository's 430 MCP-related tests |
+| `docs/TEST_CATALOGUE.md` | every test, including this repository's MCP-related tests |
 
 This page maps those rules to this repository. The setting reference is the
 "MCP OAuth (standalone RenPhil MCP)" section of `README.md` and `.env.example`.
@@ -35,6 +35,7 @@ This page maps those rules to this repository. The setting reference is the
 | `POST /mcp/oauth/register` | Always refused: no dynamic registration |
 | `POST /mcp/oauth/agent-token` | Delegated token for the Hub Agent |
 | `GET /data/agent/access/verified-granted-nodes` | Live check on every tool call: admission, tool switch, live session (`X-RenPhil-MCP-Sid`), abuse trip-wire, current permissions |
+| `PUT /v2/bot-management/settings`, `POST .../settings/reset`, `POST .../settings/lock` | Save, reset, take the edit lock (admin). Any View As parameter is 403 "Exit View As to ...". While another admin holds the lock, a save that only switches access off is still accepted |
 | `GET /v2/bot-management/mcp/sessions` | Connected AI sessions (admin) |
 | `POST /v2/bot-management/mcp/sessions/{session_id}/revoke` | Revoke one session (admin) |
 | `POST /v2/bot-management/mcp/users/{user_id}/revoke-sessions` | Revoke a person's sessions, one client or all (admin) |
@@ -49,7 +50,8 @@ This page maps those rules to this repository. The setting reference is the
 | `app/services/mcp_access_policy.py` | Admission (`admit_client`), readiness, tool switches, Bot Management MCP defaults |
 | `app/services/mcp_oauth_rate_limit.py` | OAuth rate limits and the trusted-proxy client address |
 | `app/services/mcp_oauth_keys.py` | Signing key validation and rotation |
-| `app/routers/agent_access.py` | Live permission endpoint for the Agent, live session check, abuse trip-wire |
+| `app/routers/agent_access.py` | Live permission endpoint for the Agent, live session check, abuse trip-wire (Asia/Beirut day) |
+| `app/services/mcp_anomaly_notifications.py` | Bell notifications when the abuse trip-wire ends a session: the person and every Hub Admin, once per person, app and day |
 | `app/routers/bot_management.py` | Bot Management settings (versioned saves, edit lock), sessions list and revoke |
 | `scripts/sql/mcp_oauth_create.sql`, `mcp_telemetry_actor_kind.sql`, `mcp_oauth_session_fingerprint.sql` | Additive, idempotent database scripts, applied in that order before MCP OAuth is switched on |
 | `scripts/hash_mcp_client_secret.py` | Hash a confidential client's secret for `MCP_OAUTH_CLIENTS_JSON` |
@@ -71,7 +73,9 @@ Their code defaults are off, so set them explicitly:
   each provider on the restricted bearer profile.
 
 Keep `MCP_OAUTH_CONSENT_REQUIRED` at its default (`true`). Turning it off on a
-public issuer only logs an ERROR; it does not stop start-up.
+public issuer is a configuration error: Hub logs an ERROR and every MCP OAuth
+endpoint answers 503 until consent is back on (only a local `http://localhost`
+issuer may run without it).
 
 ## Tests
 
@@ -82,4 +86,8 @@ The MCP-related files are `tests/test_mcp_*.py`, `test_bot_management_mcp.py`,
 `test_auth_callback_mcp_continuation.py`, `test_auth_login_redirects.py`,
 `test_trusted_proxy_forwarded_for.py`, `test_settings_cache.py`,
 `test_bot_runtime_status_auth.py` and `test_airtable_personal_context_viewer.py`:
-430 tests, all passing on 3 Dec 2026.
+441 tests, all passing on 3 Dec 2026 (430 at the release, plus the follow-ups:
+`test_mcp_anomaly_notifications.py`, the View As tests in
+`test_bot_settings_edit_lock.py` and the consent tests). `tests/conftest.py`
+lifts the consent check for tests that drive the code flow directly on the
+public test issuer; a test class sets `REAL_CONSENT_CHECK = True` to test it.

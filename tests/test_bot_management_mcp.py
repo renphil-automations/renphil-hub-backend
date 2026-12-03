@@ -78,7 +78,7 @@ class BotManagementMcpSettingsTests(_Base):
 
     def _update(self, **fields):
         request = self._request(**fields)
-        http_request = SimpleNamespace(headers={"Authorization": "Bearer admin-session"})
+        http_request = SimpleNamespace(headers={"Authorization": "Bearer admin-session"}, query_params={})
         with patch.object(bot_management, "_validate_active_model_key", return_value=None):
             return bot_management.update_settings(request, http_request, current_user=ADMIN, db=self.db)
 
@@ -129,7 +129,7 @@ class BotManagementMcpSettingsTests(_Base):
 
     def test_reset_still_creates_a_new_active_version(self):
         before = bot_management._active_version(self.db).version
-        reset = bot_management.reset_settings(current_user=ADMIN, db=self.db)["active"]
+        reset = bot_management.reset_settings(SimpleNamespace(query_params={}), current_user=ADMIN, db=self.db)["active"]
         self.assertEqual(reset["version"], before + 1)
         self.assertFalse(reset["settings"]["mcp_external_connections_enabled"])
 

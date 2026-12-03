@@ -89,7 +89,7 @@ class EditLockServiceTests(_Base):
             self.assertIsNone(edit_lock.held_by_other(ADMIN))
 
 
-class EditLockRouteTests(_Base):
+class _EditLockRouteBase(_Base):
     def setUp(self) -> None:
         super().setUp()
         self.store = FakeStore()
@@ -102,32 +102,34 @@ class EditLockRouteTests(_Base):
     def _save(self, user, **fields):
         fields.setdefault("expected_version_id", bot_management._active_version(self.db).id)
         request = bot_management.UpdateBotSettingsRequest(active_model_key=HAIKU, **fields)
-        http_request = SimpleNamespace(headers={"Authorization": "Bearer admin-session"})
+        http_request = SimpleNamespace(headers={"Authorization": "Bearer admin-session"}, query_params={})
         return bot_management.update_settings(request, http_request, current_user=user, db=self.db)
 
+
+class EditLockRouteTests(_EditLockRouteBase):
     def test_save_by_another_admin_is_refused_while_locked(self):
-        bot_management.acquire_settings_lock(current_user=ADMIN)
+        bot_management.acquire_settings_lock(SimpleNamespace(query_params={}), current_user=ADMIN)
         with self.assertRaises(HTTPException) as caught:
             self._save(OTHER, answer_cache_enabled=False)
         self.assertEqual(caught.exception.status_code, 423)
         self.assertIn("Admin", caught.exception.detail)
 
     def test_reset_by_another_admin_is_refused_while_locked(self):
-        bot_management.acquire_settings_lock(current_user=ADMIN)
+        bot_management.acquire_settings_lock(SimpleNamespace(query_params={}), current_user=ADMIN)
         with self.assertRaises(HTTPException) as caught:
-            bot_management.reset_settings(current_user=OTHER, db=self.db)
+            bot_management.reset_settings(SimpleNamespace(query_params={}), current_user=OTHER, db=self.db)
         self.assertEqual(caught.exception.status_code, 423)
 
     def test_holder_saves_and_the_lock_is_released(self):
-        bot_management.acquire_settings_lock(current_user=ADMIN)
+        bot_management.acquire_settings_lock(SimpleNamespace(query_params={}), current_user=ADMIN)
         self._save(ADMIN, answer_cache_enabled=False)
         self.assertIsNone(edit_lock.current())
         self.assertIsNone(bot_management.get_settings_lock(current_user=OTHER)["edit_lock"])
 
     def test_acquire_by_another_admin_returns_409_with_the_editor(self):
-        bot_management.acquire_settings_lock(current_user=ADMIN)
+        bot_management.acquire_settings_lock(SimpleNamespace(query_params={}), current_user=ADMIN)
         with self.assertRaises(HTTPException) as caught:
-            bot_management.acquire_settings_lock(current_user=OTHER)
+            bot_management.acquire_settings_lock(SimpleNamespace(query_params={}), current_user=OTHER)
         self.assertEqual(caught.exception.status_code, 409)
         status = bot_management.get_settings_lock(current_user=OTHER)["edit_lock"]
         self.assertEqual((status["name"], status["held_by_me"]), ("Admin", False))
@@ -135,3 +137,46 @@ class EditLockRouteTests(_Base):
     def test_unlocked_saves_still_work(self):
         saved = self._save(OTHER, answer_cache_enabled=False)["active"]["settings"]
         self.assertFalse(saved["answer_cache_enabled"])
+
+class ViewAsIsViewOnlyTests(_EditLockRouteBase):
+    """Follow-up of 3 Dec: the page disabled every control under View As, but
+    the backend accepted a save, a reset or an edit lock sent with View As
+    parameters. Each is now a 403, and nothing changes."""
+
+    VIEW_AS_QUERIES = (
+        {"view_as": "program_member:program_a"},
+        {"view_as_from": "someone@renphil.org"},
+        {"view_as_role": "program_lead"},
+        {"view_as_scope": "program_a"},
+        {"anonymous": "true"},
+    )
+
+    def test_save_under_view_as_is_refused_and_nothing_is_saved(self):
+        before = bot_management._active_version(self.db).id
+        for query in self.VIEW_AS_QUERIES:
+            with self.subTest(query=query), self.assertRaises(HTTPException) as raised:
+                request = bot_management.UpdateBotSettingsRequest(
+                    active_model_key=HAIKU, expected_version_id=before, answer_cache_enabled=False,
+                )
+                http_request = SimpleNamespace(headers={"Authorization": "Bearer admin-session"}, query_params=query)
+                bot_management.update_settings(request, http_request, current_user=ADMIN, db=self.db)
+            self.assertEqual(raised.exception.status_code, 403)
+            self.assertEqual(raised.exception.detail, "Exit View As to change bot settings.")
+        self.assertEqual(bot_management._active_version(self.db).id, before)
+
+    def test_reset_and_edit_lock_under_view_as_are_refused(self):
+        before = bot_management._active_version(self.db).id
+        view_as = SimpleNamespace(query_params={"view_as": "program_member:program_a"})
+        with self.assertRaises(HTTPException) as reset:
+            bot_management.reset_settings(view_as, current_user=ADMIN, db=self.db)
+        self.assertEqual((reset.exception.status_code, reset.exception.detail), (403, "Exit View As to reset bot settings."))
+        with self.assertRaises(HTTPException) as lock:
+            bot_management.acquire_settings_lock(view_as, current_user=ADMIN)
+        self.assertEqual((lock.exception.status_code, lock.exception.detail), (403, "Exit View As to edit bot settings."))
+        self.assertIsNone(edit_lock.current())
+        self.assertEqual(bot_management._active_version(self.db).id, before)
+
+    def test_blank_view_as_parameters_do_not_count(self):
+        saved = self._save(ADMIN, answer_cache_enabled=False)["active"]["settings"]
+        self.assertFalse(saved["answer_cache_enabled"])
+        bot_management.acquire_settings_lock(SimpleNamespace(query_params={"view_as": ""}), current_user=ADMIN)
