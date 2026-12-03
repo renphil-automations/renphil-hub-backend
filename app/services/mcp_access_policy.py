@@ -15,11 +15,10 @@ decision is applied at OAuth ``/authorize`` and ``/token`` and again on every
 MCP capability call (``/data/agent/access/verified-granted-nodes``), so a
 toggle change takes effect on the next tool call.
 
-Readiness is reported separately and never grants access by itself:
-``disabled`` -> ``needs_client_mapping`` -> ``blocked_pending_dpop_verification``
--> ``ready_for_staging_qa`` -> ``operational``. DPoP is enforced for every
-external call regardless of readiness; the readiness label records what staging
-and deployment QA have proven.
+Readiness is reported separately and never grants access by itself. It
+mirrors the admission rules: ``disabled`` (the master or provider switch is
+off), ``needs_client_mapping`` (switched on, but no approved client with exact
+callbacks is configured, so nothing is admitted) or ``enabled``.
 """
 
 from __future__ import annotations
@@ -56,30 +55,27 @@ EXTERNAL_TOOL_LABELS = {
 HUB_AGENT_CLIENT_KIND = "hub_agent"
 CLIENT_KIND_CLAIM = "renphil_client_kind"
 
-VerificationState = Literal["unverified", "dpop_staging_verified", "deployment_verified"]
-VERIFICATION_STATES: tuple[str, ...] = ("unverified", "dpop_staging_verified", "deployment_verified")
-ReadinessState = Literal[
-    "disabled",
-    "needs_client_mapping",
-    "blocked_pending_dpop_verification",
-    "ready_for_staging_qa",
-    "operational",
-]
+ReadinessState = Literal["disabled", "needs_client_mapping", "enabled"]
 READINESS_LABELS = {
     "disabled": "Disabled",
     "needs_client_mapping": "Needs approved client mapping",
-    "blocked_pending_dpop_verification": "Blocked pending DPoP-compatible staging verification",
-    "ready_for_staging_qa": "Ready for staging QA",
-    "operational": "Operational",
+    "enabled": "Enabled",
 }
 
-# Persisted Bot Management defaults. External providers default to disabled and
-# unverified; the Hub Agent defaults to the existing local tool path.
+# Per-provider "verification" labels were removed on 2026-12-03: they never
+# affected access and their readiness badge claimed "Blocked" for providers
+# that were in fact admitted. Stored configuration versions may still hold
+# them; they are dropped when settings are loaded.
+RETIRED_MCP_SETTING_KEYS: tuple[str, ...] = tuple(
+    f"mcp_{provider}_verification" for provider in EXTERNAL_PROVIDERS
+)
+
+# Persisted Bot Management defaults. External providers default to disabled;
+# the Hub Agent defaults to the existing local tool path.
 DEFAULT_MCP_SETTINGS: dict[str, Any] = {
     "hub_ai_tool_mode": "local",
     "mcp_external_connections_enabled": False,
     **{f"mcp_{provider}_enabled": False for provider in EXTERNAL_PROVIDERS},
-    **{f"mcp_{provider}_verification": "unverified" for provider in EXTERNAL_PROVIDERS},
     "mcp_external_tools_disabled": (),
 }
 
@@ -218,8 +214,6 @@ def normalized_mcp_settings(active: dict | None) -> dict[str, Any]:
     if values["hub_ai_tool_mode"] not in ("mcp", "local"):
         values["hub_ai_tool_mode"] = "local"
     for provider in EXTERNAL_PROVIDERS:
-        if values[f"mcp_{provider}_verification"] not in VERIFICATION_STATES:
-            values[f"mcp_{provider}_verification"] = "unverified"
         values[f"mcp_{provider}_enabled"] = values[f"mcp_{provider}_enabled"] is True
     values["mcp_external_connections_enabled"] = values["mcp_external_connections_enabled"] is True
     values["mcp_external_tools_disabled"] = normalized_disabled_tools(values["mcp_external_tools_disabled"])
@@ -293,23 +287,17 @@ def provider_readiness(*, active_settings: dict | None, approved: ApprovedClient
     for provider in EXTERNAL_PROVIDERS:
         enabled = values["mcp_external_connections_enabled"] and values[f"mcp_{provider}_enabled"]
         mapped = approved.mapped(provider)
-        verification = values[f"mcp_{provider}_verification"]
         if not enabled:
             state: str = "disabled"
         elif not mapped:
             state = "needs_client_mapping"
-        elif verification == "deployment_verified":
-            state = "operational"
-        elif verification == "dpop_staging_verified":
-            state = "ready_for_staging_qa"
         else:
-            state = "blocked_pending_dpop_verification"
+            state = "enabled"
         rows.append({
             "provider": provider,
             "label": PROVIDER_LABELS[provider],
             "enabled": values[f"mcp_{provider}_enabled"],
             "client_mapping_configured": mapped,
-            "verification": verification,
             "readiness": state,
             "readiness_label": READINESS_LABELS[state],
         })
@@ -328,7 +316,7 @@ __all__ = [
     "HUB_AGENT_CLIENT_KIND",
     "McpClientConfigurationError",
     "READINESS_LABELS",
-    "VERIFICATION_STATES",
+    "RETIRED_MCP_SETTING_KEYS",
     "admit_client",
     "bearer_providers",
     "is_wellformed_client_id",

@@ -151,9 +151,6 @@ from app.services.mcp_access_policy import DEFAULT_MCP_SETTINGS as _DEFAULT_MCP_
 
 DEFAULT_SETTINGS.update(_DEFAULT_MCP_SETTINGS)
 
-_VerificationState = Literal["unverified", "dpop_staging_verified", "deployment_verified"]
-
-
 class UpdateBotSettingsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -168,9 +165,6 @@ class UpdateBotSettingsRequest(BaseModel):
     mcp_claude_enabled: bool | None = None
     mcp_chatgpt_enabled: bool | None = None
     mcp_gemini_enabled: bool | None = None
-    mcp_claude_verification: _VerificationState | None = None
-    mcp_chatgpt_verification: _VerificationState | None = None
-    mcp_gemini_verification: _VerificationState | None = None
     # Data tools switched off for every external AI client (Claude, ChatGPT,
     # Gemini). Replaces the stored list when given; the Hub Agent is unaffected.
     mcp_external_tools_disabled: list[str] | None = Field(default=None, max_length=32)
@@ -654,9 +648,13 @@ def _version_payload(version: BotConfigurationVersionV2) -> dict:
 
 def _normalized_settings(settings: object) -> dict:
     """Supply safe defaults for configuration versions created before new fields."""
+    from app.services.mcp_access_policy import RETIRED_MCP_SETTING_KEYS
+
     normalized = dict(DEFAULT_SETTINGS)
     if isinstance(settings, dict):
         normalized.update(settings)
+    for key in RETIRED_MCP_SETTING_KEYS:
+        normalized.pop(key, None)
     return normalized
 
 
@@ -978,25 +976,15 @@ def _apply_mcp_settings(request: "UpdateBotSettingsRequest", settings: dict) -> 
         settings["mcp_external_tools_disabled"] = list(normalized_disabled_tools(request.mcp_external_tools_disabled))
     for provider in EXTERNAL_PROVIDERS:
         enabled = getattr(request, f"mcp_{provider}_enabled")
-        verification = getattr(request, f"mcp_{provider}_verification")
-        needs_mapping = bool(enabled) and settings.get(f"mcp_{provider}_enabled") is not True
-        needs_mapping = needs_mapping or (verification not in (None, "unverified") and verification != settings.get(f"mcp_{provider}_verification"))
-        if needs_mapping:
+        if enabled and settings.get(f"mcp_{provider}_enabled") is not True:
             approved = approved or load_approved_clients(get_app_settings())
             if not approved.mapped(provider):
                 raise HTTPException(
                     status_code=409,
-                    detail=f"{PROVIDER_LABELS[provider]} needs an approved client mapping before it can be enabled or verified.",
+                    detail=f"{PROVIDER_LABELS[provider]} needs an approved client mapping before it can be enabled.",
                 )
-        if verification == "deployment_verified" and settings.get(f"mcp_{provider}_verification") not in ("dpop_staging_verified", "deployment_verified"):
-            raise HTTPException(
-                status_code=409,
-                detail=f"{PROVIDER_LABELS[provider]} must pass DPoP-compatible staging verification before it can be marked operational.",
-            )
         if enabled is not None:
             settings[f"mcp_{provider}_enabled"] = enabled
-        if verification is not None:
-            settings[f"mcp_{provider}_verification"] = verification
     if request.hub_ai_tool_mode is not None:
         # Switching to MCP needs the Agent's MCP probe; update_settings runs it
         # before taking the configuration row lock.

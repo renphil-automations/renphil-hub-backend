@@ -81,11 +81,13 @@ Hub is the OAuth issuer for the standalone RenPhil MCP. Only four callers are
 ever admitted: the Hub Agent (`MCP_OAUTH_AGENT_CLIENT_ID`, delegated tokens via
 the service-authenticated `/mcp/oauth/agent-token`) and exactly one approved
 client each for Claude, ChatGPT and Gemini (`MCP_OAUTH_CLIENTS_JSON` +
-`MCP_OAUTH_CLIENT_PROVIDERS_JSON`). External clients must present a DPoP proof
-at `/mcp/oauth/token`; dynamic client registration is disabled. Bot Management
-(All Scopes admins) controls the master external toggle, each provider toggle
-and its verification state, and the Hub Agent tool mode; admission is
-re-checked on every MCP capability call. See `app/services/mcp_access_policy.py`.
+`MCP_OAUTH_CLIENT_PROVIDERS_JSON`). External clients present a DPoP proof at
+`/mcp/oauth/token`, except providers listed in `MCP_OAUTH_BEARER_PROVIDERS`
+(the restricted bearer profile: short tokens, provider source ranges, rotating
+refresh tokens); dynamic client registration is disabled. Bot Management
+(All Scopes admins) controls the master external toggle, each provider toggle,
+the per-tool switches and the Hub Agent tool mode; admission is re-checked on
+every MCP capability call. See `app/services/mcp_access_policy.py`.
 `PUT /v2/bot-management/settings` requires `expected_version_id` (the active
 version the form was loaded from). Saves are serialized with a row lock, and a
 save based on an older version returns `409`, so a stale page can never
