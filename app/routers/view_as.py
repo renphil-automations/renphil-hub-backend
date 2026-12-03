@@ -66,7 +66,7 @@ def list_view_as_roles(
     try:
         roles = view_as_service.list_viewable_roles(db, user_id, scope_id)
     except view_as_service.ViewAsError as e:
-        logger.warning("View As roles refused for %s (user %s) on scope %s: %s", current.email, user_id, scope_id, e.code)
+        logger.warning("View As roles refused for user %s on scope %s: %s", user_id, scope_id, e.code)
         raise HTTPException(status_code=e.status_code, detail={"code": e.code, "message": e.message})
     return {"scope_id": scope_id, "data": roles}
 

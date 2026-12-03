@@ -345,12 +345,11 @@ def delete_user(db: Session, user_id: int, current: "CurrentHubUser") -> bool:
     locks_released = _release_locks_held_by(db, emails)
     db.flush()
 
+    # Hub user ids only, never email addresses: the row (and its emails) is kept.
     logger.info(
-        "User soft-deleted by %s: id=%s work_email=%s alias_email=%s; kept %s; locks released %s",
-        current.email,
+        "User soft-deleted by user %s: id=%s; kept %s; locks released %s",
+        current.hub_user_id,
         user.id,
-        user.work_email,
-        user.alias_email,
         counts,
         locks_released,
     )
@@ -400,19 +399,21 @@ def restore_user(db: Session, user_id: int, current: "CurrentHubUser") -> dict |
     if not user.is_deleted:
         raise RbacGraphError("not_deleted", "This user is not deleted.", user_id=user.id)
 
+    from app.services.view_as_service import resolve_user_id
+
     deleted_at, deleted_by = user.deleted_at, user.deleted_by
+    # `deleted_by` is stored as an email; the log names that admin by Hub id.
+    deleted_by_id = resolve_user_id(db, deleted_by) if deleted_by else None
     user.is_deleted = False
     user.deleted_at = None
     user.deleted_by = None
     db.flush()
 
     logger.info(
-        "User restored by %s: id=%s work_email=%s alias_email=%s (deleted %s by %s)",
-        current.email,
+        "User restored by user %s: id=%s (deleted %s by user %s)",
+        current.hub_user_id,
         user.id,
-        user.work_email,
-        user.alias_email,
         deleted_at,
-        deleted_by,
+        deleted_by_id,
     )
     return admin_row_for_user(db, user)
