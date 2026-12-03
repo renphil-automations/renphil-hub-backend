@@ -16,6 +16,7 @@ When ``opportunity_rec_type`` is a list, an ``OR`` (IN) match is used.
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 import base64
 import hashlib
 import json
@@ -1037,7 +1038,7 @@ def _require_airtable_index_sync_token(
 
     provided = (x_sync_token or "").strip()
 
-    if not provided or not hmac.compare_digest(provided, expected):
+    if not provided or not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid sync token.",
@@ -1090,7 +1091,7 @@ def _verify_airtable_personal_identity(
         hashlib.sha256,
     ).hexdigest()
 
-    if not hmac.compare_digest(supplied_signature, expected):
+    if not hmac.compare_digest(supplied_signature.encode("utf-8"), expected.encode("ascii")):
         raise _invalid_airtable_personal_identity()
 
     try:
@@ -1539,10 +1540,34 @@ _AIRTABLE_PERSONAL_MAX_PAGES = 4
 _AIRTABLE_PERSONAL_MAX_ROWS_PER_COMPONENT = 100
 
 
+def _airtable_personal_viewer(db: Session, email: str):
+    """Resolve the caller once per request: (hub_user, closures, is_admin).
+
+    ``None`` when the email has no hub_users row (no grants: fail closed).
+    The personal-context loop checks up to ~50 widget links; resolving the
+    user, the admin decision and the RBAC closures once (instead of once per
+    link) keeps the request to a few queries per link. Still read from
+    Postgres on every request, so a revocation applies at once.
+    """
+    hub_user = user_db_service.find_user_by_email(db, email)
+    if hub_user is None:
+        return None
+    closures = _LazyRbacClosures(db)
+    current = CurrentHubUser(
+        info=UserInfo(email=email, name="", picture=None, roles=[]),
+        hub_user_id=hub_user.id,
+        email=email,
+    )
+    return hub_user, closures, bool(is_hub_admin(db, current, closures=closures))
+
+
 def _airtable_component_visible_to(
     db: Session,
     link: str,
     email: str,
+    *,
+    viewer=None,
+    bundle=None,
 ) -> ComponentV2 | None:
     """Return the component for `link` only when `email` can view it.
 
@@ -1563,21 +1588,15 @@ def _airtable_component_visible_to(
     lookup that used to supply them is gone
     (plan_login_airtable_removal_2026-10-31.md).
     """
-    bundle = get_airtable_component_bundle(db, link)
+    bundle = bundle if bundle is not None else get_airtable_component_bundle(db, link)
     if bundle is None:
         return None
 
-    hub_user = user_db_service.find_user_by_email(db, email)
-    if hub_user is None:
+    viewer = viewer if viewer is not None else _airtable_personal_viewer(db, email)
+    if viewer is None:
         return None
-
-    closures = _LazyRbacClosures(db)
-    current = CurrentHubUser(
-        info=UserInfo(email=email, name="", picture=None, roles=[]),
-        hub_user_id=hub_user.id,
-        email=email,
-    )
-    granted = is_hub_admin(db, current, closures=closures) or granted_single_node(
+    hub_user, closures, is_admin = viewer
+    granted = is_admin or granted_single_node(
         db,
         hub_user.id,
         ("component", bundle.component_id),
@@ -1633,9 +1652,20 @@ async def get_airtable_personal_context(
     sources: list[dict[str, Any]] = []
     overall_complete = total_links <= _AIRTABLE_PERSONAL_MAX_COMPONENTS
 
+    viewer = await asyncio.to_thread(_airtable_personal_viewer, db, email)
+    if viewer is None:
+        links = []  # unknown or never-signed-in identity: no grants, nothing to read
+
     for link in links:
+        bundle = await asyncio.to_thread(
+            get_airtable_component_bundle,
+            db,
+            link,
+        )
+        if bundle is None:
+            continue
         component = await asyncio.to_thread(
-            _airtable_component_visible_to,
+            partial(_airtable_component_visible_to, viewer=viewer, bundle=bundle),
             db,
             link,
             email,
@@ -1645,14 +1675,6 @@ async def get_airtable_personal_context(
 
         widget_type = str(getattr(component, "type", "") or "").strip()
         if widget_type not in {"airtable", "airtable_metric"}:
-            continue
-
-        bundle = await asyncio.to_thread(
-            get_airtable_component_bundle,
-            db,
-            link,
-        )
-        if bundle is None:
             continue
 
         config = bundle.config or {}

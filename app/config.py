@@ -3,9 +3,28 @@ Centralised application settings loaded from environment variables.
 Uses pydantic-settings so every value is validated at startup.
 """
 
+import ipaddress
+import os
+import threading
 from functools import lru_cache
-from pydantic import Field
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def _parse_cidrs(value: str) -> tuple[IPNetwork, ...]:
+    """Parse a comma-separated CIDR list; ``ValueError`` names a bad entry."""
+    networks = []
+    for raw in (value or "").split(","):
+        entry = raw.strip()
+        if not entry:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError as exc:
+            raise ValueError(f"TRUSTED_PROXY_CIDRS: invalid CIDR {entry!r}") from exc
+    return tuple(networks)
 
 
 class Settings(BaseSettings):
@@ -62,6 +81,150 @@ class Settings(BaseSettings):
     JWT_SECRET_KEY: str
     JWT_ALGORITHM: str = "HS256"
     JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
+
+    # ── MCP OAuth authorization server ────────────────────────────────
+    # Hub is the issuer. The private RS256 key is held only by Hub; MCP
+    # receives the matching public JWKS document.
+    #
+    # Invalid MCP OAuth configuration (a missing or non-HTTPS issuer outside
+    # loopback, an unparsable client registry, a mapped client without valid
+    # redirect URIs, an unsafe TRUSTED_PROXY_CIDRS, or any invalid hardening
+    # setting below) never stops Hub from starting: start-up logs one ERROR
+    # naming the settings and MCP OAuth fails closed (every MCP OAuth endpoint
+    # answers 503, external MCP clients are refused). See
+    # mcp_oauth_hardening.configuration_errors.
+    MCP_OAUTH_ENABLED: bool = False
+    MCP_OAUTH_ISSUER: str | None = None
+    MCP_OAUTH_AUDIENCE: str = "renphil-data-mcp"
+    # Exact clients and exact callbacks only; wildcard redirects are rejected.
+    MCP_OAUTH_CLIENTS_JSON: str = "{}"
+    MCP_OAUTH_CLIENT_PROVIDERS_JSON: str = "{}"
+    # Authorization code lifetime, 30..600 s (out of range refuses to start).
+    MCP_OAUTH_CODE_TTL_SECONDS: int = Field(default=120, ge=30, le=600)
+    # Default access-token lifetime, 60..3600 s (out of range refuses to
+    # start; it used to be clamped silently). It must agree with the MCP
+    # server: RENPHIL_MCP_OAUTH_MAX_TOKEN_LIFETIME_SECONDS (default 3600)
+    # bounds every token, and RENPHIL_MCP_BEARER_MAX_TOKEN_LIFETIME_SECONDS
+    # (default 600) every unbound token, so any MCP_OAUTH_BEARER_PROVIDERS
+    # provider's effective lifetime (this value, or its entry in
+    # MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON) above 600 s makes MCP OAuth fail
+    # closed. Also used for the Hub Agent's delegated tokens.
+    MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS: int = Field(default=300, ge=60, le=3600)
+    MCP_OAUTH_AGENT_CLIENT_ID: str = "renphil-agent"
+    MCP_OAUTH_SIGNING_PRIVATE_KEY: str | None = None
+    MCP_OAUTH_SIGNING_KEY_ID: str | None = None
+    # Key rotation overlap: JSON object {"<kid>": "<RSA public key PEM>"} of
+    # keys published in the JWKS but never used to sign - the next key before
+    # signing switches to it, or the previous key until its tokens expire.
+    # Public keys only (a private PEM is rejected); each kid must differ from
+    # MCP_OAUTH_SIGNING_KEY_ID. Empty (default): only the signing key.
+    MCP_OAUTH_SIGNING_PUBLIC_KEYS_NEXT: str = ""
+    # Comma-separated subset of claude,chatgpt,gemini whose hosted connectors
+    # cannot sign DPoP proofs. For these providers only, /token issues an
+    # unbound Bearer token when no DPoP header is sent; a DPoP header is
+    # still validated and binds the token. Empty (default): DPoP is required
+    # for every external provider. Unknown names fail start-up.
+    MCP_OAUTH_BEARER_PROVIDERS: str = ""
+    # RFC 8707: the MCP server's resource URL (e.g. https://mcp.example/mcp).
+    # A ``resource`` parameter sent to /authorize or /token must equal it
+    # (a trailing slash is ignored), otherwise ``invalid_target``. Requests
+    # without ``resource`` are unaffected. Unset: any ``resource`` is refused.
+    MCP_OAUTH_RESOURCE_URL: str | None = None
+    # Rotating refresh tokens for external MCP clients (off by default). When
+    # on, the code exchange also returns an opaque refresh token (stored only
+    # as a SHA-256 digest in mcp_oauth_refresh_tokens, which must exist
+    # first); reuse of a rotated token revokes its whole family.
+    # External clients only: /authorize binds the request to the browser with
+    # a 10-minute HttpOnly cookie, and after Hub sign-in a server-rendered
+    # consent page (provider + scope, CSRF-protected Approve/Deny) must be
+    # approved before a code is issued. The Agent token path is unaffected.
+    MCP_OAUTH_CONSENT_REQUIRED: bool = True
+    # Per verified Hub user limit on /mcp/oauth/agent-token (delegated MCP
+    # tokens for the Hub Agent), in the shared MCP OAuth limiter store.
+    MCP_OAUTH_AGENT_TOKEN_RATE_LIMIT_PER_MINUTE: int = Field(default=120, ge=1, le=100_000)
+    MCP_OAUTH_REFRESH_TOKENS_ENABLED: bool = False
+    # Idle lifetime of one refresh token (5 minutes to 30 days, default 7 days)
+    # and absolute lifetime of a login's family (1 to 90 days, default 30).
+    MCP_OAUTH_REFRESH_TOKEN_IDLE_SECONDS: int = Field(default=7 * 24 * 3600, ge=300, le=30 * 24 * 3600)
+    MCP_OAUTH_REFRESH_FAMILY_MAX_SECONDS: int = Field(default=30 * 24 * 3600, ge=3600, le=90 * 24 * 3600)
+
+    # ── External MCP client hardening (all off by default) ────────────
+    # JSON {"<provider>": ["<CIDR>", ...]} (providers: claude, chatgpt,
+    # gemini). A listed provider may use /token (authorization_code and
+    # refresh_token) only from inside its CIDRs; otherwise invalid_client.
+    # The caller address honours X-Forwarded-For ONLY when the direct peer is
+    # in TRUSTED_PROXY_CIDRS (and sends a single X-Forwarded-For line), so
+    # behind a proxy that must be set or every request is denied. Strict
+    # CIDRs, nothing broader than /16 IPv4 or /32 IPv6 (same rule as the MCP
+    # server); an invalid value makes MCP OAuth fail closed (see above).
+    # "{}" (default): off.
+    MCP_OAUTH_PROVIDER_SOURCE_CIDRS_JSON: str = "{}"
+    # Per-minute, per-network refresh limit for networks inside a provider's
+    # MCP_OAUTH_PROVIDER_SOURCE_CIDRS_JSON ranges (shared provider egress).
+    # Default: the ordinary per-network refresh limit (30).
+    MCP_OAUTH_PROVIDER_NETWORK_REFRESH_LIMIT_PER_MINUTE: int = Field(default=30, ge=1, le=100_000)
+    # Access tokens issued with a refresh token carry ``sid`` (the refresh
+    # family). The Agent's per-tool-call live ACL check then requires a live
+    # family for that sid (X-RenPhil-MCP-Sid) for external clients: revoked,
+    # expired, unknown or missing -> 403, so /revoke, admin revocation and
+    # anomaly revocation stop already-issued access tokens. This is ALWAYS ON
+    # while MCP_OAUTH_REFRESH_TOKENS_ENABLED=true and an external client is
+    # mapped; an explicit false is ignored with a start-up WARNING. The Hub
+    # Agent's own tokens are never checked. true without refresh tokens is a
+    # configuration error (MCP OAuth fails closed). Unset (default): automatic.
+    MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED: bool | None = None
+    # Comma-separated providers allowed only one live refresh family per
+    # (user, client): a new code exchange revokes the older ones. Default "".
+    MCP_OAUTH_SINGLE_FAMILY_PROVIDERS: str = ""
+    # JSON {"<provider>": {"access_token_ttl_seconds": n,
+    # "refresh_idle_seconds": n, "refresh_family_max_seconds": n}} (each
+    # optional). The access-token lifetime replaces the global one for that
+    # provider (60..3600 s; at most 600 s for a MCP_OAUTH_BEARER_PROVIDERS
+    # provider, the MCP's bearer cap); refresh lifetimes may only be shorter
+    # than the global ones. Invalid values make MCP OAuth fail closed.
+    # "{}" (default): global.
+    MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON: str = "{}"
+    # JSON {"<provider>": <max tool calls per user per UTC day>}, counted on
+    # the live ACL check (when a sid is forwarded) in the shared limiter
+    # store. Exceeding it revokes that session's family and denies. "{}"
+    # (default): off. This is the HIGH abuse trip-wire, not the everyday
+    # quota: the normal daily quota (warn at 200, block at 300 calls) is
+    # enforced at the MCP server, so set this well above it, e.g.
+    # {"claude": 1000, "chatgpt": 1000, "gemini": 1000}.
+    MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON: str = "{}"
+
+    @field_validator("MCP_OAUTH_BEARER_PROVIDERS")
+    @classmethod
+    def _validate_bearer_providers(cls, value: str) -> str:
+        from app.services.mcp_access_policy import parse_bearer_providers
+
+        return ",".join(sorted(parse_bearer_providers(value)))
+
+    # The hardening JSON / list settings above are deliberately NOT validated
+    # here: an invalid value must not take the whole Hub down. They are
+    # checked by mcp_oauth_hardening.configuration_errors (one start-up
+    # ERROR naming the setting; MCP OAuth fails closed until fixed).
+
+    @field_validator("MCP_OAUTH_SINGLE_FAMILY_PROVIDERS")
+    @classmethod
+    def _normalize_single_family_providers(cls, value: str) -> str:
+        from app.services.mcp_oauth_hardening import parse_provider_set
+
+        try:
+            return ",".join(sorted(parse_provider_set(value, "MCP_OAUTH_SINGLE_FAMILY_PROVIDERS")))
+        except ValueError:
+            return value  # reported by configuration_errors; fails closed
+
+    @model_validator(mode="after")
+    def _validate_mcp_oauth_signing_key(self):
+        # Only when MCP OAuth is enabled: the key must be an RSA key of at
+        # least 2048 bits that can sign RS256. Raises McpOAuthKeyError (not a
+        # ValueError) on purpose, so start-up fails with a short message and
+        # pydantic never renders the settings (and their secrets) in an error.
+        from app.services.mcp_oauth_keys import validate_signing_configuration
+
+        validate_signing_configuration(self)
+        return self
 
     # ── Google Drive ───────────────────────────────────────────────────
     GOOGLE_DRIVE_FOLDER_ID: str
@@ -659,7 +822,64 @@ class Settings(BaseSettings):
         value = self.HUB_ENVIRONMENT.strip().lower()
         return value if value in {"local", "sandbox", "production"} else "unconfigured"
 
+    @property
+    def is_local_or_debug(self) -> bool:
+        """Local development: ``DEBUG=true`` or ``HUB_ENVIRONMENT=local``."""
+        return bool(self.DEBUG) or self.hub_environment == "local"
+
+    # ══════════════════════════════════════════════════════════════════
+    # Reverse proxies
+    # ══════════════════════════════════════════════════════════════════
+    # Comma-separated CIDRs (or bare addresses) of the reverse proxies in
+    # front of the API. When set, `X-Forwarded-For` is honoured only when
+    # the direct peer is inside one of them, walking the header right to
+    # left past trusted hops. Empty (the default) keeps the historical
+    # behaviour: the right-most `X-Forwarded-For` entry from ANY peer, which
+    # a client that can reach the API directly can spoof; a startup warning
+    # is logged outside local/debug. An invalid entry fails validation.
+    # With MCP OAuth enabled the list must also be precise (same rule as the
+    # MCP server's RENPHIL_MCP_TRUSTED_PROXY_CIDRS): strict CIDRs (host bits
+    # set is an error) no broader than /16 IPv4 or /48 IPv6, loopback
+    # exempt; otherwise MCP OAuth fails closed with a start-up ERROR (the
+    # rest of Hub is unaffected). A trusted proxy must send ONE combined
+    # X-Forwarded-For line: more than one line means "address unknown".
+    TRUSTED_PROXY_CIDRS: str = ""
+
+    @field_validator("TRUSTED_PROXY_CIDRS")
+    @classmethod
+    def _validate_trusted_proxy_cidrs(cls, value: str) -> str:
+        _parse_cidrs(value)
+        return value
+
+    @property
+    def trusted_proxy_networks(self) -> tuple[IPNetwork, ...]:
+        return _parse_cidrs(self.TRUSTED_PROXY_CIDRS)
+
+
+_SETTINGS_CACHE: tuple[int, Settings] | None = None
+_SETTINGS_LOCK = threading.Lock()
+
 
 def get_settings() -> Settings:
-    """Return a cached singleton of the application settings."""
-    return Settings()  # type: ignore[call-arg]
+    """Return the application settings, cached for the current environment.
+
+    Building ``Settings`` parses the environment and ``.env`` and runs every
+    validator (~40 ms), and OAuth requests call this several times each: the
+    2026-12-01 load test capped the OAuth endpoints at 1-11 requests/s and a
+    burst of 2,000 JWKS requests left the Hub unresponsive. The instance is
+    reused while ``os.environ`` is unchanged and rebuilt when it changes, so
+    code and tests that set environment variables still see them. ``.env``
+    edits need a restart, as before for any running process.
+    """
+    global _SETTINGS_CACHE
+    key = hash(frozenset(os.environ.items()))
+    cached = _SETTINGS_CACHE
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    with _SETTINGS_LOCK:
+        cached = _SETTINGS_CACHE
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        settings = Settings()  # type: ignore[call-arg]
+        _SETTINGS_CACHE = (key, settings)
+        return settings
