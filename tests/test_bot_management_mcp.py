@@ -145,33 +145,39 @@ class BotManagementMcpSettingsTests(_Base):
         self.assertFalse(active["mcp_external_connections_enabled"])
         for provider in ("claude", "chatgpt", "gemini"):
             self.assertFalse(active[f"mcp_{provider}_enabled"])
-            self.assertEqual(active[f"mcp_{provider}_verification"], "unverified")
+            self.assertNotIn(f"mcp_{provider}_verification", active)
 
     def test_settings_persist_and_provider_needs_an_approved_mapping(self):
         with patch("app.config.get_settings", return_value=_app_settings()):
             saved = self._update(mcp_external_connections_enabled=True, mcp_claude_enabled=True)["active"]["settings"]
             self.assertTrue(saved["mcp_external_connections_enabled"])
             self.assertTrue(saved["mcp_claude_enabled"])
-            # ChatGPT has no approved mapping: it cannot be enabled or verified.
+            # ChatGPT has no approved mapping: it cannot be enabled.
             with self.assertRaises(HTTPException) as caught:
                 self._update(mcp_chatgpt_enabled=True)
             self.assertEqual(caught.exception.status_code, 409)
             self.assertIn("approved client mapping", caught.exception.detail)
-            with self.assertRaises(HTTPException):
-                self._update(mcp_chatgpt_verification="dpop_staging_verified")
         active = bot_management.get_settings(db=self.db)["active"]["settings"]
         self.assertFalse(active["mcp_chatgpt_enabled"])
         audit = self.db.query(BotSettingsAuditLogV2).count()
         self.assertEqual(audit, 1)
 
-    def test_operational_requires_prior_staging_verification(self):
+    def test_retired_verification_labels_are_dropped_from_stored_settings(self):
+        # Versions saved before 2026-12-03 may hold per-provider verification
+        # labels. They never affected access; they must not be shown, saved
+        # again or reported as an audit change.
+        version = bot_management._active_version(self.db)
+        version.settings = {**version.settings, "mcp_claude_verification": "deployment_verified",
+                            "mcp_gemini_verification": "unverified"}
+        self.db.commit()
+        active = bot_management.get_settings(db=self.db)["active"]["settings"]
+        self.assertNotIn("mcp_claude_verification", active)
+        self.assertNotIn("mcp_gemini_verification", active)
         with patch("app.config.get_settings", return_value=_app_settings()):
-            with self.assertRaises(HTTPException) as caught:
-                self._update(mcp_claude_verification="deployment_verified")
-            self.assertEqual(caught.exception.status_code, 409)
-            self._update(mcp_claude_verification="dpop_staging_verified")
-            saved = self._update(mcp_claude_verification="deployment_verified")["active"]["settings"]
-        self.assertEqual(saved["mcp_claude_verification"], "deployment_verified")
+            saved = self._update(mcp_external_connections_enabled=True)["active"]["settings"]
+        self.assertNotIn("mcp_claude_verification", saved)
+        stored = bot_management._active_version(self.db).settings
+        self.assertNotIn("mcp_claude_verification", stored)
 
     def test_hub_agent_mcp_mode_requires_a_configured_agent_mcp_connection(self):
         with patch.object(bot_management, "_mcp_runtime_probe", return_value={"health": "unavailable", "configured": False, "reason": "x"}):
@@ -210,7 +216,10 @@ class BotManagementMcpSettingsTests(_Base):
             self._update(mcp_external_connections_enabled=True, mcp_claude_enabled=True)
             status = bot_management.get_mcp_status(db=self.db)
         providers = {row["provider"]: row for row in status["providers"]}
-        self.assertEqual(providers["claude"]["readiness"], "blocked_pending_dpop_verification")
+        # Switched on with an approved client: admitted, and the badge says so.
+        self.assertEqual(providers["claude"]["readiness"], "enabled")
+        self.assertEqual(providers["claude"]["readiness_label"], "Enabled")
+        self.assertNotIn("verification", providers["claude"])
         self.assertEqual(providers["chatgpt"]["readiness"], "disabled")
         self.assertFalse(providers["chatgpt"]["client_mapping_configured"])
         self.assertEqual(status["runtime"]["health"], "operational")

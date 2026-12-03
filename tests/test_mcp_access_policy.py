@@ -73,7 +73,7 @@ class ApprovedClientPolicyTests(unittest.TestCase):
         self.assertFalse(DEFAULT_MCP_SETTINGS["mcp_external_connections_enabled"])
         for provider in ("claude", "chatgpt", "gemini"):
             self.assertFalse(DEFAULT_MCP_SETTINGS[f"mcp_{provider}_enabled"])
-            self.assertEqual(DEFAULT_MCP_SETTINGS[f"mcp_{provider}_verification"], "unverified")
+            self.assertNotIn(f"mcp_{provider}_verification", DEFAULT_MCP_SETTINGS)
         self.assertEqual(DEFAULT_MCP_SETTINGS["hub_ai_tool_mode"], "local")
         approved = load_approved_clients(_config())
         for settings in (None, {}, {"bot_enabled": True}):
@@ -125,22 +125,22 @@ class ApprovedClientPolicyTests(unittest.TestCase):
         self.assertFalse(admit_client(active_settings=ALL_ON, client_id="gemini-id", approved=approved).allowed)
         self.assertFalse(approved.mapped("claude"))
 
-    def test_readiness_states_never_claim_ready_without_mapping_or_verification(self):
+    def test_readiness_matches_admission(self):
         approved = load_approved_clients(_config(MCP_OAUTH_CLIENT_PROVIDERS_JSON='{"claude-id":"claude","gemini-id":"gemini"}'))
-        settings = {
-            **ALL_ON,
-            "mcp_claude_verification": "unverified",
-            "mcp_chatgpt_verification": "deployment_verified",  # no mapping
-            "mcp_gemini_verification": "dpop_staging_verified",
-        }
+        # A retired verification label in stored settings changes nothing.
+        settings = {**ALL_ON, "mcp_claude_verification": "unverified", "mcp_gemini_verification": "deployment_verified"}
         rows = {row["provider"]: row for row in provider_readiness(active_settings=settings, approved=approved)}
-        self.assertEqual(rows["claude"]["readiness"], "blocked_pending_dpop_verification")
-        self.assertEqual(rows["chatgpt"]["readiness"], "needs_client_mapping")
+        self.assertEqual(rows["claude"]["readiness"], "enabled")
+        self.assertEqual(rows["claude"]["readiness_label"], "Enabled")
+        self.assertEqual(rows["gemini"]["readiness"], "enabled")
+        self.assertEqual(rows["chatgpt"]["readiness"], "needs_client_mapping")  # no mapping
         self.assertEqual(rows["chatgpt"]["readiness_label"], "Needs approved client mapping")
-        self.assertEqual(rows["gemini"]["readiness"], "ready_for_staging_qa")
-        rows = {row["provider"]: row for row in provider_readiness(
-            active_settings={**settings, "mcp_gemini_verification": "deployment_verified"}, approved=approved)}
-        self.assertEqual(rows["gemini"]["readiness"], "operational")
+        for provider, row in rows.items():
+            self.assertNotIn("verification", row)
+            client_id = {"claude": "claude-id", "gemini": "gemini-id", "chatgpt": "chatgpt-id"}[provider]
+            # "enabled" exactly when the provider is admitted.
+            self.assertEqual(row["readiness"] == "enabled",
+                             admit_client(active_settings=settings, client_id=client_id, approved=approved).allowed)
         rows = {row["provider"]: row for row in provider_readiness(active_settings={}, approved=approved)}
         self.assertEqual({row["readiness"] for row in rows.values()}, {"disabled"})
         # Readiness rows never contain client identifiers or callback URLs.
@@ -150,7 +150,7 @@ class ApprovedClientPolicyTests(unittest.TestCase):
     def test_normalization_rejects_unknown_values(self):
         values = normalized_mcp_settings({"hub_ai_tool_mode": "compare", "mcp_claude_verification": "trusted"})
         self.assertEqual(values["hub_ai_tool_mode"], "local")
-        self.assertEqual(values["mcp_claude_verification"], "unverified")
+        self.assertNotIn("mcp_claude_verification", values)
 
 
 class ExternalToolSwitchTests(unittest.TestCase):
