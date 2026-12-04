@@ -725,6 +725,27 @@ def _apply_airtable_protection(
     if "sourceUrl" in incoming and airtable_table_of(
         incoming.get("sourceUrl")
     ) != airtable_table_of(stored.get("sourceUrl")):
+        # GF-1 guard (plan_airtable_field_ids_gap_fixes_2026-12-04.md §3,
+        # D2): the stored link is the one the widget reads. While it still
+        # names the old table, the draft's field settings (cleared or picked
+        # on the new table) are not stored: the stored ones stay, so a canvas
+        # write that arrives without the config PUT (a rejected PUT, an old
+        # tab, another client) never leaves the old table unfiltered or with
+        # the new table's names. The frontend sends the config PUT first on a
+        # table change, so this does not fire in the normal flow. Only when
+        # both links parse: a blank or unparsable side (a new widget, a link
+        # being typed) is stored as sent, as before.
+        if airtable_table_of(incoming.get("sourceUrl")) is not None and (
+            airtable_table_of(stored.get("sourceUrl")) is not None
+        ):
+            for key in field_ids.FIELD_REFERENCE_KEYS:
+                if key in AIRTABLE_PROTECTED_DATA_FIELDS:
+                    continue
+                if key in stored:
+                    merged[key] = stored[key]
+                else:
+                    merged.pop(key, None)
+            return _translate_incoming_field_names(stored, merged)
         return merged
     return _translate_incoming_field_names(stored, merged)
 

@@ -83,6 +83,7 @@ from app.services.edit_lock_service import acquire, is_edit_locked  # noqa: E402
 from app.services.gridstack_service import (  # noqa: E402
     AIRTABLE_PROTECTED_DATA_FIELDS,
     AIRTABLE_WIDGET_TYPE,
+    _apply_airtable_protection,
     _component_persistence_signature,
     _raw_component_data,
     _write_component_data,
@@ -667,25 +668,76 @@ class CanvasSaveTranslationTests(_CanvasFixture):
             self._save(incoming)
         self.assertEqual(self._stored()["selectedColumns"], ["Name", "Status"])
 
-    def test_a_draft_moving_to_another_table_is_not_translated(self) -> None:
-        # The names in a draft that points at another base or table belong
-        # to the NEW table: through the old table's `fieldNames` a "Status"
-        # picked there would become the old table's ID and show as deleted.
-        self._set_stored(converted_data())
-        other_table = "https://airtable.com/appFAKE00000000AA/tblOTHER0000000BB"
-        other_base = "https://airtable.com/appOTHER0000000AA/tblFAKE00000000BB"
-        draft = {**table_data(), "selectedColumns": ["Status", "Brand New"]}
+    OTHER_TABLE = "https://airtable.com/appFAKE00000000AA/tblOTHER0000000BB"
+    OTHER_BASE = "https://airtable.com/appOTHER0000000AA/tblFAKE00000000BB"
+
+    def test_a_draft_on_another_table_keeps_the_stored_field_settings(self) -> None:
+        # GF-1 guard (D2): while the stored link names the old table, a draft
+        # on another base or table (a rejected config PUT, an old tab, another
+        # client) never stores its field settings: cleared or picked on the
+        # new table, they would leave the old table unfiltered or name fields
+        # it lacks. The stored ones stay, untouched.
+        draft = {
+            **table_data(),
+            "selectedColumns": ["Status", "Brand New"],
+            "filters": [],
+            "sumField": "Amount",
+        }
         draft.pop("pat")
-        for url in (other_table, other_base, ""):
+        draft.pop("defaultSort")
+        for url in (self.OTHER_TABLE, self.OTHER_BASE):
             for conversion in (CONVERSION_ON, CONVERSION_OFF):
                 with self.subTest(url=url, conversion=conversion), mock.patch.dict(os.environ, conversion):
-                    self._save({**draft, "sourceUrl": url})
+                    self._set_stored(converted_data())
+                    self._save({**draft, "sourceUrl": url, "title": "Renamed"})
                     out = self._stored()
-                    self.assertEqual(out["selectedColumns"], ["Status", "Brand New"])
-                    self.assertEqual(out["defaultSort"]["field"], "Amount")
+                    expected = converted_data()
+                    for key in ("selectedColumns", "filters", "defaultSort", "personalizeColumn"):
+                        self.assertEqual(out[key], expected[key], key)
+                    self.assertNotIn("sumField", out)
                     # The draft's URL is only read, never stored from here.
                     self.assertEqual(out["sourceUrl"], URL)
-                    self.assertEqual(out[FIELD_NAMES_KEY], converted_data()[FIELD_NAMES_KEY])
+                    self.assertEqual(out[FIELD_NAMES_KEY], expected[FIELD_NAMES_KEY])
+                    # Everything that is not a field setting saves as usual.
+                    self.assertEqual(out["title"], "Renamed")
+
+    def test_a_blank_draft_link_is_stored_as_sent_and_not_translated(self) -> None:
+        # A link being typed is no table change: as before the guard.
+        draft = {**table_data(), "selectedColumns": ["Status", "Brand New"], "sourceUrl": ""}
+        draft.pop("pat")
+        for conversion in (CONVERSION_ON, CONVERSION_OFF):
+            with self.subTest(conversion=conversion), mock.patch.dict(os.environ, conversion):
+                self._set_stored(converted_data())
+                self._save(draft)
+                out = self._stored()
+                self.assertEqual(out["selectedColumns"], ["Status", "Brand New"])
+                self.assertEqual(out["defaultSort"]["field"], "Amount")
+                self.assertEqual(out["sourceUrl"], URL)
+
+    def test_a_blank_stored_link_stores_the_draft_as_sent(self) -> None:
+        # A widget with no link yet has no table to protect.
+        self._set_stored(table_data(sourceUrl=""))
+        draft = {**table_data(), "selectedColumns": ["Status", "Brand New"], "sourceUrl": self.OTHER_TABLE}
+        draft.pop("pat")
+        self._save(draft)
+        out = self._stored()
+        self.assertEqual(out["selectedColumns"], ["Status", "Brand New"])
+        self.assertEqual(out["sourceUrl"], "")
+
+    def test_the_component_content_write_has_the_same_guard(self) -> None:
+        # `update_component_content` (the per-component endpoint) and the
+        # canvas save share `_apply_airtable_protection`.
+        stored = converted_data()
+        draft = {**table_data(), "selectedColumns": [], "filters": [], "sourceUrl": self.OTHER_TABLE}
+        draft.pop("pat")
+        out = _apply_airtable_protection(stored, draft)
+        self.assertEqual(out["selectedColumns"], stored["selectedColumns"])
+        self.assertEqual(out["filters"], stored["filters"])
+        self.assertEqual(out["sourceUrl"], URL)
+        # New widget (nothing stored): stored as sent.
+        out = _apply_airtable_protection(None, draft)
+        self.assertEqual(out["selectedColumns"], [])
+        self.assertNotIn("sourceUrl", out)
 
     def test_a_draft_on_the_same_table_or_without_a_url_is_translated(self) -> None:
         other_view = "https://airtable.com/appFAKE00000000AA/tblFAKE00000000BB/viwOTHER0000000CC"
