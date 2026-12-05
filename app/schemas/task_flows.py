@@ -11,16 +11,16 @@ from app.schemas.view_as import VIEW_AS_FLAG_DESCRIPTION, VIEW_AS_FROM_DESCRIPTI
 
 FlowStatus = Literal["Pending", "In Progress", "Completed", "Blocked", "Skipped"]
 FlowTaskStatus = FlowStatus
-FlowMode = Literal["Individual", "Shared", "Replica"]
+FlowMode = Literal["1-person", "group", "1-per-person"]
 NotificationCadence = Literal["always", "never", "on_status_change"]
 
 _CADENCE_DESCRIPTION = (
-    "When owner/assignees are notified of changes: `always` (detail and status changes), "
-    "`on_status_change` (status changes only), `never`."
+    "When the assignees of every task of the blueprint's flows are notified of changes: `always` (detail and "
+    "status changes), `on_status_change` (status changes only), `never`."
 )
 _MODE_DESCRIPTION = (
-    "`Individual`: one flow, exactly one assignee. `Shared`: one flow shared by every assignee. "
-    "`Replica`: one flow per assignee, every task assigned to them."
+    "`1-person`: one flow, exactly one assignee. `group`: one flow shared by every assignee. "
+    "`1-per-person`: one flow per assignee, every task assigned to them."
 )
 
 
@@ -51,6 +51,87 @@ _CREATED_VERSION_DESCRIPTION = (
 )
 
 
+_ON_BP_CHANGE_DESCRIPTION = (
+    "Notify the owners of its flows when the blueprint changes: details, categories, tasks or prerequisites."
+)
+_ON_HOLD_DESCRIPTION = "Notify the owners of its flows when a flow is put on hold or released."
+_ON_TASK_STATUS_CHANGE_DESCRIPTION = "Notify the owners of its flows when a task's status changes."
+_ON_TASK_ENABLE_DESCRIPTION = "Notify the owners of its flows when a task is enabled or disabled again."
+_ON_ASSIGNMENT_DESCRIPTION = "Notify the owners of its flows when assignees are added to or removed from a task."
+_ON_MODE_CHANGE_DESCRIPTION = "Notify the owners of its flows when a flow's mode changes."
+_ON_FLOW_DELETE_DESCRIPTION = "Notify the owner of a flow when the flow itself is deleted (once per flow)."
+_ON_CREATE_AND_DELETE_DESCRIPTION = (
+    "Notify the assignees of every task of its flows when they are assigned or unassigned, when the task is "
+    "created or deleted, and (once per flow) when the flow is deleted."
+)
+
+
+class FlowOwnerNotificationSettings(BaseModel):
+    """Whether the owners of the blueprint's flows are notified of each event."""
+
+    notify_flow_owners_on_bp_change: bool = Field(default=True, description=_ON_BP_CHANGE_DESCRIPTION)
+    notify_flow_owners_on_hold: bool = Field(default=True, description=_ON_HOLD_DESCRIPTION)
+    notify_flow_owners_on_task_status_change: bool = Field(
+        default=True, description=_ON_TASK_STATUS_CHANGE_DESCRIPTION
+    )
+    notify_flow_owners_on_task_enable: bool = Field(default=True, description=_ON_TASK_ENABLE_DESCRIPTION)
+    notify_flow_owners_on_assignment: bool = Field(default=True, description=_ON_ASSIGNMENT_DESCRIPTION)
+    notify_flow_owners_on_mode_change: bool = Field(default=True, description=_ON_MODE_CHANGE_DESCRIPTION)
+    notify_flow_owners_on_flow_delete: bool = Field(default=True, description=_ON_FLOW_DELETE_DESCRIPTION)
+
+
+class AssigneeNotificationSettings(BaseModel):
+    """How the assignees of every task of the blueprint's flows are notified."""
+
+    assignee_notification_cadence: NotificationCadence = Field(default="always", description=_CADENCE_DESCRIPTION)
+    notify_assignee_on_create_and_delete: bool = Field(default=True, description=_ON_CREATE_AND_DELETE_DESCRIPTION)
+
+
+class NotificationSettings(BaseModel):
+    """The blueprint's notification settings, grouped by who they notify."""
+
+    flow_owners: FlowOwnerNotificationSettings = Field(default_factory=FlowOwnerNotificationSettings)
+    assignees: AssigneeNotificationSettings = Field(default_factory=AssigneeNotificationSettings)
+
+
+class FlowOwnerNotificationSettingsUpdate(BaseModel):
+    """Only the fields present change."""
+
+    notify_flow_owners_on_bp_change: bool | None = Field(default=None, description=_ON_BP_CHANGE_DESCRIPTION)
+    notify_flow_owners_on_hold: bool | None = Field(default=None, description=_ON_HOLD_DESCRIPTION)
+    notify_flow_owners_on_task_status_change: bool | None = Field(
+        default=None, description=_ON_TASK_STATUS_CHANGE_DESCRIPTION
+    )
+    notify_flow_owners_on_task_enable: bool | None = Field(default=None, description=_ON_TASK_ENABLE_DESCRIPTION)
+    notify_flow_owners_on_assignment: bool | None = Field(default=None, description=_ON_ASSIGNMENT_DESCRIPTION)
+    notify_flow_owners_on_mode_change: bool | None = Field(default=None, description=_ON_MODE_CHANGE_DESCRIPTION)
+    notify_flow_owners_on_flow_delete: bool | None = Field(default=None, description=_ON_FLOW_DELETE_DESCRIPTION)
+
+
+class AssigneeNotificationSettingsUpdate(BaseModel):
+    """Only the fields present change."""
+
+    assignee_notification_cadence: NotificationCadence | None = Field(
+        default=None, description=_CADENCE_DESCRIPTION
+    )
+    notify_assignee_on_create_and_delete: bool | None = Field(
+        default=None, description=_ON_CREATE_AND_DELETE_DESCRIPTION
+    )
+
+
+class NotificationSettingsUpdate(BaseModel):
+    flow_owners: FlowOwnerNotificationSettingsUpdate | None = None
+    assignees: AssigneeNotificationSettingsUpdate | None = None
+
+    def flat(self) -> dict[str, object]:
+        """The fields present, by column name."""
+        values: dict[str, object] = {}
+        for group in (self.flow_owners, self.assignees):
+            if group is not None:
+                values.update({field: getattr(group, field) for field in group.model_fields_set})
+        return values
+
+
 class FlowBlueprintResponse(BaseModel):
     id: int
     title: str
@@ -59,6 +140,7 @@ class FlowBlueprintResponse(BaseModel):
     root_blueprint_id: int = Field(..., description="The first version of the blueprint; its own id for that version.")
     based_on_blueprint_id: int | None = Field(default=None, description="The version this one was copied from.")
     version: int = Field(..., description="1, 2, 3… within the versions sharing `root_blueprint_id`.")
+    notification_settings: NotificationSettings
     owner: UserSummary | None = None
     created_at: datetime | None = None
     last_updated_at: datetime | None = None
@@ -77,8 +159,6 @@ class BlueprintTaskResponse(BaseModel):
     last_updated_by: UserSummary | None = None
     editable_by_assignee: bool
     editable_via_webhook: bool
-    notification_cadence: str
-    notify_on_create_and_delete: bool
     prerequisite_task_ids: list[int] = Field(..., description="Blueprint tasks that must be done before this one.")
     dependent_task_ids: list[int] = Field(..., description="Blueprint tasks this one is a prerequisite of.")
 
@@ -113,8 +193,6 @@ class _BlueprintTaskFields(BaseModel):
     )
     editable_by_assignee: bool = True
     editable_via_webhook: bool = False
-    notification_cadence: NotificationCadence = Field(default="always", description=_CADENCE_DESCRIPTION)
-    notify_on_create_and_delete: bool = True
 
 
 class NewBlueprintTaskItem(_BlueprintTaskFields):
@@ -129,6 +207,9 @@ class CreateFlowBlueprintRequest(BaseModel):
     title: str = Field(..., min_length=1)
     description: str | None = None
     category_ids: list[int] = Field(default_factory=list, description="categories.id")
+    notification_settings: NotificationSettings = Field(
+        default_factory=NotificationSettings, description="Omitted groups or fields take their defaults."
+    )
     tasks: list[NewBlueprintTaskItem] = Field(default_factory=list)
 
 
@@ -139,6 +220,9 @@ class UpdateFlowBlueprintRequest(BaseModel):
     description: str | None = None
     category_ids: list[int] | None = Field(
         default=None, description="Replaces the categories; removed ones are also removed from its tasks."
+    )
+    notification_settings: NotificationSettingsUpdate | None = Field(
+        default=None, description="Only the settings present change."
     )
 
 
@@ -180,8 +264,6 @@ class UpdateBlueprintTaskRequest(BaseModel):
     )
     editable_by_assignee: bool | None = None
     editable_via_webhook: bool | None = None
-    notification_cadence: NotificationCadence | None = Field(default=None, description=_CADENCE_DESCRIPTION)
-    notify_on_create_and_delete: bool | None = None
     prerequisite_task_ids: list[int] | None = Field(default=None, description="Replaces the prerequisites.")
     dependent_task_ids: list[int] | None = Field(default=None, description="Replaces the dependents.")
 
@@ -231,8 +313,6 @@ class FlowTaskResponse(BaseModel):
     status_last_updated_by: UserSummary | None = None
     editable_by_assignee: bool
     editable_via_webhook: bool
-    notification_cadence: str
-    notify_on_create_and_delete: bool
     is_assignee: bool
     can_edit_status: bool = Field(
         ...,
@@ -285,7 +365,7 @@ class FlowTaskItem(BaseModel):
 class CreateFlowRequest(BaseModel):
     component_id: int = Field(..., description="The Task Flow component's id.")
     flow_blueprint_id: int
-    mode: FlowMode = Field(default="Individual", description=_MODE_DESCRIPTION)
+    mode: FlowMode = Field(default="1-person", description=_MODE_DESCRIPTION)
     is_on_hold: bool = False
     assignees: list[int] = Field(default_factory=list, description="users.id of the flow's assignees.")
     tasks: list[FlowTaskItem] = Field(
@@ -297,14 +377,14 @@ class UpdateFlowRequest(BaseModel):
     """Partial update: only the fields present in the body change."""
 
     assignees: list[int] | None = Field(default=None, description="Replaces the flow's assignees (users.id).")
-    mode: FlowMode | None = Field(default=None, description="Becomes Individual only with a single assignee.")
+    mode: FlowMode | None = Field(default=None, description="Becomes 1-person only with a single assignee.")
     is_on_hold: bool | None = None
 
 
 class FlowsMutationResponse(_ViewAsEcho):
     success: bool = True
     flows: list[FlowResponse] = Field(
-        ..., description="The created/updated flow(s): one per assignee for Replica, the updated flow first."
+        ..., description="The created/updated flow(s): one per assignee for 1-per-person, the updated flow first."
     )
 
 

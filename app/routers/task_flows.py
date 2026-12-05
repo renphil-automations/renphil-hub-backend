@@ -174,8 +174,8 @@ them by `blueprint_task_id` (each at most once, same blueprint).
 * Assignees: a task item's assignees join the flow's; a flow assignee found
   in no task item is added to every task. Each must have view on the
   component and no uncompleted flow of this blueprint (in any component).
-* `mode`: `Individual` (exactly one assignee overall), `Shared` (one flow),
-  `Replica` (one flow per assignee, every task assigned to them).
+* `mode`: `1-person` (exactly one assignee overall), `group` (one flow),
+  `1-per-person` (one flow per assignee, every task assigned to them).
 * The flow's status is computed from its tasks (`Pending` without any); it
   can't be set. A task can only start beyond `Pending` once all its direct
   and indirect prerequisites start Completed/Skipped. Tasks start enabled
@@ -223,19 +223,19 @@ def create_flows(
 Only {_MANAGERS}. Partial update; the flow's status can't be set, it
 follows its tasks:
 
-* `mode`: any change, but a flow becomes `Individual` only with a single
-  assignee (`INVALID_MODE_TRANSITION`). Task statuses are kept. `Shared` ->
-  `Replica`: the flow stays with its earliest assignee (after the
+* `mode`: any change, but a flow becomes `1-person` only with a single
+  assignee (`INVALID_MODE_TRANSITION`). Task statuses are kept. `group` ->
+  `1-per-person`: the flow stays with its earliest assignee (after the
   `assignees` change, if any), every task is assigned to them, and each
-  other assignee gets a new Replica flow (all tasks Pending).
+  other assignee gets a new 1-per-person flow (all tasks Pending).
 * `assignees` (replaces the list): added users are added to every task,
-  removed users are removed from the flow and its tasks. `Individual`: the
-  single assignee is swapped on its tasks. `Replica`: the flow keeps its
-  assignee; each new user gets a new Replica flow (all tasks Pending).
+  removed users are removed from the flow and its tasks. `1-person`: the
+  single assignee is swapped on its tasks. `1-per-person`: the flow keeps its
+  assignee; each new user gets a new 1-per-person flow (all tasks Pending).
 * `is_on_hold`: holds / releases the flow and all its tasks. While held,
   its tasks' statuses can't change (`TASK_ON_HOLD` on the task endpoint).
 
-`flows` lists the updated flow first, then any new Replica flows.
+`flows` lists the updated flow first, then any new 1-per-person flows.
 """,
     dependencies=[Depends(_refuse_anonymous)],
     responses={
@@ -376,8 +376,8 @@ def list_flow_tasks(
     description=f"""
 Partial update:
 
-* `assignees` (replaces the list): {_MANAGERS}. In an `Individual` or
-  `Replica` flow, only the flow's assignee (or nobody). In a `Shared` flow,
+* `assignees` (replaces the list): {_MANAGERS}. In a `1-person` or
+  `1-per-person` flow, only the flow's assignee (or nobody). In a `group` flow,
   new users also join the flow. Each must have view on the component.
 * `status`: the same people, or an assignee when `editable_by_assignee` is
   true. `Skipped` follows the same rule. The status can't change while the
