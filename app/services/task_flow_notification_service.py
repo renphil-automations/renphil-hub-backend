@@ -10,8 +10,10 @@ flow's owner.
 When a notification is sent:
 
 * Blueprint edited, deleted, or a blueprint task added / removed — always:
-  the blueprint owner and the owners of its flows. The tasks this adds or
-  deletes in each flow notify only their assignees (below).
+  the blueprint owner and the owners of its flows. A change saved as a new
+  version (no flows yet) also sends "version created" to the owner. The
+  tasks this adds or deletes in each flow notify only their assignees
+  (below).
 * Blueprint task edited (details or prerequisite edges; for an edge, both
   of its tasks): the blueprint owner and the owners of its flows always, and
   the assignees of that task in each flow with cadence ``always``.
@@ -52,6 +54,7 @@ FLOW_BLUEPRINTS_LINK = "/flow-blueprints"
 DONE_STATUSES = ("Completed", "Skipped")
 
 NOTIFICATION_TYPE_FLOW_BLUEPRINT_UPDATED = "flow_blueprint_updated"
+NOTIFICATION_TYPE_FLOW_BLUEPRINT_VERSION_CREATED = "flow_blueprint_version_created"
 NOTIFICATION_TYPE_FLOW_BLUEPRINT_DELETED = "flow_blueprint_deleted"
 NOTIFICATION_TYPE_FLOW_BLUEPRINT_TASK_ADDED = "flow_blueprint_task_added"
 NOTIFICATION_TYPE_FLOW_BLUEPRINT_TASK_REMOVED = "flow_blueprint_task_removed"
@@ -111,7 +114,7 @@ class FlowNotifier(TaskNotifier):
 
     def __init__(self, db: Session, actor_id: int) -> None:
         super().__init__(db, actor_id)
-        self._blueprint_titles: dict[int, str] = {}
+        self._flow_names: dict[int, str] = {}
         self._enabled: dict[int, bool] = {}
 
     def _send(
@@ -152,10 +155,10 @@ class FlowNotifier(TaskNotifier):
 
     def _flow_name(self, flow: TaskFlowV2) -> str:
         blueprint_id = flow.flow_blueprint_id
-        if blueprint_id not in self._blueprint_titles:
+        if blueprint_id not in self._flow_names:
             blueprint = self.db.get(FlowBlueprintV2, blueprint_id)
-            self._blueprint_titles[blueprint_id] = blueprint.title if blueprint is not None else "a flow"
-        return self._blueprint_titles[blueprint_id]
+            self._flow_names[blueprint_id] = blueprint.title if blueprint is not None else "a flow"
+        return self._flow_names[blueprint_id]
 
     def _assignees(self, task_ids: Iterable[int]) -> dict[int, list[int]]:
         ids = list(task_ids)
@@ -194,6 +197,14 @@ class FlowNotifier(TaskNotifier):
             blueprint,
             NOTIFICATION_TYPE_FLOW_BLUEPRINT_UPDATED,
             _with_changes(f"{self.actor_name} updated the flow blueprint {blueprint.title}", changes),
+        )
+
+    def version_created(self, version: FlowBlueprintV2, source: FlowBlueprintV2) -> None:
+        """A change saved as a new version: its owner (it has no flows yet)."""
+        self.blueprint_event(
+            version,
+            NOTIFICATION_TYPE_FLOW_BLUEPRINT_VERSION_CREATED,
+            f"{self.actor_name} created the flow blueprint {version.title}, a new version of {source.title}",
         )
 
     def blueprint_task_edited(
