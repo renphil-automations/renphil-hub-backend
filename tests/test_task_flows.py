@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import unittest
+from types import SimpleNamespace
 from datetime import datetime, timezone
 from unittest.mock import patch
 
@@ -164,7 +165,7 @@ class _DbTestCase(unittest.TestCase):
 
     def _flow(self, blueprint_id, **kwargs):
         args = dict(caller_id=self.owner.id, access=VIEWER, component_id=self.component.id,
-                    flow_blueprint_id=blueprint_id, mode="Individual", is_on_hold=False,
+                    flow_blueprint_id=blueprint_id, mode="1-person", is_on_hold=False,
                     assignee_ids=[self.alice.id], task_items=[])
         args.update(kwargs)
         return svc.create_flows(self.db, **args)
@@ -314,7 +315,7 @@ class FlowTests(_DbTestCase):
     def test_create_individual(self):
         bp_id, ids = self._blueprint()
         [flow] = self._flow(bp_id)
-        self.assertEqual((flow["status"], flow["mode"]), ("Pending", "Individual"))
+        self.assertEqual((flow["status"], flow["mode"]), ("Pending", "1-person"))
         self.assertEqual(len(flow["tasks"]), 3)
         for task in flow["tasks"]:
             self.assertEqual([a["id"] for a in task["assignees"]], [self.alice.id])
@@ -337,7 +338,7 @@ class FlowTests(_DbTestCase):
 
     def test_shared_assignee_rules(self):
         bp_id, ids = self._blueprint()
-        [flow] = self._flow(bp_id, mode="Shared", assignee_ids=[self.alice.id],
+        [flow] = self._flow(bp_id, mode="group", assignee_ids=[self.alice.id],
                             task_items=[{"blueprint_task_id": ids["A"], "assignee_ids": [self.bob.id]}])
         self.assertEqual({a["id"] for a in flow["assignees"]}, {self.alice.id, self.bob.id})
         self.assertEqual({a["id"] for a in self._task_by_title(flow, "A")["assignees"]}, {self.alice.id, self.bob.id})
@@ -345,7 +346,7 @@ class FlowTests(_DbTestCase):
 
     def test_replica_creates_one_flow_per_assignee(self):
         bp_id, _ = self._blueprint()
-        flows = self._flow(bp_id, mode="Replica", assignee_ids=[self.alice.id, self.bob.id])
+        flows = self._flow(bp_id, mode="1-per-person", assignee_ids=[self.alice.id, self.bob.id])
         self.assertEqual(len(flows), 2)
         self.assertEqual([[a["id"] for a in f["assignees"]] for f in flows], [[self.alice.id], [self.bob.id]])
 
@@ -465,7 +466,7 @@ class FlowTests(_DbTestCase):
 
     def test_update_flow_hold_status_mode(self):
         bp_id, _ = self._blueprint()
-        [flow] = self._flow(bp_id, mode="Shared")
+        [flow] = self._flow(bp_id, mode="group")
         update = lambda changes: svc.update_flow(  # noqa: E731
             self.db, flow["id"], caller_id=self.owner.id, is_admin=False, can_edit_component=NO_EDIT, changes=changes)
         [held] = update({"is_on_hold": True})
@@ -485,7 +486,7 @@ class FlowTests(_DbTestCase):
         [flow] = self._flow(bp_id)
         flows = svc.update_flow(self.db, flow["id"], caller_id=self.owner.id, is_admin=False,
                                 can_edit_component=NO_EDIT,
-                                changes={"mode": "Replica", "assignees": [self.alice.id, self.bob.id]})
+                                changes={"mode": "1-per-person", "assignees": [self.alice.id, self.bob.id]})
         self.assertEqual(len(flows), 2)
         self.assertEqual([a["id"] for a in flows[1]["assignees"]], [self.bob.id])
 
@@ -495,50 +496,50 @@ class FlowTests(_DbTestCase):
 
     def test_mode_transitions_keep_statuses(self):
         bp_id, _ = self._blueprint()
-        [flow] = self._flow(bp_id, mode="Replica")
+        [flow] = self._flow(bp_id, mode="1-per-person")
         self._set_status(self._task_by_title(flow, "A")["id"], "In Progress")
-        for mode in ("Individual", "Shared", "Individual", "Replica", "Shared"):
+        for mode in ("1-person", "group", "1-person", "1-per-person", "group"):
             [updated] = self._update(flow["id"], {"mode": mode})
             self.assertEqual((updated["mode"], updated["status"]), (mode, "In Progress"))
             self.assertEqual(self._task_by_title(updated, "A")["status"], "In Progress")
         [shared] = self._update(flow["id"], {"assignees": [self.alice.id, self.bob.id]})
         with self.assertRaises(svc.TaskFlowError) as ctx:
-            self._update(flow["id"], {"mode": "Individual"})
+            self._update(flow["id"], {"mode": "1-person"})
         self.assertEqual(ctx.exception.code, "INVALID_MODE_TRANSITION")
         with self.assertRaises(svc.TaskFlowError) as ctx:  # one assignee left after the change isn't enough
-            self._update(flow["id"], {"mode": "Individual", "assignees": [self.alice.id]})
+            self._update(flow["id"], {"mode": "1-person", "assignees": [self.alice.id]})
         self.assertEqual(ctx.exception.code, "INVALID_MODE_TRANSITION")
 
     def test_shared_to_replica(self):
         bp_id, ids = self._blueprint()
-        [flow] = self._flow(bp_id, mode="Shared", assignee_ids=[self.alice.id, self.bob.id])
+        [flow] = self._flow(bp_id, mode="group", assignee_ids=[self.alice.id, self.bob.id])
         a, b = (self._task_by_title(flow, t)["id"] for t in "AB")
         for task_id, assignees in ((a, [self.bob.id]), (b, [])):
             svc.update_flow_task(self.db, task_id, caller_id=self.owner.id, is_admin=False,
                                  can_edit_component=NO_EDIT, changes={"assignees": assignees})
         self._set_status(a, "In Progress")
-        kept, replica = self._update(flow["id"], {"mode": "Replica"})
-        self.assertEqual((kept["id"], kept["mode"], kept["status"]), (flow["id"], "Replica", "In Progress"))
+        kept, replica = self._update(flow["id"], {"mode": "1-per-person"})
+        self.assertEqual((kept["id"], kept["mode"], kept["status"]), (flow["id"], "1-per-person", "In Progress"))
         self.assertEqual([u["id"] for u in kept["assignees"]], [self.alice.id])
         self.assertTrue(all([u["id"] for u in t["assignees"]] == [self.alice.id] for t in kept["tasks"]))
         self.assertEqual(self._task_by_title(kept, "A")["status"], "In Progress")
-        self.assertEqual((replica["mode"], replica["status"]), ("Replica", "Pending"))
+        self.assertEqual((replica["mode"], replica["status"]), ("1-per-person", "Pending"))
         self.assertEqual([u["id"] for u in replica["assignees"]], [self.bob.id])
         self.assertTrue(all(t["status"] == "Pending" for t in replica["tasks"]))
 
     def test_shared_to_replica_with_assignees(self):
         bp_id, _ = self._blueprint()
-        [flow] = self._flow(bp_id, mode="Shared", assignee_ids=[self.alice.id, self.bob.id])
-        flows = self._update(flow["id"], {"mode": "Replica", "assignees": [self.owner.id, self.bob.id]})
+        [flow] = self._flow(bp_id, mode="group", assignee_ids=[self.alice.id, self.bob.id])
+        flows = self._update(flow["id"], {"mode": "1-per-person", "assignees": [self.owner.id, self.bob.id]})
         self.assertEqual([[u["id"] for u in f["assignees"]] for f in flows], [[self.bob.id], [self.owner.id]])
         self.assertEqual(flows[0]["id"], flow["id"])
         with self.assertRaises(svc.TaskFlowError) as ctx:
-            self._update(flow["id"], {"assignees": [self.alice.id]})  # a Replica flow keeps its assignee
+            self._update(flow["id"], {"assignees": [self.alice.id]})  # a 1-per-person flow keeps its assignee
         self.assertEqual(ctx.exception.code, "INVALID_ASSIGNEES")
 
     def test_task_assignee_change_in_shared_joins_flow(self):
         bp_id, _ = self._blueprint()
-        [flow] = self._flow(bp_id, mode="Shared")
+        [flow] = self._flow(bp_id, mode="group")
         task_id = flow["tasks"][0]["id"]
         result = svc.update_flow_task(self.db, task_id, caller_id=self.owner.id, is_admin=False,
                                       can_edit_component=NO_EDIT, changes={"assignees": [self.alice.id, self.bob.id]})
@@ -659,6 +660,11 @@ class FlowTests(_DbTestCase):
         anonymous_list = svc.list_flows(self.db, self.component.id, caller_id=self.bob.id, access=EDITOR,
                                         anonymous=True)
         self.assertEqual(len(anonymous_list["flows"]), 1)
+        [listed] = anonymous_list["flows"]
+        self.assertFalse(listed["can_manage"])  # nothing is editable anonymously
+        self.assertFalse(any(t["can_edit_status"] or t["can_skip"] for t in listed["tasks"]))
+        self.assertTrue(svc.list_flows(self.db, self.component.id, caller_id=self.bob.id,
+                                       access=EDITOR)["flows"][0]["can_manage"])
         with self.assertRaises(svc.TaskFlowError) as ctx:
             read(self.alice, _Access(view=False))
         self.assertEqual(ctx.exception.status_code, 404)
@@ -717,11 +723,9 @@ class NotificationTests(_DbTestCase):
 
     def test_creation_and_assignment(self):
         bp_id, ids = self._blueprint()
-        bps.update_blueprint_task(self.db, ids["C"], caller_id=self.owner.id, is_admin=False,
-                                  changes={"notify_on_create_and_delete": False}, apply_to_existing_flows=True)
         self._clear()
-        [flow] = self._flow(bp_id, mode="Shared", assignee_ids=[self.alice.id, self.bob.id])
-        self.assertEqual(len(self._sent(self.alice, "flow_task_assigned")), 2)  # C's checkbox is off
+        [flow] = self._flow(bp_id, mode="group", assignee_ids=[self.alice.id, self.bob.id])
+        self.assertEqual(len(self._sent(self.alice, "flow_task_assigned")), 3)
         self.assertEqual(self._sent(self.owner), [])  # the actor
         self.assertTrue(all(n.category == "tasks" and n.component_id == self.component.id
                             for n in self._sent(self.alice)))
@@ -731,11 +735,26 @@ class NotificationTests(_DbTestCase):
         self.assertEqual(len(self._sent(self.bob, "flow_task_unassigned")), 1)
         self.assertEqual(len(self._sent(self.owner, "flow_task_assignees_changed")), 1)
         self.assertEqual(self._sent(self.alice), [])
+        settings = lambda **changes: bps.update_blueprint(  # noqa: E731
+            self.db, bp_id, caller_id=self.owner.id, is_admin=False, changes=changes, apply_to_existing_flows=True)
+        assign = lambda ids_: svc.update_flow_task(  # noqa: E731
+            self.db, self._task_by_title(flow, "A")["id"], caller_id=self.carol.id, is_admin=True,
+            can_edit_component=NO_EDIT, changes={"assignees": ids_})
+        settings(notify_assignee_on_create_and_delete=False)
+        self._clear()
+        assign([self.alice.id, self.bob.id])
+        self.assertEqual(self._sent(self.bob), [])  # shared by every task of the flow
+        self.assertEqual(len(self._sent(self.owner, "flow_task_assignees_changed")), 1)
+        settings(notify_flow_owners_on_assignment=False, notify_assignee_on_create_and_delete=True)
+        self._clear()
+        assign([self.alice.id])
+        self.assertEqual(len(self._sent(self.bob, "flow_task_unassigned")), 1)
+        self.assertEqual(self._sent(self.owner), [])
 
     def test_status_and_enablement(self):
         bp_id, ids = self._blueprint()
-        bps.update_blueprint_task(self.db, ids["B"], caller_id=self.owner.id, is_admin=False,
-                                  changes={"notification_cadence": "never"}, apply_to_existing_flows=True)
+        bps.update_blueprint(self.db, bp_id, caller_id=self.owner.id, is_admin=False,
+                             changes={"assignee_notification_cadence": "never"}, apply_to_existing_flows=True)
         [flow] = self._flow(bp_id)
         self._clear()
         self._set_status(self._task_by_title(flow, "A")["id"], "Completed", caller=self.alice)
@@ -745,7 +764,7 @@ class NotificationTests(_DbTestCase):
         self.assertEqual(self._sent(self.alice, "flow_task_enabled"), [])
         self._clear()
         self._set_status(self._task_by_title(flow, "B")["id"], "In Progress", caller=self.carol, is_admin=True)
-        self.assertEqual(self._sent(self.alice, "flow_task_status_changed"), [])  # B's cadence is never
+        self.assertEqual(self._sent(self.alice, "flow_task_status_changed"), [])  # the cadence is never
         self.assertEqual(len(self._sent(self.owner, "flow_task_status_changed")), 1)  # the owner ignores cadence
         self._clear()
         self._set_status(self._task_by_title(flow, "B")["id"], "Completed", caller=self.alice)
@@ -767,20 +786,21 @@ class NotificationTests(_DbTestCase):
         self.assertEqual(len(self._sent(self.owner, "flow_on_hold")), 1)
         update({"is_on_hold": False})
         self.assertEqual(len(self._sent(self.alice, "flow_released")), 1)
-        update({"mode": "Shared"})
+        update({"mode": "group"})
         self.assertEqual(len(self._sent(self.owner, "flow_mode_changed")), 1)
         self.assertEqual(self._sent(self.alice, "flow_mode_changed"), [])
         self._clear()
         svc.delete_flow(self.db, flow["id"], caller_id=self.carol.id, is_admin=True, can_edit_component=NO_EDIT)
-        self.assertEqual(len(self._sent(self.alice, "flow_task_deleted")), 2)  # A is Completed
-        self.assertEqual(len(self._sent(self.owner, "flow_task_deleted")), 2)
+        for user in (self.alice, self.owner):  # once per flow, not per task
+            self.assertEqual(len(self._sent(user, "flow_deleted")), 1)
+            self.assertEqual(self._sent(user, "flow_task_deleted"), [])
 
     def test_shared_to_replica(self):
         bp_id, _ = self._blueprint([{"key": "a", "title": "A"}])
-        [flow] = self._flow(bp_id, mode="Shared", assignee_ids=[self.alice.id, self.bob.id])
+        [flow] = self._flow(bp_id, mode="group", assignee_ids=[self.alice.id, self.bob.id])
         self._clear()
         svc.update_flow(self.db, flow["id"], caller_id=self.owner.id, is_admin=False, can_edit_component=NO_EDIT,
-                        changes={"mode": "Replica"})
+                        changes={"mode": "1-per-person"})
         self.assertEqual(len(self._sent(self.bob, "flow_task_unassigned")), 1)
         self.assertEqual(len(self._sent(self.bob, "flow_task_assigned")), 1)  # their new replica
         self.assertEqual(self._sent(self.alice), [])
@@ -800,14 +820,16 @@ class NotificationTests(_DbTestCase):
         for user in (self.owner, self.bob, self.alice):
             self.assertEqual(len(self._sent(user, "flow_task_updated")), 1)
         self._clear()
-        bps.update_blueprint_task(self.db, ids["A"], changes={"notification_cadence": "never"}, **admin,
-                                  apply_to_existing_flows=True)
-        self.assertEqual(self._sent(self.alice), [])  # settings alone notify nobody
+        cadence = lambda value: bps.update_blueprint(  # noqa: E731
+            self.db, bp_id, changes={"assignee_notification_cadence": value}, **admin, apply_to_existing_flows=True)
+        cadence("never")
+        self.assertEqual(self.db.query(NotificationV2).all(), [])  # settings alone notify nobody
         bps.update_blueprint_task(self.db, ids["C"], changes={"prerequisite_task_ids": [ids["A"]]}, **admin,
                                   apply_to_existing_flows=True)
-        self.assertEqual(len(self._sent(self.alice, "flow_task_updated")), 2)  # B and C; A's cadence is never
+        self.assertEqual(self._sent(self.alice, "flow_task_updated"), [])  # the cadence is never
         for user in (self.owner, self.bob):  # owners regardless of the cadence: A, B and C
             self.assertEqual(len(self._sent(user, "flow_task_updated")), 3)
+        cadence("always")
         self._clear()
         new = bps.create_blueprint_task(self.db, flow_blueprint_id=bp_id, fields={"title": "D"},
                                         prerequisite_task_ids=[], dependent_task_ids=[], **admin,
@@ -823,8 +845,9 @@ class NotificationTests(_DbTestCase):
         self._clear()
         bps.delete_blueprint(self.db, bp_id, **admin)
         self.assertEqual(len(self._sent(self.bob, "flow_blueprint_deleted")), 1)
-        self.assertEqual(len(self._sent(self.alice, "flow_task_deleted")), 3)
-        self.assertEqual(self._sent(self.bob, "flow_task_deleted"), [])
+        self.assertEqual(len(self._sent(self.alice, "flow_deleted")), 1)
+        self.assertEqual(self._sent(self.alice, "flow_task_deleted"), [])
+        self.assertEqual(self._sent(self.bob, "flow_deleted"), [])  # the blueprint notification only
 
 
     def test_category_ids_in_updates_notify_once(self):
@@ -920,6 +943,121 @@ class NotificationTests(_DbTestCase):
         self.assertRegex(excerpt(self.bob, "flow_task_status_changed"),
                          r"changed the status of the task A2 in the flow Onboarding 2 from \w[\w ]* to Completed$")
 
+
+class FlowOwnerSettingsTests(_DbTestCase):
+    SETTINGS = bps.NOTIFICATION_SETTINGS
+    _sent, _clear = NotificationTests._sent, NotificationTests._clear
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.carol = self._user("carol@renphil.org")
+        self.db.commit()
+        self.granted.add(self.carol.id)
+
+    def _setup(self, **settings):
+        """A blueprint (owner) with settings off; a flow owned by Bob, assigned to Alice."""
+        bp_id, ids = self._blueprint()
+        if settings:
+            bps.update_blueprint(self.db, bp_id, caller_id=self.owner.id, is_admin=False, changes=settings,
+                                 apply_to_existing_flows=True)
+        [flow] = self._flow(bp_id, caller_id=self.bob.id)
+        self._clear()
+        return bp_id, ids, flow
+
+    def test_defaults_and_updates(self):
+        result = bps.create_blueprint(self.db, caller_id=self.owner.id, title="T", description=None, tasks=[],
+                                      settings={"notify_flow_owners_on_hold": False})
+        self.assertEqual(result["blueprint"]["notification_settings"], {
+            "flow_owners": {s: s != "notify_flow_owners_on_hold" for s in bps.FLOW_OWNER_SETTINGS},
+            "assignees": {"assignee_notification_cadence": "always", "notify_assignee_on_create_and_delete": True},
+        })
+        bp_id, _, _ = self._setup()
+        admin = dict(caller_id=self.carol.id, is_admin=True)
+        result = bps.update_blueprint(self.db, bp_id, changes={"notify_flow_owners_on_bp_change": False,
+                                                               "assignee_notification_cadence": "on_status_change"},
+                                      **admin, apply_to_existing_flows=True)
+        self.assertFalse(result["created_version"])
+        settings = result["blueprint"]["notification_settings"]
+        self.assertFalse(settings["flow_owners"]["notify_flow_owners_on_bp_change"])
+        self.assertEqual(settings["assignees"]["assignee_notification_cadence"], "on_status_change")
+        self.assertEqual(self.db.query(NotificationV2).all(), [])  # settings changes notify no one
+        result = bps.update_blueprint(self.db, bp_id, changes={"notify_flow_owners_on_hold": False}, **admin,
+                                      apply_to_existing_flows=False)
+        self.assertTrue(result["created_version"])
+        version = result["blueprint"]["notification_settings"]
+        self.assertFalse(version["flow_owners"]["notify_flow_owners_on_bp_change"])  # copied
+        self.assertEqual(version["assignees"]["assignee_notification_cadence"], "on_status_change")
+        self.assertFalse(version["flow_owners"]["notify_flow_owners_on_hold"])
+        self.assertTrue(self.db.get(FlowBlueprintV2, bp_id).notify_flow_owners_on_hold)
+        for bad in ({"notify_flow_owners_on_hold": None}, {"assignee_notification_cadence": "weekly"}):
+            with self.assertRaises(svc.TaskFlowError):
+                bps.update_blueprint(self.db, bp_id, changes=bad, **admin, apply_to_existing_flows=True)
+
+    def test_flow_delete_settings(self):
+        delete = lambda flow: svc.delete_flow(  # noqa: E731
+            self.db, flow["id"], caller_id=self.carol.id, is_admin=True, can_edit_component=NO_EDIT)
+        _, _, flow = self._setup(notify_flow_owners_on_flow_delete=False)
+        delete(flow)
+        self.assertEqual(self._sent(self.bob), [])
+        self.assertEqual(len(self._sent(self.alice, "flow_deleted")), 1)
+        bp_id, _ = self._blueprint(title="Other")
+        bps.update_blueprint(self.db, bp_id, caller_id=self.owner.id, is_admin=False,
+                             changes={"notify_assignee_on_create_and_delete": False}, apply_to_existing_flows=True)
+        [flow] = self._flow(bp_id, caller_id=self.bob.id)
+        self._clear()
+        delete(flow)
+        self.assertEqual(self._sent(self.alice), [])
+        self.assertEqual(len(self._sent(self.bob, "flow_deleted")), 1)
+
+    def test_mode_change_off(self):
+        _, _, flow = self._setup(notify_flow_owners_on_mode_change=False)
+        svc.update_flow(self.db, flow["id"], caller_id=self.carol.id, is_admin=True, can_edit_component=NO_EDIT,
+                        changes={"mode": "group"})
+        self.assertEqual(self._sent(self.bob, "flow_mode_changed"), [])
+
+    def test_bp_change_off(self):
+        bp_id, ids, flow = self._setup(notify_flow_owners_on_bp_change=False)
+        admin = dict(caller_id=self.carol.id, is_admin=True, apply_to_existing_flows=True)
+        bps.update_blueprint(self.db, bp_id, changes={"title": "Onboarding 2"}, **admin)
+        bps.update_blueprint_task(self.db, ids["A"], changes={"title": "A2"}, **admin)
+        bps.create_blueprint_task(self.db, flow_blueprint_id=bp_id, fields={"title": "D"},
+                                  prerequisite_task_ids=[], dependent_task_ids=[], **admin)
+        self.assertEqual(self._sent(self.bob), [])
+        self.assertEqual(len(self._sent(self.owner)), 3)  # the blueprint owner
+        self.assertEqual(len(self._sent(self.alice, "flow_task_updated")), 1)  # as assignee
+
+    def test_status_and_enable_off(self):
+        _, _, flow = self._setup(notify_flow_owners_on_task_status_change=False)
+        self._set_status(self._task_by_title(flow, "A")["id"], "Completed", caller=self.carol, is_admin=True)
+        self.assertEqual(self._sent(self.bob, "flow_task_status_changed"), [])
+        self.assertEqual(len(self._sent(self.bob, "flow_task_enabled")), 1)
+        self.assertEqual(len(self._sent(self.alice, "flow_task_status_changed")), 1)
+        bp_id, _ = self._blueprint(title="Other")
+        bps.update_blueprint(self.db, bp_id, caller_id=self.owner.id, is_admin=False,
+                             changes={"notify_flow_owners_on_task_enable": False}, apply_to_existing_flows=True)
+        [flow] = self._flow(bp_id, caller_id=self.bob.id)
+        self._clear()
+        self._set_status(self._task_by_title(flow, "A")["id"], "Completed", caller=self.carol, is_admin=True)
+        self.assertEqual(self._sent(self.bob, "flow_task_enabled"), [])
+        self.assertEqual(len(self._sent(self.bob, "flow_task_status_changed")), 1)
+        self.assertEqual(len(self._sent(self.alice, "flow_task_enabled")), 1)
+
+    def test_hold_off(self):
+        off = {"notify_flow_owners_on_hold": False}
+        solo_bp, _ = self._blueprint()
+        shared_bp, _ = self._blueprint(title="Other")
+        for bp_id in (solo_bp, shared_bp):
+            bps.update_blueprint(self.db, bp_id, caller_id=self.owner.id, is_admin=False, changes=off,
+                                 apply_to_existing_flows=True)
+        [solo] = self._flow(solo_bp, caller_id=self.bob.id)
+        [shared] = self._flow(shared_bp, caller_id=self.bob.id, mode="group",
+                              assignee_ids=[self.alice.id, self.bob.id])
+        self._clear()
+        for flow in (solo, shared):
+            svc.update_flow(self.db, flow["id"], caller_id=self.carol.id, is_admin=True, can_edit_component=NO_EDIT,
+                            changes={"is_on_hold": True})
+        self.assertEqual(len(self._sent(self.alice, "flow_on_hold")), 2)
+        self.assertEqual(len(self._sent(self.bob, "flow_on_hold")), 1)  # as an assignee of the shared flow
 
 class CategoryTests(_DbTestCase):
     def _category(self, name, caller=None):
@@ -1300,6 +1438,34 @@ class RouterTests(_DbTestCase):
         self.assertEqual(r.json()["deleted_ids"], [flow["id"]])
 
 
+    def test_blueprint_writes_under_view_as(self):
+        bp_id, ids = self._blueprint()
+        app.dependency_overrides[get_view_as_anonymous] = lambda: True
+        q = "?apply_to_existing_flows=true"
+        for method, path, body in (
+            ("POST", "/v2/flow-blueprints", {"title": "New"}),
+            ("PATCH", f"/v2/flow-blueprints/{bp_id}{q}", {"title": "Renamed"}),
+            ("DELETE", f"/v2/flow-blueprints/{bp_id}", None),
+            ("POST", f"/v2/flow-blueprints/tasks{q}", {"flow_blueprint_id": bp_id, "title": "D"}),
+            ("PATCH", f"/v2/flow-blueprints/tasks/{ids['A']}{q}", {"title": "A2"}),
+            ("DELETE", f"/v2/flow-blueprints/tasks/{ids['A']}{q}", None),
+            ("POST", f"/v2/flow-blueprints/{bp_id}/categories{q}", {"category_ids": [1]}),
+        ):
+            r = self.client.request(method, path, json=body)
+            self.assertEqual(r.status_code, 403, f"{method} {path}: {r.text}")
+            self.assertEqual(r.json()["detail"]["code"], "VIEW_AS_ANONYMOUS_READ_ONLY")
+        self.assertEqual(self.client.get("/v2/flow-blueprints?anonymous=true").status_code, 200)
+        app.dependency_overrides[get_view_as_anonymous] = lambda: False
+        # Someone else's blueprint: editable only when the selected pairs are Admin on All Scopes.
+        other = bps.create_blueprint(self.db, caller_id=self.alice.id, title="Theirs", description=None, tasks=[])
+        url = f"/v2/flow-blueprints/{other['blueprint']['id']}{q}"
+        app.dependency_overrides[get_view_as_selection] = lambda: SimpleNamespace(targets=[], view_as_from=None)
+        for admin, status in ((False, 403), (True, 200)):
+            with patch.object(flow_blueprints_router.view_as_service, "any_pair_is_hub_admin",
+                              lambda *_a, _v=admin, **_k: _v):
+                r = self.client.patch(url, json={"description": "x"})
+            self.assertEqual(r.status_code, status, r.text)
+
     def test_edits_require_apply_to_existing_flows(self):
         bp_id, ids = self._blueprint()
         r = self.client.patch(f"/v2/flow-blueprints/{bp_id}", json={"title": "X"})
@@ -1311,6 +1477,30 @@ class RouterTests(_DbTestCase):
         r = self.client.delete(f"/v2/flow-blueprints/tasks/{ids['C']}", params=APPLY)
         self.assertEqual(r.json(), {"success": True, "deleted_id": ids["C"], "flow_blueprint_id": bp_id,
                                     "created_version": False})
+
+    def test_notification_settings_route(self):
+        r = self.client.post("/v2/flow-blueprints", json={
+            "title": "Onboarding",
+            "notification_settings": {"assignees": {"assignee_notification_cadence": "never"}},
+        })
+        self.assertEqual(r.status_code, 201, r.text)
+        settings = r.json()["blueprint"]["notification_settings"]
+        self.assertEqual(settings["assignees"], {"assignee_notification_cadence": "never",
+                                                 "notify_assignee_on_create_and_delete": True})
+        self.assertTrue(all(settings["flow_owners"].values()))
+        bp_id = r.json()["blueprint"]["id"]
+        r = self.client.patch(f"/v2/flow-blueprints/{bp_id}?apply_to_existing_flows=true", json={
+            "notification_settings": {"flow_owners": {"notify_flow_owners_on_mode_change": False}},
+        })
+        self.assertEqual(r.status_code, 200, r.text)
+        settings = r.json()["blueprint"]["notification_settings"]
+        self.assertFalse(settings["flow_owners"]["notify_flow_owners_on_mode_change"])
+        self.assertTrue(settings["flow_owners"]["notify_flow_owners_on_hold"])  # untouched
+        self.assertEqual(settings["assignees"]["assignee_notification_cadence"], "never")
+        r = self.client.post("/v2/flow-blueprints", json={"title": "Other", "tasks": [
+            {"key": "a", "title": "A", "notification_cadence": "never"},
+        ]})
+        self.assertNotIn("notification_cadence", r.json()["tasks"][0])  # no longer a task setting
 
     def test_flow_count_route(self):
         bp_id, _ = self._blueprint()

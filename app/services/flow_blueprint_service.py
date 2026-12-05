@@ -31,6 +31,11 @@ prerequisites and dependents replaces their direct edges with the path
 through it; deleting a task links its prerequisites directly to its
 dependents.
 
+Notification settings live on the blueprint (one value per version): who
+of its flows' owners are notified of what (``FLOW_OWNER_SETTINGS``), and
+how the assignees of every task of its flows are (``ASSIGNEE_SETTINGS``).
+Changing them follows the same versioning and notifies no one.
+
 Notifications: ``task_flow_notification_service``.
 """
 
@@ -93,18 +98,21 @@ from app.services.task_flow_notification_service import (
 from app.services.task_notification_service import NOTIFICATION_CADENCES
 
 BLUEPRINT_FIELDS = ("title", "description")
-BLUEPRINT_TASK_FIELDS = (
-    "title",
-    "description",
-    "editable_by_assignee",
-    "editable_via_webhook",
-    "notification_cadence",
-    "notify_on_create_and_delete",
+# Whether the owners of a blueprint's flows are notified of each event.
+FLOW_OWNER_SETTINGS = (
+    "notify_flow_owners_on_bp_change",
+    "notify_flow_owners_on_hold",
+    "notify_flow_owners_on_task_status_change",
+    "notify_flow_owners_on_task_enable",
+    "notify_flow_owners_on_assignment",
+    "notify_flow_owners_on_mode_change",
+    "notify_flow_owners_on_flow_delete",
 )
-BOOLEAN_FIELDS = ("editable_by_assignee", "editable_via_webhook", "notify_on_create_and_delete")
-# The blueprint task fields whose change sends the "updated the task"
-# notification; the notification settings themselves send none.
-DETAIL_FIELDS = ("title", "description", "editable_by_assignee", "editable_via_webhook")
+# How the assignees of every task of a blueprint's flows are notified.
+ASSIGNEE_SETTINGS = ("assignee_notification_cadence", "notify_assignee_on_create_and_delete")
+NOTIFICATION_SETTINGS = FLOW_OWNER_SETTINGS + ASSIGNEE_SETTINGS
+BLUEPRINT_TASK_FIELDS = ("title", "description", "editable_by_assignee", "editable_via_webhook")
+BOOLEAN_FIELDS = ("editable_by_assignee", "editable_via_webhook")
 _VERSION_SUFFIX = re.compile(r"\s*\(v\d+\)$")
 
 
@@ -134,6 +142,38 @@ def _version_title(title: str, version: int) -> str:
     return f"{_VERSION_SUFFIX.sub('', title)} (v{version})"
 
 
+def _clean_settings(fields: dict[str, Any]) -> dict[str, Any]:
+    """Validate the blueprint notification settings present in ``fields``."""
+    values: dict[str, Any] = {}
+    for setting in NOTIFICATION_SETTINGS:
+        if setting in fields:
+            if fields[setting] is None:
+                raise TaskFlowError(422, f"{setting} cannot be null", "INVALID_VALUE")
+            values[setting] = fields[setting] if setting == "assignee_notification_cadence" else bool(fields[setting])
+    cadence = values.get("assignee_notification_cadence")
+    if cadence is not None and cadence not in NOTIFICATION_CADENCES:
+        raise TaskFlowError(
+            422,
+            f"Invalid assignee_notification_cadence {cadence!r}. Supported values: {', '.join(NOTIFICATION_CADENCES)}",
+            "INVALID_NOTIFICATION_CADENCE",
+        )
+    return values
+
+
+def _settings_payload(blueprint: FlowBlueprintV2) -> dict[str, dict[str, Any]]:
+    """The notification settings, grouped by who they notify."""
+    def value(setting: str) -> Any:
+        current = getattr(blueprint, setting)
+        if setting == "assignee_notification_cadence":
+            return current or "always"
+        return current is not False
+
+    return {
+        "flow_owners": {setting: value(setting) for setting in FLOW_OWNER_SETTINGS},
+        "assignees": {setting: value(setting) for setting in ASSIGNEE_SETTINGS},
+    }
+
+
 def _clean_task_fields(fields: dict[str, Any]) -> dict[str, Any]:
     """Validate the blueprint task fields present in ``fields``."""
     values: dict[str, Any] = {}
@@ -141,15 +181,6 @@ def _clean_task_fields(fields: dict[str, Any]) -> dict[str, Any]:
         values["title"] = _validate_title(fields["title"])
     if "description" in fields:
         values["description"] = fields["description"]
-    if "notification_cadence" in fields:
-        cadence = fields["notification_cadence"]
-        if cadence not in NOTIFICATION_CADENCES:
-            raise TaskFlowError(
-                422,
-                f"Invalid notification_cadence {cadence!r}. Supported values: {', '.join(NOTIFICATION_CADENCES)}",
-                "INVALID_NOTIFICATION_CADENCE",
-            )
-        values["notification_cadence"] = cadence
     for flag in BOOLEAN_FIELDS:
         if flag in fields:
             if fields[flag] is None:
@@ -300,6 +331,7 @@ def _new_version(
         root_blueprint_id=root_id,
         based_on_blueprint_id=source.id,
         version=latest + 1,
+        **{setting: getattr(source, setting) for setting in NOTIFICATION_SETTINGS},
     )
     db.add(version)
     db.flush()
@@ -378,6 +410,7 @@ def _serialize_blueprint(
         "root_blueprint_id": blueprint.root_blueprint_id or blueprint.id,
         "based_on_blueprint_id": blueprint.based_on_blueprint_id,
         "version": blueprint.version or 1,
+        "notification_settings": _settings_payload(blueprint),
         "owner": user_summary(users, blueprint.owner_id),
         "created_at": blueprint.created_at,
         "last_updated_at": blueprint.last_updated_at,
@@ -402,8 +435,6 @@ def _serialize_tasks(db: Session, tasks: list[BlueprintTaskV2]) -> list[dict[str
             "last_updated_by": user_summary(users, task.last_updated_by),
             "editable_by_assignee": task.editable_by_assignee,
             "editable_via_webhook": task.editable_via_webhook,
-            "notification_cadence": task.notification_cadence,
-            "notify_on_create_and_delete": task.notify_on_create_and_delete,
             "prerequisite_task_ids": prerequisites_of(edges, task.id),
             "dependent_task_ids": dependents_of(edges, task.id),
         }
@@ -448,6 +479,7 @@ def create_blueprint(
     title: str,
     description: str | None,
     category_ids: list[int] | None = None,
+    settings: dict[str, Any] | None = None,
     tasks: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Create a blueprint (caller = owner) with its tasks and categories.
@@ -456,6 +488,7 @@ def create_blueprint(
     Each returned task carries its ``key``."""
     title = _validate_title(title)
     _require_unique_title(db, title)
+    settings = _clean_settings(settings or {})
     keys = [item["key"] for item in tasks]
     if len(set(keys)) != len(keys):
         raise TaskFlowError(422, "Task keys must be unique", "DUPLICATE_TASK_KEY")
@@ -487,6 +520,7 @@ def create_blueprint(
             created_at=now,
             last_updated_at=now,
             last_updated_by=caller_id,
+            **settings,
         )
         db.add(blueprint)
         db.flush()
@@ -531,19 +565,24 @@ def update_blueprint(
 ) -> dict[str, Any]:
     """Owner or Admin on All Scopes. Bumps the blueprint's and its flows' last
     update. ``category_ids`` replaces the categories; removed ones leave its
-    tasks too (edits of those tasks)."""
+    tasks too (edits of those tasks). The notification settings follow the
+    same versioning, without notifying."""
     blueprint = get_blueprint(db, blueprint_id)
     _require_blueprint_manager(blueprint, caller_id, is_admin, "update it")
     category_ids = (
         require_categories(db, changes.get("category_ids") or []) if "category_ids" in changes else None
     )
+    settings = _clean_settings(changes)
     changes = {k: v for k, v in changes.items() if k in BLUEPRINT_FIELDS}
-    if not changes and category_ids is None:
+    if not changes and category_ids is None and not settings:
         raise TaskFlowError(400, "No updatable fields were provided", "NO_CHANGES")
     if "title" in changes:
         changes["title"] = _validate_title(changes["title"])
-    if not describe_detail_changes({f: getattr(blueprint, f) for f in BLUEPRINT_FIELDS}, changes) and (
-        category_ids is None or set(category_ids) == _blueprint_category_ids(db, blueprint.id)
+    settings = {k: v for k, v in settings.items() if getattr(blueprint, k) != v}
+    if (
+        not describe_detail_changes({f: getattr(blueprint, f) for f in BLUEPRINT_FIELDS}, changes)
+        and (category_ids is None or set(category_ids) == _blueprint_category_ids(db, blueprint.id))
+        and not settings
     ):
         return {**_blueprint_payload(db, blueprint), "created_version": False}
 
@@ -554,8 +593,12 @@ def update_blueprint(
         blueprint, _ = _version_to_edit(db, blueprint, apply_to_existing_flows, caller_id=caller_id, now=now)
         if "title" in changes:
             _require_unique_title(db, changes["title"], exclude_id=blueprint.id)
-        for field, value in changes.items():
+        for field, value in {**changes, **settings}.items():
             setattr(blueprint, field, value)
+        if settings:
+            # Not described: settings changes don't notify.
+            blueprint.last_updated_at = now
+            blueprint.last_updated_by = caller_id
         described = describe_detail_changes(old, changes)
         added, removed, removed_by_task = (
             _set_blueprint_categories(db, blueprint.id, category_ids) if category_ids is not None else ([], [], {})
@@ -599,7 +642,7 @@ def delete_blueprint(db: Session, blueprint_id: int, *, caller_id: int, is_admin
         tasks_by_flow = flow_tasks(db, [f.id for f in flows])
         for flow in flows:
             # The flow owners hear of it through the blueprint notification.
-            notifier.tasks_deleted(flow, tasks_by_flow[flow.id], notify_owner=False)
+            notifier.flow_deleted(flow, tasks_by_flow[flow.id], notify_owner=False)
         instance_ids = (
             [row[0] for row in db.query(TaskV2.id).filter(TaskV2.blueprint_task_id.in_(task_ids)).all()]
             if task_ids
@@ -803,8 +846,7 @@ def update_blueprint_task(
         db.flush()
         propagate_task_fields(db, task.id, changed, caller_id=caller_id, now=now)
         propagate_edge_changes(db, blueprint.id, added, removed, caller_id=caller_id, now=now)
-        # Notification settings changes aren't described: they don't notify.
-        own = describe_detail_changes(old, {f: v for f, v in changed.items() if f in DETAIL_FIELDS})
+        own = describe_detail_changes(old, changed)
         own += describe_categories(
             category_names(db, [*added_categories, *removed_categories]), added_categories, removed_categories
         )
