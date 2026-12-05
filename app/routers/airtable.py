@@ -3165,12 +3165,32 @@ def _field_id_hook_on() -> bool:
     return bool(on) and get_cache_service().enabled
 
 
+# GF-2 G2.5: after the age check's read was REFUSED for a widget with a
+# record (or its table was not in the base), that token is not tried on that
+# table again for this long: no age-check read, no used-tables query, and
+# (the same per-token schema marker) no live read from the resolve step or a
+# viewer with that token. Another token on the table is not stopped; a new
+# token on the widget reads at once (the token's fingerprint is in the key).
+# A transient failure keeps the 60 s marker. Separate from the per-component
+# `_field_id_sync_refused_key` below, which is for widgets WITHOUT a record.
+_FIELD_LIST_HOLD_SECONDS = 3600
+
+
+def _rollback_quietly(db: Session) -> None:
+    """Roll the request's session back after a caught database error, so the
+    next widget of a sweep doesn't run in an aborted transaction (G2.6)."""
+    try:
+        db.rollback()
+    except Exception as exc:
+        logger.warning("Airtable cache refresh: rollback failed (%s)", type(exc).__name__)
+
+
 async def _refresh_field_list_if_old(
     db: Session,
     airtable_service: AirtableService,
     bundle: AirtableComponentBundle,
     source_url: str,
-) -> None:
+) -> bool:
     """The hook's age check (FI-5, design §3.2), before the resolve step.
 
     Only for a widget with a `fieldNames` record (one without reads live
@@ -3183,24 +3203,43 @@ async def _refresh_field_list_if_old(
     here, at most once per base per age window. The resolve step then reads
     the fresh entry. Never writes FI-4's per-component memory (only the
     read paths' `confirm_deleted` does); the fresh `read_at` does make the
-    list "read just now" for FI-4 for a minute, which is intended."""
+    list "read just now" for FI-4 for a minute, which is intended.
+
+    Returns True while this widget's token is HELD off the table
+    (`_FIELD_LIST_HOLD_SECONDS`, GF-2 G2.5): its read was refused or the
+    table is gone. Then nothing is read or queried, and the hook reports the
+    widget `no_permission` rather than `failed`."""
     if getattr(bundle, "field_names", None) is None:
-        return
+        return False
     table = airtable_table_of(source_url)
     if table is None:
-        return
+        return False
     base_id, table_id = table
+    if await airtable_service.field_list_held(
+        base_id=base_id, table_id=table_id, api_key=bundle.pat
+    ):
+        return True
     max_age = getattr(get_settings(), "AIRTABLE_FIELD_LIST_MAX_AGE_SECONDS", 3600)
     if not await airtable_service.field_list_needs_refresh(
         base_id=base_id, table_id=table_id, api_key=bundle.pat, max_age_seconds=max_age
     ):
-        return
-    used = await asyncio.to_thread(airtable_tables_in_use, db, base_id)
+        return False
+    try:
+        used = await asyncio.to_thread(airtable_tables_in_use, db, base_id)
+    except Exception:
+        # G2.6: a failed query leaves the request's transaction aborted on
+        # Postgres; the rest of a sweep shares this session.
+        logger.exception(
+            "Airtable cache refresh hook: used-tables query failed (base=%s)", base_id
+        )
+        await asyncio.to_thread(_rollback_quietly, db)
+        used = set()
     _list, status_ = await airtable_service.refresh_field_list(
         base_id=base_id,
         table_id=table_id,
         api_key=bundle.pat,
         also_cache=sorted(used - {table_id}),
+        hold_seconds=_FIELD_LIST_HOLD_SECONDS,
     )
     logger.info(
         "Airtable cache refresh hook: field list of base=%s table=%s re-read (%s, %d other "
@@ -3209,6 +3248,9 @@ async def _refresh_field_list_if_old(
         table_id,
         status_,
         len(used - {table_id}),
+    )
+    return _list is None and await airtable_service.field_list_held(
+        base_id=base_id, table_id=table_id, api_key=bundle.pat
     )
 
 
@@ -3298,11 +3340,14 @@ async def _refresh_one(
             # for a widget that isn't configured yet.
             return "skipped"
 
+        held = False
         if hook:
             # The hook's age check (FI-5): a fresh list for the resolve step
             # below. Never fails the warm.
             try:
-                await _refresh_field_list_if_old(db, airtable_service, bundle, source_url)
+                held = await _refresh_field_list_if_old(
+                    db, airtable_service, bundle, source_url
+                )
             except Exception:
                 logger.exception(
                     "Airtable cache refresh hook: age check failed (link=%s)", link
@@ -3311,9 +3356,26 @@ async def _refresh_one(
         # The SAME resolve step every reader runs (FI-3), so the warmed key
         # is the key a viewer reads. `check_sync` only adds the in-memory
         # `needs_sync` (FI-5); the resolved settings and key are the same.
-        resolution = await _resolve_widget_read(
-            airtable_service, bundle, source_url, check_sync=hook
-        )
+        try:
+            resolution = await _resolve_widget_read(
+                airtable_service, bundle, source_url, check_sync=hook
+            )
+            hook_resolution: ReadResolution | None = resolution
+        except Exception:
+            if not hook:
+                raise
+            # G2.6: the hook's sync check (`plan_read(check_sync=True)`)
+            # raised. Warm as the hook-off path would; the hook reports
+            # `failed` (resolution None), never a cache counter.
+            logger.exception(
+                "Airtable cache refresh hook: field ID check failed, warming without it "
+                "(link=%s)",
+                link,
+            )
+            resolution = await _resolve_widget_read(
+                airtable_service, bundle, source_url, check_sync=False
+            )
+            hook_resolution = None
         stored = resolution.settings
         try:
             outcome = await airtable_service.warm_widget_cache(
@@ -3353,8 +3415,17 @@ async def _refresh_one(
                 counter = "failed"
         if hook:
             field_id_outcome = await _field_id_hook(
-                airtable_service, link, bundle, source_url, resolution
+                airtable_service, link, bundle, source_url, hook_resolution
             )
+            if (
+                held
+                and field_id_outcome == "failed"
+                and hook_resolution is not None
+                and not getattr(bundle, "legacy", False)
+            ):
+                # G2.5: held off its table (refused, or the table is gone):
+                # a known state, not a failure.
+                field_id_outcome = "no_permission"
             if field_id_outcome is not None and field_ids is not None:
                 field_ids[field_id_outcome] = field_ids.get(field_id_outcome, 0) + 1
         return counter
@@ -3445,7 +3516,22 @@ async def refresh_airtable_widget_cache(
         counts[await _refresh_one(db, airtable_service, target, field_ids)] += 1
 
     response: dict[str, Any] = dict(counts)
-    if _field_id_hook_on():
+    try:
+        hook_on = _field_id_hook_on()
+    except Exception:
+        # G2.6: never lose the run's summary over the setting check; keep
+        # the counts the hook collected.
+        logger.exception("Airtable cache refresh: field ID hook setting check failed")
+        hook_on = bool(field_ids)
+    if field_ids.get("failed"):
+        # The cache updater only logs the dict: this line is what can be
+        # searched for (G2.6).
+        logger.warning(
+            "Airtable cache refresh hook: field_ids failed: %d (link=%s)",
+            field_ids["failed"],
+            link if link is not None else "(sweep)",
+        )
+    if hook_on:
         response["field_ids"] = field_ids
     response["elapsed_seconds"] = round(time.monotonic() - started, 1)
     return response

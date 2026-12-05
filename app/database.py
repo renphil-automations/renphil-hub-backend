@@ -87,6 +87,9 @@ engine = create_engine(
     pool_size=_pool_size,
     max_overflow=_max_overflow,
     pool_timeout=_pool_timeout,
+    # A statement error's message keeps the SQL but not the bound values
+    # (GF-2 G2.4): a row's data can hold an Airtable token.
+    hide_parameters=True,
     connect_args={"connect_timeout": 10, "keepalives": 1, "keepalives_idle": 30,
                   "keepalives_interval": 10, "keepalives_count": 3},
 )
