@@ -11,7 +11,8 @@ When a notification is sent:
 
 * Blueprint edited, deleted, or a blueprint task added / removed — always:
   the blueprint owner and the owners of its flows. A change saved as a new
-  version (no flows yet) also sends "version created" to the owner. The
+  version: "version created" to the owner of the version it was copied
+  from; the caller owns the new version. The
   tasks this adds or deletes in each flow notify only their assignees
   (below).
 * Blueprint task edited (details or prerequisite edges; for an edge, both
@@ -200,11 +201,12 @@ class FlowNotifier(TaskNotifier):
         )
 
     def version_created(self, version: FlowBlueprintV2, source: FlowBlueprintV2) -> None:
-        """A change saved as a new version: its owner (it has no flows yet)."""
-        self.blueprint_event(
-            version,
+        """A change saved as a new version: the owner of the version it was copied from."""
+        self._send(
             NOTIFICATION_TYPE_FLOW_BLUEPRINT_VERSION_CREATED,
+            [source.owner_id],
             f"{self.actor_name} created the flow blueprint {version.title}, a new version of {source.title}",
+            link=FLOW_BLUEPRINTS_LINK,
         )
 
     def blueprint_task_edited(
