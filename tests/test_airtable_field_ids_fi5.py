@@ -287,7 +287,9 @@ def _table(**data: Any) -> dict[str, Any]:
     return {"selectedColumns": ["Name", "Amount"], **data}
 
 
-class HookTests(_AirtableAccessControlFixture):
+class _HookBase(_AirtableAccessControlFixture):
+    """The hook's fixture and helpers, no tests (GF-2's tests reuse it)."""
+
     TOKEN = "refresh-secret"
 
     def setUp(self) -> None:
@@ -360,6 +362,8 @@ class HookTests(_AirtableAccessControlFixture):
 
     RECORD = {F_NAME: ["Name"], F_AMOUNT: ["Amount"]}
 
+
+class HookTests(_HookBase):
     # -- tests ----------------------------------------------------------------
 
     def test_off_by_setting_the_refresh_is_as_before(self) -> None:
@@ -664,7 +668,7 @@ class ConvertScriptTests(_ScriptBase):
                 self.assertIn("[converted] link=c-missing", out)
                 self.assertIn("missing: 'Gone' (column)", out)
                 self.assertIn("[no_permission] link=c-denied", out)
-                self.assertIn("Dry run: nothing was written.", out)
+                self.assertIn("Dry run: nothing was written (database or cache).", out)
                 self.assertNotIn("no-scope", out, "never a token")
         self.reindex.assert_not_awaited()
 
@@ -725,7 +729,11 @@ class ConvertScriptTests(_ScriptBase):
         self.assertEqual(code, 2)
         run.assert_not_called()
         lines = out.getvalue().splitlines()
-        self.assertEqual(lines[1:3], ["Database host: ep-test-host", "AIRTABLE_FIELD_ID_CONVERSION: off"])
+        self.assertEqual(lines[1:4], [
+            "Database host: ep-test-host",
+            "Flag in THIS environment file (AIRTABLE_FIELD_ID_CONVERSION): off",
+            "Flag you say the deployed backend has (--server-flag): not given",
+        ])
         self.assertIn("is off. Turn it on first", out.getvalue())
 
     def test_main_runs_the_dry_run_after_the_header_without_the_connection_string(self) -> None:
@@ -746,18 +754,24 @@ class ConvertScriptTests(_ScriptBase):
 
 
 class ReverseScriptTests(_ScriptBase):
-    def _run(self, *, apply: bool = False, link: str | None = None):
+    def _run(self, *, apply: bool = False, link: str | None = None, allow_stored_names: bool = False):
+        import asyncio
+
         from scripts import airtable_field_ids_to_names as script
 
         out = io.StringIO()
+        self.sleep = mock.AsyncMock()
         db = self._session_factory()
         try:
-            code = script.run(db, apply=apply, link=link, out=out)
+            code = asyncio.run(script.run(db, self.service, apply=apply, link=link, out=out,
+                                          allow_stored_names=allow_stored_names, sleep=self.sleep))
         finally:
             db.close()
         return code, out.getvalue()
 
     def test_every_saved_id_back_to_its_current_name_names_untouched(self) -> None:
+        # GF-2 G2.1: the names come from the live list (renamed in Airtable).
+        self.airtable.rename(T1, F_NAME, "Full Name")
         self.widget(
             "r-1",
             selectedColumns=[F_NAME, "Amount"],
@@ -782,8 +796,11 @@ class ReverseScriptTests(_ScriptBase):
         self.assertEqual(self.content("r-1"), stored, "twice changes nothing")
 
     def test_an_unknown_id_is_left_and_reported(self) -> None:
-        self.widget("r-unknown", selectedColumns=[F_NAME, F_AMOUNT], fieldNames={F_NAME: ["Name"]})
-        code, out = self._run(apply=True)
+        # GF-2: `unknown` only arises from the stored names (no live list).
+        self.widget("r-unknown", pat="no-scope", selectedColumns=[F_NAME, F_AMOUNT],
+                    fieldNames={F_NAME: ["Name"]})
+        self.airtable.denied_tokens.add("no-scope")
+        code, out = self._run(apply=True, allow_stored_names=True)
         self.assertEqual(code, 1)
         self.assertIn("[unknown] link=r-unknown", out)
         self.assertIn(f"unknown: {F_AMOUNT} is not in fieldNames", out)
@@ -805,15 +822,19 @@ class ReverseScriptTests(_ScriptBase):
         self.widget("r-main", selectedColumns=[F_NAME], fieldNames={F_NAME: ["Name"]})
         with mock.patch.dict(os.environ, {"AIRTABLE_FIELD_ID_CONVERSION": "true"}), \
                 mock.patch.object(script, "database_host", return_value="ep-test-host"), \
-                mock.patch("app.db_v2.database.SessionLocalV2", self._session_factory):
+                mock.patch("app.db_v2.database.SessionLocalV2", self._session_factory), \
+                mock.patch("app.dependencies.get_airtable_service", return_value=self.service):
             out = io.StringIO()
-            self.assertEqual(script.main(["--apply"], out=out), 2)
+            self.assertEqual(script.main(["--apply", "--server-flag", "on"], out=out), 2)
             self.assertIn("AIRTABLE_FIELD_ID_CONVERSION is on. Turn it off first.", out.getvalue())
             self.assertEqual(self.content("r-main")["selectedColumns"], [F_NAME])
             out = io.StringIO()
             self.assertEqual(script.main([], out=out), 0)
             text = out.getvalue()
-        self.assertEqual(text.splitlines()[1:3], ["Database host: ep-test-host", "AIRTABLE_FIELD_ID_CONVERSION: on"])
+        self.assertEqual(text.splitlines()[1:3], [
+            "Database host: ep-test-host",
+            "Flag in THIS environment file (AIRTABLE_FIELD_ID_CONVERSION): on",
+        ])
         self.assertIn("Warning:", text)
         self.assertIn("[reverted] link=r-main", text)
         self.assertEqual(self.content("r-main")["selectedColumns"], [F_NAME], "dry run")

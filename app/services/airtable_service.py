@@ -1537,7 +1537,12 @@ class AirtableService:
         reason: str,
         status: str = "failed",
         api_key: str | None = None,
+        hold_seconds: int | None = None,
     ) -> None:
+        """`hold_seconds` (GF-2 G2.5, the cache refresh hook only): the
+        per-token marker is (re)written with this TTL and `hold: True`, so
+        THIS token is not tried again on this table for that long (a refusal,
+        or a table gone from the base). Another token is not stopped."""
         fingerprint = self._token_fingerprint(api_key)
         marker = {
             "reason": reason,
@@ -1553,6 +1558,26 @@ class AirtableService:
             await cache.set(
                 self._schema_refusal_key(cache_key, fingerprint), marker, ttl_seconds=ttl
             )
+        if hold_seconds and fingerprint:
+            await cache.set(
+                self._schema_refusal_key(cache_key, fingerprint),
+                {**marker, "hold": True},
+                ttl_seconds=int(hold_seconds),
+            )
+
+    async def field_list_held(self, *, base_id: str, table_id: str, api_key: str) -> bool:
+        """Is this token held off this table's schema read (GF-2 G2.5: the
+        hook's age check was refused, or the table was not in the base, within
+        the hold)? Cache read only; False with the cache off or no token."""
+        cache = get_cache_service()
+        fingerprint = self._token_fingerprint(api_key)
+        if not cache.enabled or not fingerprint:
+            return False
+        cache_key = cache.build_key(
+            self._SCHEMA_CACHE_ENDPOINT, {"base_id": base_id, "table_id": table_id}
+        )
+        marker = await cache.get(self._schema_refusal_key(cache_key, fingerprint))
+        return isinstance(marker, dict) and bool(marker.get("hold"))
 
     @classmethod
     def _schema_refusal_key(cls, cache_key: str, fingerprint: str) -> str:
@@ -1804,6 +1829,8 @@ class AirtableService:
         api_key: str,
         also_cache: Iterable[str] = (),
         also_lists: dict[str, FieldList] | None = None,
+        write_cache: bool = True,
+        hold_seconds: int | None = None,
     ) -> tuple[Any | None, str, datetime]:
         """ONE live Metadata read of the table with `api_key`, and the shared
         cache write either way (the full entry on success, the negative
@@ -1829,7 +1856,14 @@ class AirtableService:
         reads the database. `also_lists`, when given, is filled with the
         field list of each sibling written (the conversion script, whose
         local cache may be off). Without either argument the behaviour is
-        exactly what it was before FI-5."""
+        exactly what it was before FI-5.
+
+        `write_cache` False (GF-2 G2.7, a script's dry run): nothing is
+        written to the shared cache, no entry, no sibling, no marker; the
+        result and `also_lists` are the same. `hold_seconds` (G2.5, the
+        hook's age check): a refusal or a table missing from the base holds
+        THIS token off the table for that long (`_mark_schema_unavailable`);
+        a transient failure keeps the 60 s marker only."""
         read_at = datetime.now(timezone.utc)
         siblings = tuple(
             dict.fromkeys(
@@ -1845,7 +1879,8 @@ class AirtableService:
             else:
                 base_schema = await asyncio.to_thread(lambda: api.base(base_id).schema())
                 await self._cache_sibling_tables(
-                    cache, base_id, base_schema, siblings, read_at, also_lists
+                    cache, base_id, base_schema, siblings, read_at, also_lists,
+                    write_cache=write_cache,
                 )
                 # Requested table missing: the same KeyError as before, and
                 # the same handling below.
@@ -1861,11 +1896,13 @@ class AirtableService:
                 isinstance(exc, HTTPError) and status_code in self._SCHEMA_DENIED_STATUSES
             )
             outcome = "no_permission" if refused else "failed"
-            await self._mark_schema_unavailable(
-                cache, cache_key, reason="fetch_failed", status=outcome, api_key=api_key
-            )
+            if write_cache:
+                await self._mark_schema_unavailable(
+                    cache, cache_key, reason="fetch_failed", status=outcome, api_key=api_key,
+                    hold_seconds=hold_seconds if refused else None,
+                )
             return None, outcome, read_at
-        except Exception:
+        except Exception as exc:
             # `BaseSchema.table(id)` raises a bare KeyError (NOT
             # RequestException) for a stale/renamed table_id — `_find` ends
             # in a dict subscript, pyairtable/models/schema.py:115. Must be
@@ -1874,17 +1911,22 @@ class AirtableService:
                 "Unexpected error building Airtable field hints (base=%s table=%s)",
                 base_id, table_id,
             )
-            await self._mark_schema_unavailable(
-                cache, cache_key, reason="unexpected_error", api_key=api_key
-            )
+            if write_cache:
+                # The table is not in the base (KeyError): held like a
+                # refusal (G2.5); anything else keeps the 60 s marker.
+                await self._mark_schema_unavailable(
+                    cache, cache_key, reason="unexpected_error", api_key=api_key,
+                    hold_seconds=hold_seconds if isinstance(exc, KeyError) else None,
+                )
             return None, "failed", read_at
 
         fields = list(table_schema.fields)
-        await cache.set(
-            cache_key,
-            self._field_list_entry(fields, read_at),
-            ttl_seconds=self._settings.AIRTABLE_SCHEMA_CACHE_TTL_SECONDS,
-        )
+        if write_cache:
+            await cache.set(
+                cache_key,
+                self._field_list_entry(fields, read_at),
+                ttl_seconds=self._settings.AIRTABLE_SCHEMA_CACHE_TTL_SECONDS,
+            )
         return table_schema, "ok", read_at
 
     def _field_list_entry(self, fields: list[Any], read_at: datetime) -> dict[str, Any]:
@@ -1904,10 +1946,13 @@ class AirtableService:
         table_ids: tuple[str, ...],
         read_at: datetime,
         also_lists: dict[str, FieldList] | None,
+        *,
+        write_cache: bool = True,
     ) -> None:
         """`also_cache`'s writes: the entry of each of `table_ids` found in
         the base schema just read (by table ID only, never by name), with
-        the read's own `read_at`. A table the response lacks is skipped."""
+        the read's own `read_at`. A table the response lacks is skipped.
+        `write_cache` False: `also_lists` only, nothing written."""
         by_id = {
             getattr(t, "id", None): t for t in (getattr(base_schema, "tables", None) or [])
         }
@@ -1916,13 +1961,14 @@ class AirtableService:
             if other_schema is None:
                 continue
             fields = list(other_schema.fields)
-            await cache.set(
-                cache.build_key(
-                    self._SCHEMA_CACHE_ENDPOINT, {"base_id": base_id, "table_id": other}
-                ),
-                self._field_list_entry(fields, read_at),
-                ttl_seconds=self._settings.AIRTABLE_SCHEMA_CACHE_TTL_SECONDS,
-            )
+            if write_cache:
+                await cache.set(
+                    cache.build_key(
+                        self._SCHEMA_CACHE_ENDPOINT, {"base_id": base_id, "table_id": other}
+                    ),
+                    self._field_list_entry(fields, read_at),
+                    ttl_seconds=self._settings.AIRTABLE_SCHEMA_CACHE_TTL_SECONDS,
+                )
             if also_lists is not None:
                 also_lists[other] = FieldList.from_schema_fields(fields, read_at=read_at)
 
@@ -2089,9 +2135,12 @@ class AirtableService:
         api_key: str,
         also_cache: Iterable[str] = (),
         also_lists: dict[str, FieldList] | None = None,
+        write_cache: bool = True,
+        hold_seconds: int | None = None,
     ) -> tuple[FieldList | None, str]:
         """One live schema read with THIS `api_key`, bypassing the cache, and
-        the cache rewritten from it (§4.2). Returns `(list, "ok")`, `(None,
+        the cache rewritten from it (§4.2; not with `write_cache` False, a
+        script's dry run, GF-2 G2.7; `hold_seconds`: G2.5, the hook only). Returns `(list, "ok")`, `(None,
         "no_permission")` or `(None, "failed")`.
 
         For: at most once per request when Airtable rejected a field
@@ -2112,6 +2161,8 @@ class AirtableService:
             api_key=api_key,
             also_cache=also_cache,
             also_lists=also_lists,
+            write_cache=write_cache,
+            hold_seconds=hold_seconds,
         )
         if table_schema is None:
             return None, status
