@@ -1,6 +1,9 @@
 """Task Flow tables — flow blueprints and the flows instantiated from them.
 
 * ``flow_blueprints`` — a reusable flow template, not tied to any component.
+  Its versions share ``root_blueprint_id`` (the first version, which points
+  to itself) and are numbered by ``version``; ``based_on_blueprint_id`` is
+  the version a version was copied from.
 * ``blueprint_tasks`` — the template's tasks (``flow_blueprint_id``).
 * ``blueprint_task_prerequisites`` — one row per edge: ``prerequisite_task_id``
   must be done before ``task_id``. The edges of a blueprint never form a cycle.
@@ -31,6 +34,14 @@ class FlowBlueprintV2(BaseV2):
     created_at = Column(DateTime(timezone=True), nullable=True, server_default=func.now())
     last_updated_at = Column(DateTime(timezone=True), nullable=True, server_default=func.now())
     last_updated_by = Column(Integer, ForeignKey("users.id", name="last_updated_by_constraint"), nullable=True)
+    # Set right after the insert; NULL only on rows created before versions.
+    root_blueprint_id = Column(
+        Integer, ForeignKey("flow_blueprints.id", name="root_blueprint_id_constraint"), nullable=True
+    )
+    based_on_blueprint_id = Column(
+        Integer, ForeignKey("flow_blueprints.id", name="based_on_blueprint_id_constraint"), nullable=True
+    )
+    version = Column(Integer, nullable=False, default=1, server_default=text("1"))
 
 
 class BlueprintTaskV2(BaseV2):

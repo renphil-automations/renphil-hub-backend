@@ -45,11 +45,20 @@ class _ViewAsEcho(BaseModel):
 # ---------------------------------------------------------
 
 
+_CREATED_VERSION_DESCRIPTION = (
+    "True when the change was saved as a new version of the blueprint, because it has flows and "
+    "`apply_to_existing_flows` was false. The ids in the response are then the new version's."
+)
+
+
 class FlowBlueprintResponse(BaseModel):
     id: int
     title: str
     description: str | None = None
     categories: list[CategorySummary] = Field(default_factory=list)
+    root_blueprint_id: int = Field(..., description="The first version of the blueprint; its own id for that version.")
+    based_on_blueprint_id: int | None = Field(default=None, description="The version this one was copied from.")
+    version: int = Field(..., description="1, 2, 3… within the versions sharing `root_blueprint_id`.")
     owner: UserSummary | None = None
     created_at: datetime | None = None
     last_updated_at: datetime | None = None
@@ -83,6 +92,10 @@ class FlowBlueprintWithTasksResponse(BaseModel):
     success: bool = True
     blueprint: FlowBlueprintResponse
     tasks: list[BlueprintTaskResponse]
+
+
+class UpdateFlowBlueprintResponse(FlowBlueprintWithTasksResponse):
+    created_version: bool = Field(..., description=_CREATED_VERSION_DESCRIPTION)
 
 
 class CreatedBlueprintTaskResponse(BlueprintTaskResponse):
@@ -129,6 +142,16 @@ class UpdateFlowBlueprintRequest(BaseModel):
     )
 
 
+class BlueprintFlowCountResponse(BaseModel):
+    success: bool = True
+    flow_blueprint_id: int
+    flow_count: int = Field(
+        ...,
+        description="Flows created from this blueprint version, in every component. When > 0, an edit with "
+        "`apply_to_existing_flows=false` creates a new version.",
+    )
+
+
 class ListBlueprintTasksResponse(BaseModel):
     success: bool = True
     flow_blueprint_id: int
@@ -166,6 +189,14 @@ class UpdateBlueprintTaskRequest(BaseModel):
 class BlueprintTaskMutationResponse(BaseModel):
     success: bool = True
     task: BlueprintTaskResponse
+    created_version: bool = Field(..., description=_CREATED_VERSION_DESCRIPTION)
+
+
+class DeleteBlueprintTaskResponse(BaseModel):
+    success: bool = True
+    deleted_id: int = Field(..., description="The deleted blueprint task; the new version's copy when one was created.")
+    flow_blueprint_id: int
+    created_version: bool = Field(..., description=_CREATED_VERSION_DESCRIPTION)
 
 
 class DeleteResponse(BaseModel):
@@ -217,6 +248,7 @@ class FlowResponse(BaseModel):
     id: int
     flow_blueprint_id: int
     flow_blueprint_title: str | None = None
+    flow_blueprint_version: int | None = Field(default=None, description="The blueprint version the flow runs.")
     categories: list[CategorySummary] = Field(default_factory=list, description="The flow blueprint's categories.")
     component_id: int
     status: FlowStatus
@@ -357,6 +389,7 @@ class BlueprintCategoriesResponse(BaseModel):
     success: bool = True
     flow_blueprint_id: int
     categories: list[CategorySummary]
+    created_version: bool = Field(..., description=_CREATED_VERSION_DESCRIPTION)
 
 
 class BlueprintTaskCategoriesResponse(BaseModel):
@@ -364,3 +397,4 @@ class BlueprintTaskCategoriesResponse(BaseModel):
     task_id: int
     flow_blueprint_id: int
     categories: list[CategorySummary]
+    created_version: bool = Field(..., description=_CREATED_VERSION_DESCRIPTION)
