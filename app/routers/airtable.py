@@ -2985,12 +2985,16 @@ Upstash-cached table `/rows` warms — no second Airtable walk.
 
 Gated on the widget's own display settings: open when `viewerControlsEnabled`
 is on (admin opt-in, off by default) OR the widget has a valid default
-grouping (`defaultGroup`, on a displayed column), since grouping needs the
+grouping (`defaultGroup`, on a displayed column, compared after the saved
+settings are resolved, so a column saved as a field ID and a group saved as
+its name are the same field), since grouping needs the
 whole table for group counts, collapse and the group-aware pager (see
 advanced-filters plan §11.3). A default SORT alone doesn't open it: sorting
 is served paginated by `/rows`. When the gate is closed, `available: false`
 is returned rather than 403/404, so a stale client degrades to the paginated
-`/rows` view instead of erroring.
+`/rows` view instead of erroring. This server decides: the browser asks
+whenever its stored group is well-formed and falls back to `/rows` on
+`available: false`.
 
 Rows come back UNSORTED: the client orders and groups the whole table
 itself, starting from the stored defaults.
@@ -3050,11 +3054,23 @@ async def get_airtable_component_rows_full(
 
     stored = bundle.data or {}
 
+    # The gate's group check runs on the RESOLVED settings, where the
+    # columns and the group are in one format (IDs where the list or the
+    # record knows them). On the stored ones, columns saved as IDs and a
+    # group saved as a name (or the reverse) never matched, and a valid
+    # grouping lost its headers (gap-fix plan G3.5). The resolve is
+    # cache-first, so a refused request makes no Airtable call in the
+    # normal case. `_read_unless_deleted` below may re-resolve after a fresh
+    # list read; the gate keeps this first answer.
+    resolution = await _resolve_widget_read(airtable_service, bundle, source_url)
+
     # Product-control gate (see docstring above), enforced HERE rather than
     # in the service — everything below this point is exactly as safe to
-    # call as fetch_widget_rows_cached is, toggle or no toggle.
+    # call as fetch_widget_rows_cached is, toggle or no toggle. The server
+    # decides; the browser only asks (`defaultGroupOpensFullRows`).
     if not (
-        bool(stored.get("viewerControlsEnabled")) or ao.default_group_is_valid(stored)
+        bool(stored.get("viewerControlsEnabled"))
+        or ao.default_group_is_valid(resolution.settings)
     ):
         settings = get_settings()
         base_id, table_id, view_id = AirtableService._parse_airtable_share_url(source_url)
@@ -3069,8 +3085,6 @@ async def get_airtable_component_rows_full(
             available=False,
             page_size=settings.AIRTABLE_WIDGET_FULL_VIEW_PAGE_SIZE,
         )
-
-    resolution = await _resolve_widget_read(airtable_service, bundle, source_url)
 
     async def _read(res: ReadResolution, _decision: DeletedFields):
         rs = res.settings
@@ -3778,6 +3792,7 @@ async def preview_airtable_component(
                 and field_list is not None,
                 "field_list": field_list_out,
                 "field_names": resolution.field_names_out(),
+                "field_ids": resolution.field_ids_out(blocked_preview.fields),
             }
         )
 
@@ -3811,6 +3826,7 @@ async def preview_airtable_component(
             and field_list is not None,
             "field_list": field_list_out,
             "field_names": resolution.field_names_out(),
+            "field_ids": resolution.field_ids_out(response.fields),
         }
     )
 

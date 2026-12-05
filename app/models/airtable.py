@@ -612,6 +612,16 @@ class AirtableEditorPreviewResponse(DeletedFieldsKeys):
             "reference, so saved IDs can be labelled."
         ),
     )
+    # Gap-fix plan G3.1: the same map the rows responses carry, so the
+    # editor keys browser state (column widths) by ID exactly as the viewer
+    # does, whatever `field_ids_enabled` says.
+    field_ids: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Current name -> field ID for the preview's columns, when the read "
+            "goes by ID (a fieldNames record or saved IDs). Empty on the name path."
+        ),
+    )
 
 
 class AirtableComponentConfigResponse(BaseModel):
