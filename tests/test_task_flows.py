@@ -58,9 +58,10 @@ from app.services import task_manager_service  # noqa: E402
 from app.services.access_visibility_service import INVISIBLE, NodeVerdict  # noqa: E402
 from app.services.task_flow_graph import (  # noqa: E402
     bridge_edges_on_removal,
-    edges_made_transitive,
     enabled_nodes,
     find_cycle,
+    indirect_path,
+    redundant_edges,
 )
 
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -91,11 +92,17 @@ class GraphTests(unittest.TestCase):
         self.assertIsNotNone(find_cycle({(2, 1), (3, 2), (1, 3)}))
         self.assertIsNotNone(find_cycle({(1, 1)}))
 
-    def test_transitive_and_bridge(self):
-        self.assertEqual(edges_made_transitive([1], [3]), {(3, 1)})
-        self.assertEqual(edges_made_transitive([1, 2], [3], new_prerequisite_ids=[2]), {(3, 2)})
+    def test_redundant_and_bridge(self):
+        chain = {(2, 1), (3, 2), (4, 3)}
+        self.assertEqual(indirect_path(chain | {(4, 1)}, 4, 1), [4, 3, 2, 1])
+        self.assertIsNone(indirect_path(chain, 3, 2))  # the direct edge alone
+        self.assertEqual(redundant_edges(chain | {(4, 1), (3, 1)}), {(4, 1), (3, 1)})
+        self.assertEqual(redundant_edges(chain), set())
         self.assertEqual(bridge_edges_on_removal({(2, 1), (3, 2)}, 2), {(3, 1)})
         self.assertEqual(bridge_edges_on_removal({(2, 1), (3, 2), (3, 1)}, 2), set())
+        # 3 already reaches 1 through 4: no direct link is added.
+        self.assertEqual(bridge_edges_on_removal({(2, 1), (3, 2), (3, 4), (4, 1)}, 2), set())
+        self.assertEqual(bridge_edges_on_removal({(2, 1), (3, 2), (3, 4)}, 2), {(3, 1)})
 
     def test_enabled_nodes_are_transitive(self):
         edges = {(2, 1), (3, 2)}
@@ -215,6 +222,71 @@ class BlueprintTests(_DbTestCase):
                                       fields={"title": "X"}, prerequisite_task_ids=[other["Z"]],
                                       dependent_task_ids=[], apply_to_existing_flows=True)
         self.assertEqual(ctx.exception.code, "BLUEPRINT_TASK_MISMATCH")
+
+    def test_refuses_direct_links_already_implied(self):
+        bp_id, ids = self._blueprint()  # C -> B -> A
+        manager = dict(caller_id=self.owner.id, is_admin=False, apply_to_existing_flows=True)
+        attempts = [
+            lambda: bps.update_blueprint_task(self.db, ids["C"],
+                                              changes={"prerequisite_task_ids": [ids["B"], ids["A"]]}, **manager),
+            lambda: bps.update_blueprint_task(self.db, ids["A"], changes={"dependent_task_ids": [ids["B"], ids["C"]]},
+                                              **manager),
+            lambda: bps.create_blueprint_task(self.db, flow_blueprint_id=bp_id, fields={"title": "D"},
+                                              prerequisite_task_ids=[ids["A"], ids["B"]], dependent_task_ids=[],
+                                              **manager),
+            lambda: bps.create_blueprint_task(self.db, flow_blueprint_id=bp_id, fields={"title": "D"},
+                                              prerequisite_task_ids=[], dependent_task_ids=[ids["B"], ids["C"]],
+                                              **manager),
+        ]
+        messages = []
+        for attempt in attempts:
+            with self.assertRaises(svc.TaskFlowError) as ctx:
+                attempt()
+            self.assertEqual((ctx.exception.status_code, ctx.exception.code), (422, "REDUNDANT_PREREQUISITE"))
+            messages.append(ctx.exception.message)
+        self.assertTrue(messages[0].startswith("C already depends on A indirectly (C -> B -> A)"))
+        self.assertTrue(messages[2].startswith("D already depends on A indirectly (D -> B -> A)"))
+        self.assertEqual(self._bp_edges(), {(ids["B"], ids["A"]), (ids["C"], ids["B"])})  # nothing saved
+        with self.assertRaises(svc.TaskFlowError) as ctx:
+            self._blueprint([{"key": "a", "title": "A"}, {"key": "b", "title": "B", "prerequisite_keys": ["a"]},
+                             {"key": "c", "title": "C", "prerequisite_keys": ["a", "b"]}], title="Other")
+        self.assertEqual(ctx.exception.code, "REDUNDANT_PREREQUISITE")
+
+    def test_delete_skips_links_already_implied(self):
+        bp_id, ids = self._blueprint([{"key": "a", "title": "A"},
+                                      {"key": "b", "title": "B", "prerequisite_keys": ["a"]},
+                                      {"key": "x", "title": "X", "prerequisite_keys": ["a"]},
+                                      {"key": "c", "title": "C", "prerequisite_keys": ["b", "x"]}])
+        [flow] = self._flow(bp_id)
+        bps.delete_blueprint_task(self.db, ids["B"], caller_id=self.owner.id, is_admin=False,
+                                  apply_to_existing_flows=True)
+        # C still reaches A through X, so C -> A isn't added, in the blueprint or the flow.
+        self.assertEqual(self._bp_edges(), {(ids["X"], ids["A"]), (ids["C"], ids["X"])})
+        tasks = {t.title: t.id for t in self.db.query(TaskV2).filter(TaskV2.flow_id == flow["id"]).all()}
+        flow_edges = {(r.task_id, r.prerequisite_task_id) for r in self.db.query(TaskPrerequisiteV2).all()}
+        self.assertEqual(flow_edges, {(tasks["X"], tasks["A"]), (tasks["C"], tasks["X"])})
+
+    def test_delete_refuses_a_relink_cycle(self):
+        bp_id, ids = self._blueprint()  # C -> B -> A
+        [flow] = self._flow(bp_id)
+        tasks = {t["title"]: t["id"] for t in flow["tasks"]}
+        # Bad data: the flow has A -> C too, so relinking C -> A on B's deletion would close a cycle.
+        self.db.add(TaskPrerequisiteV2(task_id=tasks["A"], prerequisite_task_id=tasks["C"]))
+        self.db.commit()
+        with self.assertRaises(svc.TaskFlowError) as ctx:
+            bps.delete_blueprint_task(self.db, ids["B"], caller_id=self.owner.id, is_admin=False,
+                                      apply_to_existing_flows=True)
+        self.assertEqual(ctx.exception.code, "PREREQUISITE_CYCLE")
+        self.assertIsNotNone(self.db.get(BlueprintTaskV2, ids["B"]))  # nothing saved
+
+    def test_links_made_redundant_elsewhere_are_dropped(self):
+        bp_id, ids = self._blueprint([{"key": "a", "title": "A"}, {"key": "b", "title": "B"},
+                                      {"key": "c", "title": "C", "prerequisite_keys": ["b"]},
+                                      {"key": "d", "title": "D", "prerequisite_keys": ["c", "a"]}])
+        # B now requires A: D -> C -> B -> A makes D's direct link to A redundant.
+        bps.update_blueprint_task(self.db, ids["B"], changes={"prerequisite_task_ids": [ids["A"]]},
+                                  caller_id=self.owner.id, is_admin=False, apply_to_existing_flows=True)
+        self.assertEqual(self._bp_edges(), {(ids["B"], ids["A"]), (ids["C"], ids["B"]), (ids["D"], ids["C"])})
 
     def test_delete_bridges_prerequisites(self):
         bp_id, ids = self._blueprint()
@@ -1145,14 +1217,23 @@ class VersionTests(_DbTestCase):
         self._flow(bp_id, caller_id=self.bob.id)
         self.db.query(NotificationV2).delete()
         self.db.commit()
-        self._rename(ids["A"], "A2", apply=False, caller=carol, is_admin=True)
+        v2_task = self._rename(ids["A"], "A2", apply=False, caller=carol, is_admin=True)["task"]
+        # Carol owns the new version and its tasks.
+        v2 = self.db.get(FlowBlueprintV2, v2_task["flow_blueprint_id"])
+        self.assertEqual(v2.owner_id, carol.id)
+        self.assertEqual({t["owner"]["id"] for t in bps.list_blueprint_tasks(self.db, v2.id)["tasks"]}, {carol.id})
+        self.assertEqual(self.db.get(FlowBlueprintV2, bp_id).owner_id, self.owner.id)
+        # Only the base version's owner hears of it; the flow is left alone.
         sent = {(n.recipient_email, n.type): n.excerpt for n in self.db.query(NotificationV2).all()}
-        self.assertEqual(set(sent), {(self.owner.email, "flow_blueprint_version_created"),
-                                     (self.owner.email, "flow_task_updated")})  # the flow is left alone
+        self.assertEqual(set(sent), {(self.owner.email, "flow_blueprint_version_created")})
         self.assertTrue(sent[(self.owner.email, "flow_blueprint_version_created")].endswith(
             "created the flow blueprint Onboarding (v2), a new version of Onboarding"))
-        self.assertTrue(sent[(self.owner.email, "flow_task_updated")].endswith(
-            "updated the task A2 of the flow blueprint Onboarding (v2): renamed it from A"))
+        # A version made by its own owner notifies nobody.
+        self.db.query(NotificationV2).delete()
+        self._flow(v2.id, caller_id=carol.id, assignee_ids=[self.bob.id])
+        self._rename(v2_task["id"], "A3", apply=False, caller=carol)
+        self.assertEqual(self.db.query(NotificationV2).filter(
+            NotificationV2.type == "flow_blueprint_version_created").count(), 0)
 
 
 class RouterTests(_DbTestCase):
