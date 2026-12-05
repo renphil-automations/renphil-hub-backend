@@ -60,9 +60,10 @@ from app.services.task_flow_graph import (
     Edge,
     bridge_edges_on_removal,
     dependents_of,
-    edges_made_transitive,
     find_cycle,
+    indirect_path,
     prerequisites_of,
+    redundant_edges,
 )
 from app.services.task_flow_service import (
     TaskFlowError,
@@ -193,6 +194,32 @@ def _require_acyclic(edges: set[Edge]) -> None:
         )
 
 
+def _require_not_redundant(edges: set[Edge], requested: set[Edge], names: dict[int, str]) -> None:
+    """A requested direct edge can't duplicate an indirect one: refused when
+    its prerequisite is already reached through another task."""
+    for task_id, prerequisite_id in sorted(requested):
+        path = indirect_path(edges, task_id, prerequisite_id)
+        if path:
+            raise TaskFlowError(
+                422,
+                f"{names.get(task_id)} already depends on {names.get(prerequisite_id)} indirectly "
+                f"({' -> '.join(str(names.get(n)) for n in path)}), so it can't also be a direct prerequisite",
+                "REDUNDANT_PREREQUISITE",
+            )
+
+
+def _newly_redundant(before: set[Edge], after: set[Edge], keep: set[Edge]) -> set[Edge]:
+    """Edges a change makes redundant (outside ``keep``): dropped, the longer
+    path keeps the dependency."""
+    return (redundant_edges(after) - redundant_edges(before)) - keep
+
+
+def _task_titles(db: Session, task_ids: set[int]) -> dict[int, str]:
+    if not task_ids:
+        return {}
+    return dict(db.query(BlueprintTaskV2.id, BlueprintTaskV2.title).filter(BlueprintTaskV2.id.in_(task_ids)).all())
+
+
 def _require_in_blueprint(ids: list[int], blueprint_task_ids: set[int], blueprint_id: int, self_id: int | None) -> None:
     if self_id is not None and self_id in ids:
         raise TaskFlowError(422, "A task can't be its own prerequisite", "PREREQUISITE_CYCLE")
@@ -255,7 +282,8 @@ def _new_version(
     db: Session, source: FlowBlueprintV2, *, caller_id: int, now: datetime
 ) -> tuple[FlowBlueprintV2, dict[int, int]]:
     """Copy ``source`` (tasks, edges, categories) as the next version of its
-    family, owned by the same user. Returns the copy and old -> new task ids."""
+    family; the caller owns the copy and its tasks. Returns the copy and
+    old -> new task ids."""
     root_id = source.root_blueprint_id or source.id
     if source.root_blueprint_id is None:
         source.root_blueprint_id = source.id
@@ -265,7 +293,7 @@ def _new_version(
     version = FlowBlueprintV2(
         title=title,
         description=source.description,
-        owner_id=source.owner_id,
+        owner_id=caller_id,
         created_at=now,
         last_updated_at=now,
         last_updated_by=caller_id,
@@ -282,7 +310,7 @@ def _new_version(
         copy = BlueprintTaskV2(
             **{field: getattr(task, field) for field in BLUEPRINT_TASK_FIELDS},
             flow_blueprint_id=version.id,
-            owner_id=task.owner_id,
+            owner_id=caller_id,
             created_at=now,
             last_updated_at=now,
             last_updated_by=caller_id,
@@ -441,6 +469,9 @@ def create_blueprint(
                 raise TaskFlowError(422, "A task can't be its own prerequisite", "PREREQUISITE_CYCLE")
             key_edges.add((index[item["key"]], index[prerequisite_key]))
     _require_acyclic(key_edges)
+    _require_not_redundant(
+        key_edges, key_edges, {index[item["key"]]: item.get("title") or item["key"] for item in tasks}
+    )
     task_values = [_clean_task_fields(item) for item in tasks]
     blueprint_category_ids = require_categories(db, category_ids or [])
     task_category_ids = [dedupe(item.get("category_ids") or []) for item in tasks]
@@ -624,9 +655,10 @@ def create_blueprint_task(
     """Add a task to a blueprint (blueprint owner or Admin on All Scopes),
     with categories among the blueprint's,
     linked after ``prerequisite_task_ids`` and before ``dependent_task_ids``.
-    Direct edges from those dependents to those prerequisites are dropped:
-    the path through the new task keeps them. Instantiated in every existing
-    flow. Returns ``{"task", "created_version"}``."""
+    Refused if one of those links is already implied by another. Direct
+    edges the new task makes redundant (e.g. from those dependents to those
+    prerequisites) are dropped: the path through it keeps them. Instantiated
+    in every existing flow. Returns ``{"task", "created_version"}``."""
     blueprint = get_blueprint(db, flow_blueprint_id)
     _require_blueprint_manager(blueprint, caller_id, is_admin, "add tasks to it")
     values = _clean_task_fields({**fields, "title": fields.get("title")})
@@ -637,13 +669,12 @@ def create_blueprint_task(
     _require_in_blueprint([*prerequisites, *dependents], task_ids, blueprint.id, None)
 
     edges = set(blueprint_edges(db, task_ids))
-    made_transitive = edges_made_transitive(prerequisites, dependents) & edges
     placeholder = 0  # identity ids start at 1
-    _require_acyclic(
-        (edges - made_transitive)
-        | {(placeholder, p) for p in prerequisites}
-        | {(s, placeholder) for s in dependents}
-    )
+    requested = {(placeholder, p) for p in prerequisites} | {(s, placeholder) for s in dependents}
+    _require_acyclic(edges | requested)
+    names = {**_task_titles(db, set(prerequisites) | set(dependents)), placeholder: values["title"]}
+    _require_not_redundant(edges | requested, requested, names)
+    made_transitive = _newly_redundant(edges, edges | requested, requested)
 
     now = utc_now()
     notifier = FlowNotifier(db, caller_id)
@@ -704,8 +735,9 @@ def update_blueprint_task(
 ) -> dict[str, Any]:
     """Partial update (blueprint owner or Admin on All Scopes). ``category_ids``
     (among the blueprint's), ``prerequisite_task_ids`` / ``dependent_task_ids``
-    replace the task's lists: removed edges are just
-    dropped; for added ones, direct edges they make transitive are dropped.
+    replace the task's lists: removed edges are just dropped. Refused if one
+    of its links is already implied by another; direct edges elsewhere that
+    the change makes redundant are dropped.
     Field and edge changes are applied to every instance. Returns
     ``{"task", "created_version"}``."""
     task = _get_blueprint_task(db, task_id)
@@ -731,11 +763,12 @@ def update_blueprint_task(
     added_d = [s for s in new_d if s not in old_d]
     added = {(task.id, p) for p in added_p} | {(s, task.id) for s in added_d}
     removed = {(task.id, p) for p in old_p if p not in new_p} | {(s, task.id) for s in old_d if s not in new_d}
-    made_transitive = (
-        edges_made_transitive(new_p, new_d, new_prerequisite_ids=added_p, new_dependent_ids=added_d) & edges
-    )
-    removed |= made_transitive
-    _require_acyclic((edges - removed) | added)
+    after = (edges - removed) | added
+    _require_acyclic(after)
+    if edges_requested:
+        own = {(task.id, p) for p in new_p} | {(s, task.id) for s in new_d}
+        _require_not_redundant(after, own, _task_titles(db, {task.id, *new_p, *new_d}))
+        removed |= _newly_redundant(edges, after, own)
     if (
         not added
         and not removed
@@ -816,6 +849,7 @@ def delete_blueprint_task(
         )
         linked = {(t, p) for t, p in edges if task.id in (t, p)}
         bridged = bridge_edges_on_removal(edges, task.id)
+        _require_acyclic((edges - linked) | bridged)
         neighbours = _edge_changes(db, bridged, linked)
         neighbours.pop(task.id, None)
         _add_edges(db, bridged)

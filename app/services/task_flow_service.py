@@ -698,15 +698,21 @@ def propagate_blueprint_task_removal(
     db: Session, blueprint_task_id: int, *, caller_id: int, now: datetime, notifier: FlowNotifier | None = None
 ) -> None:
     """Delete a blueprint task's instances, bridging their prerequisites to
-    their dependents so no dependency is lost, then re-enable the tasks
-    whose remaining prerequisites are all done."""
+    their dependents so no dependency is lost (pairs already linked through
+    another path are skipped), then re-enable the tasks whose remaining
+    prerequisites are all done."""
     for task in db.query(TaskV2).filter(TaskV2.blueprint_task_id == blueprint_task_id).all():
         flow = db.get(TaskFlowV2, task.flow_id) if task.flow_id is not None else None
         if flow is not None and notifier is not None:
             notifier.tasks_deleted(flow, [task], notify_owner=False)
         if flow is not None:
             sibling_ids = [row[0] for row in db.query(TaskV2.id).filter(TaskV2.flow_id == flow.id).all()]
-            _add_task_edges(db, bridge_edges_on_removal(task_edges(db, sibling_ids), task.id))
+            edges = set(task_edges(db, sibling_ids))
+            bridged = bridge_edges_on_removal(edges, task.id)
+            _require_acyclic(
+                {(t, p) for t, p in edges if task.id not in (t, p)} | bridged, f"the tasks of flow {flow.id}"
+            )
+            _add_task_edges(db, bridged)
             db.flush()
         _delete_task_rows(db, [task.id])
         if flow is not None:

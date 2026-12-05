@@ -48,34 +48,51 @@ def find_cycle(edges: Iterable[Edge]) -> list[int] | None:
     return None
 
 
-def edges_made_transitive(
-    prerequisite_ids: Iterable[int],
-    dependent_ids: Iterable[int],
-    *,
-    new_prerequisite_ids: Iterable[int] | None = None,
-    new_dependent_ids: Iterable[int] | None = None,
-) -> set[Edge]:
-    """Direct edges ``(dependent, prerequisite)`` that become transitive once
-    a node sits between its prerequisites and dependents. With the ``new_*``
-    sets, only pairs where at least one side was newly linked are returned."""
-    pairs = {(s, p) for p in prerequisite_ids for s in dependent_ids}
-    if new_prerequisite_ids is None and new_dependent_ids is None:
-        return pairs
-    new_p, new_s = set(new_prerequisite_ids or ()), set(new_dependent_ids or ())
-    return {(s, p) for s, p in pairs if p in new_p or s in new_s}
+def indirect_path(edges: Iterable[Edge], task: int, prerequisite: int) -> list[int] | None:
+    """A path ``task -> … -> prerequisite`` through at least one other node
+    (the direct edge itself is ignored), or ``None``."""
+    graph: dict[int, list[int]] = {}
+    for t, p in edges:
+        if (t, p) != (task, prerequisite):
+            graph.setdefault(t, []).append(p)
+    previous: dict[int, int] = {}
+    queue, seen = [task], {task}
+    while queue:
+        node = queue.pop(0)
+        for nxt in graph.get(node, []):
+            if nxt in seen:
+                continue
+            previous[nxt] = node
+            if nxt == prerequisite:
+                path = [nxt]
+                while path[-1] != task:
+                    path.append(previous[path[-1]])
+                return path[::-1]
+            seen.add(nxt)
+            queue.append(nxt)
+    return None
+
+
+def redundant_edges(edges: Iterable[Edge]) -> set[Edge]:
+    """Direct edges whose prerequisite is also reached through another path."""
+    edges = set(edges)
+    return {edge for edge in edges if indirect_path(edges, *edge) is not None}
 
 
 def bridge_edges_on_removal(edges: Iterable[Edge], node: int) -> set[Edge]:
     """Edges to add so removing ``node`` keeps every dependency it carried:
     each of its prerequisites becomes a direct prerequisite of each of its
-    dependents (pairs already present are left out)."""
+    dependents, unless that pair is already linked, directly or through
+    another path."""
     edges = set(edges)
-    return {
+    remaining = {(t, p) for t, p in edges if node not in (t, p)}
+    candidates = {
         (s, p)
         for p in prerequisites_of(edges, node)
         for s in dependents_of(edges, node)
         if (s, p) not in edges
     }
+    return {edge for edge in candidates if indirect_path(remaining | candidates, *edge) is None}
 
 
 def enabled_nodes(nodes: Iterable[int], edges: Iterable[Edge], done: Iterable[int]) -> set[int]:
