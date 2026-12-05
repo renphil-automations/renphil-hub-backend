@@ -7,25 +7,36 @@ Flow and task rows carry the flow's ``component_id``; blueprint rows carry
 no component and link to ``/flow-blueprints``. A flow task's owner is its
 flow's owner.
 
+Every setting below is the flow's blueprint's (``flow_blueprints``), shared
+by all its flows and their tasks. ``on_…``: ``notify_flow_owners_on_…``; off,
+the flow owners aren't notified as such (still as assignees or blueprint
+owner). Cadence: ``assignee_notification_cadence``; create / delete:
+``notify_assignee_on_create_and_delete``.
+
 When a notification is sent:
 
-* Blueprint edited, deleted, or a blueprint task added / removed — always:
-  the blueprint owner and the owners of its flows. A change saved as a new
-  version: "version created" to the owner of the version it was copied
-  from; the caller owns the new version. The
-  tasks this adds or deletes in each flow notify only their assignees
-  (below).
+* Blueprint edited, deleted, or a blueprint task added / removed: the
+  blueprint owner always, the owners of its flows with ``on_bp_change``. A
+  change saved as a new version: "version created" to the owner of the
+  version it was copied from; the caller owns the new version. The tasks
+  this adds or deletes in each flow notify only their assignees (below).
 * Blueprint task edited (details or prerequisite edges; for an edge, both
-  of its tasks): the blueprint owner and the owners of its flows always, and
-  the assignees of that task in each flow with cadence ``always``.
-* Task status changed: the flow owner always; the task's assignees with
-  cadence ``always`` or ``on_status_change``.
-* Assigned / unassigned, flow creation and deletion included —
-  ``notify_on_create_and_delete``; on deletion only when the task isn't
-  Completed or Skipped: the users added / removed and the flow owner.
-* Task enabled or disabled again, flow put on hold or released (once per
-  flow: its owner and its tasks' assignees), mode changed (flow owner only)
-  — always.
+  of its tasks): the blueprint owner always, the owners of its flows with
+  ``on_bp_change``, the assignees of that task in each flow with cadence
+  ``always``.
+* Task status changed: the flow owner with ``on_task_status_change``; the
+  task's assignees with cadence ``always`` or ``on_status_change``.
+* Assigned / unassigned, flow creation included: the users added / removed
+  with create / delete; the flow owner with ``on_assignment``.
+* Task deleted from a flow (not when Completed or Skipped): its assignees
+  with create / delete.
+* Flow deleted (once per flow): its owner with ``on_flow_delete``, the
+  assignees of its tasks with create / delete. When its blueprint is
+  deleted, the owner only gets the blueprint notification.
+* Task enabled or disabled again: the flow owner with ``on_task_enable``
+  and the assignees always. Flow put on hold or released (once per flow):
+  its owner with ``on_hold`` and its tasks' assignees always. Mode changed:
+  the flow owner with ``on_mode_change``.
 
 Changing the notification settings themselves never notifies. Edit
 messages say what changed, e.g. "… updated the task X of the flow blueprint
@@ -48,7 +59,6 @@ from app.services.task_notification_service import (
     CADENCE_ON_STATUS_CHANGE,
     TaskNotifier,
     _clip,
-    cadence_of,
 )
 
 FLOW_BLUEPRINTS_LINK = "/flow-blueprints"
@@ -70,6 +80,7 @@ NOTIFICATION_TYPE_FLOW_TASK_DISABLED = "flow_task_disabled"
 NOTIFICATION_TYPE_FLOW_ON_HOLD = "flow_on_hold"
 NOTIFICATION_TYPE_FLOW_RELEASED = "flow_released"
 NOTIFICATION_TYPE_FLOW_MODE_CHANGED = "flow_mode_changed"
+NOTIFICATION_TYPE_FLOW_DELETED = "flow_deleted"
 
 
 # Detail field -> (phrase when set / true, phrase when cleared / false).
@@ -154,6 +165,19 @@ class FlowNotifier(TaskNotifier):
             )
             self.written += 1
 
+    def _setting(self, flow: TaskFlowV2, setting: str) -> bool:
+        """A boolean notification setting of the flow's blueprint (on by default)."""
+        blueprint = self.db.get(FlowBlueprintV2, flow.flow_blueprint_id)
+        return blueprint is None or getattr(blueprint, setting) is not False
+
+    def _cadence(self, blueprint_id: int) -> str:
+        blueprint = self.db.get(FlowBlueprintV2, blueprint_id)
+        return (blueprint.assignee_notification_cadence if blueprint is not None else None) or CADENCE_ALWAYS
+
+    def _owner(self, flow: TaskFlowV2, setting: str) -> int | None:
+        """The flow owner, if the flow's blueprint notifies flow owners of this event."""
+        return flow.owner_id if self._setting(flow, setting) else None
+
     def _flow_name(self, flow: TaskFlowV2) -> str:
         blueprint_id = flow.flow_blueprint_id
         if blueprint_id not in self._flow_names:
@@ -189,8 +213,12 @@ class FlowNotifier(TaskNotifier):
     # ── blueprint events ────────────────────────────────────────────────
 
     def blueprint_event(self, blueprint: FlowBlueprintV2, kind: str, message: str) -> None:
-        """The blueprint owner and the owners of its flows (call before a deletion)."""
-        owners = [flow.owner_id for flow in self._flows_of(blueprint.id)]
+        """The blueprint owner and the owners of its flows (``on_bp_change``; call before a deletion)."""
+        owners = (
+            [flow.owner_id for flow in self._flows_of(blueprint.id)]
+            if blueprint.notify_flow_owners_on_bp_change is not False
+            else []
+        )
         self._send(kind, [blueprint.owner_id, *owners], message, link=FLOW_BLUEPRINTS_LINK)
 
     def blueprint_updated(self, blueprint: FlowBlueprintV2, changes: list[str]) -> None:
@@ -212,13 +240,13 @@ class FlowNotifier(TaskNotifier):
     def blueprint_task_edited(
         self, blueprint: FlowBlueprintV2, blueprint_task_id: int, changes: list[str] | None = None
     ) -> None:
-        """The blueprint owner and the flow owners always; the assignees of
+        """The blueprint owner and the flow owners (``on_bp_change``); the assignees of
         the task's instances only with cadence ``always``. ``changes``: what
         changed, as short phrases."""
         blueprint_task = self.db.get(BlueprintTaskV2, blueprint_task_id)
         if blueprint_task is None:
             return
-        notify_assignees = (blueprint_task.notification_cadence or CADENCE_ALWAYS) == CADENCE_ALWAYS
+        notify_assignees = self._cadence(blueprint.id) == CADENCE_ALWAYS
         self.db.flush()
         instances = (
             self.db.query(TaskV2).filter(TaskV2.blueprint_task_id == blueprint_task_id).order_by(TaskV2.id).all()
@@ -238,7 +266,7 @@ class FlowNotifier(TaskNotifier):
                 continue
             self._send(
                 NOTIFICATION_TYPE_FLOW_TASK_UPDATED,
-                [flow.owner_id, *assignees.get(task.id, [])],
+                [self._owner(flow, "notify_flow_owners_on_bp_change"), *assignees.get(task.id, [])],
                 message,
                 component_id=flow.component_id,
                 seen=seen,
@@ -250,22 +278,26 @@ class FlowNotifier(TaskNotifier):
         self, task: TaskV2, flow: TaskFlowV2, added: list[int], removed: list[int], *, notify_owner: bool = True
     ) -> None:
         """Assignees added (task creation included) or removed."""
-        if not task.notify_on_create_and_delete or not (added or removed):
+        if not (added or removed):
             return
         actor, flow_name, component_id = self.actor_name, self._flow_name(flow), flow.component_id
-        if added:
+        if not self._setting(flow, "notify_assignee_on_create_and_delete"):
+            added_notices, removed_notices = [], []
+        else:
+            added_notices, removed_notices = added, removed
+        if added_notices:
             self._send(
-                NOTIFICATION_TYPE_FLOW_TASK_ASSIGNED, added,
+                NOTIFICATION_TYPE_FLOW_TASK_ASSIGNED, added_notices,
                 f"You've been assigned the task {task.title} in the flow {flow_name} by {actor}",
                 component_id=component_id,
             )
-        if removed:
+        if removed_notices:
             self._send(
-                NOTIFICATION_TYPE_FLOW_TASK_UNASSIGNED, removed,
+                NOTIFICATION_TYPE_FLOW_TASK_UNASSIGNED, removed_notices,
                 f"You've been unassigned from the task {task.title} in the flow {flow_name} by {actor}",
                 component_id=component_id,
             )
-        if not notify_owner:
+        if not notify_owner or not self._setting(flow, "notify_flow_owners_on_assignment"):
             return
         added_names = ", ".join(self._name(uid) for uid in added)
         removed_names = ", ".join(self._name(uid) for uid in removed)
@@ -287,46 +319,64 @@ class FlowNotifier(TaskNotifier):
         for task in tasks:
             self.task_assignees_changed(task, flow, assignees[task.id], [], notify_owner=notify_owner)
 
-    def tasks_deleted(self, flow: TaskFlowV2, tasks: Iterable[TaskV2], *, notify_owner: bool = True) -> None:
-        """Call before the task rows are deleted."""
-        tasks = [t for t in tasks if t.notify_on_create_and_delete and t.status not in DONE_STATUSES]
+    def tasks_deleted(self, flow: TaskFlowV2, tasks: Iterable[TaskV2]) -> None:
+        """Tasks deleted from a flow; call before the task rows are deleted."""
+        if not self._setting(flow, "notify_assignee_on_create_and_delete"):
+            return
+        tasks = [t for t in tasks if t.status not in DONE_STATUSES]
         assignees = self._assignees(t.id for t in tasks)
         flow_name = self._flow_name(flow)
         for task in tasks:
-            recipients = [flow.owner_id, *assignees[task.id]] if notify_owner else assignees[task.id]
             self._send(
-                NOTIFICATION_TYPE_FLOW_TASK_DELETED, recipients,
+                NOTIFICATION_TYPE_FLOW_TASK_DELETED, assignees[task.id],
                 f"The task {task.title} in the flow {flow_name} was deleted by {self.actor_name}",
                 component_id=flow.component_id,
             )
 
+    def flow_deleted(self, flow: TaskFlowV2, tasks: Iterable[TaskV2], *, notify_owner: bool = True) -> None:
+        """Once per flow; call before the rows are deleted."""
+        owner = self._owner(flow, "notify_flow_owners_on_flow_delete") if notify_owner else None
+        assignees = (
+            self._assignees(t.id for t in tasks)
+            if self._setting(flow, "notify_assignee_on_create_and_delete")
+            else {}
+        )
+        self._send(
+            NOTIFICATION_TYPE_FLOW_DELETED, [owner, *(uid for ids in assignees.values() for uid in ids)],
+            f"The flow {self._flow_name(flow)} was deleted by {self.actor_name}",
+            component_id=flow.component_id,
+        )
+
     def task_status_changed(
         self, task: TaskV2, flow: TaskFlowV2, assignee_ids: list[int], previous_status: str | None = None
     ) -> None:
-        """The flow owner always; the assignees only with cadence ``always`` or ``on_status_change``."""
-        if cadence_of(task) not in (CADENCE_ALWAYS, CADENCE_ON_STATUS_CHANGE):
+        """The flow owner (``on_task_status_change``); the assignees only with cadence ``always`` or
+        ``on_status_change``."""
+        if self._cadence(flow.flow_blueprint_id) not in (CADENCE_ALWAYS, CADENCE_ON_STATUS_CHANGE):
             assignee_ids = []
         self._send(
-            NOTIFICATION_TYPE_FLOW_TASK_STATUS_CHANGED, [flow.owner_id, *assignee_ids],
+            NOTIFICATION_TYPE_FLOW_TASK_STATUS_CHANGED,
+            [self._owner(flow, "notify_flow_owners_on_task_status_change"), *assignee_ids],
             f"{self.actor_name} changed the status of the task {task.title} in the flow "
             f"{self._flow_name(flow)}" + (f" from {previous_status}" if previous_status else "") + f" to {task.status}",
             component_id=flow.component_id,
         )
 
     def flow_hold_changed(self, flow: TaskFlowV2, tasks: Iterable[TaskV2]) -> None:
-        """Once per flow: the flow owner and the assignees of its tasks."""
+        """Once per flow: the flow owner (``on_hold``) and the assignees of its tasks."""
         assignees = self._assignees(t.id for t in tasks)
         kind = NOTIFICATION_TYPE_FLOW_ON_HOLD if flow.is_on_hold else NOTIFICATION_TYPE_FLOW_RELEASED
         verb = "put on hold" if flow.is_on_hold else "released from hold"
         self._send(
-            kind, [flow.owner_id, *(uid for ids in assignees.values() for uid in ids)],
+            kind,
+            [self._owner(flow, "notify_flow_owners_on_hold"), *(uid for ids in assignees.values() for uid in ids)],
             f"The flow {self._flow_name(flow)} was {verb} by {self.actor_name}",
             component_id=flow.component_id,
         )
 
     def mode_changed(self, flow: TaskFlowV2) -> None:
         self._send(
-            NOTIFICATION_TYPE_FLOW_MODE_CHANGED, [flow.owner_id],
+            NOTIFICATION_TYPE_FLOW_MODE_CHANGED, [self._owner(flow, "notify_flow_owners_on_mode_change")],
             f"{self.actor_name} changed the mode of the flow {self._flow_name(flow)} to {flow.mode}",
             component_id=flow.component_id,
         )
@@ -360,7 +410,7 @@ class FlowNotifier(TaskNotifier):
             else:
                 kind, text = NOTIFICATION_TYPE_FLOW_TASK_DISABLED, "was disabled again"
             self._send(
-                kind, [flow.owner_id, *assignees[task.id]],
+                kind, [self._owner(flow, "notify_flow_owners_on_task_enable"), *assignees[task.id]],
                 f"The task {task.title} in the flow {self._flow_name(flow)} {text}",
                 component_id=flow.component_id,
             )

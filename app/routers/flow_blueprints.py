@@ -19,6 +19,10 @@
 The caller is always the JWT's user. A blueprint and its tasks are updated
 and deleted by the blueprint's owner or an Admin on All Scopes.
 
+View As (`view_as`, `anonymous`) on the writes: Admin on All Scopes follows
+the selected pairs; ownership stays the real caller's. Every write, creation
+included, is refused under `anonymous`. Reads are open to everyone.
+
 Every edit (PATCH, task POST / DELETE, category POST / DELETE) requires the
 `apply_to_existing_flows` query parameter. `true`, or a blueprint without
 flows: the blueprint is edited and the change reaches its flows. `false` on
@@ -37,7 +41,13 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query
 from sqlalchemy.orm import Session
 
 from app.db_v2.database import get_db_v2
-from app.dependencies import CurrentHubUser, get_current_hub_user, is_hub_admin
+from app.dependencies import (
+    CurrentHubUser,
+    get_current_hub_user,
+    get_view_as_anonymous,
+    get_view_as_selection,
+    is_hub_admin,
+)
 from app.schemas.task_flows import (
     AssignCategoriesRequest,
     BlueprintCategoriesResponse,
@@ -55,12 +65,40 @@ from app.schemas.task_flows import (
     UpdateFlowBlueprintRequest,
     UpdateFlowBlueprintResponse,
 )
-from app.services import flow_blueprint_service
+from app.services import flow_blueprint_service, view_as_service
+from app.services.rbac_graph_service import RbacClosures
 from app.services.task_flow_service import TaskFlowError
 
 router = APIRouter(prefix="/v2/flow-blueprints", tags=["Flow Blueprints"])
 
 _CYCLE_422 = "Invalid body, a prerequisite cycle (`PREREQUISITE_CYCLE`), or a task of another blueprint"
+
+ANONYMOUS_READ_ONLY_CODE = "VIEW_AS_ANONYMOUS_READ_ONLY"
+_VIEW_AS_403 = (
+    "View As refused (the caller may not adopt one or more of the given pairs), or "
+    f"`{ANONYMOUS_READ_ONLY_CODE}`: blueprints can't be changed with `anonymous=true`"
+)
+
+
+def _writer_is_admin(
+    selection: view_as_service.ViewAsSelection | None = Depends(get_view_as_selection),
+    anonymous: bool = Depends(get_view_as_anonymous),
+    current: CurrentHubUser = Depends(get_current_hub_user),
+    db: Session = Depends(get_db_v2),
+) -> bool:
+    """For the writes: refused under ``anonymous``; otherwise whether the
+    caller, or the selected View As pairs, are Admin on All Scopes."""
+    if anonymous:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": ANONYMOUS_READ_ONLY_CODE,
+                "message": "Flow blueprints can't be created, edited or deleted in anonymous View As mode.",
+            },
+        )
+    if selection is None:
+        return is_hub_admin(db, current)
+    return view_as_service.any_pair_is_hub_admin(db, selection.targets, closures=RbacClosures(db))
 
 
 def _apply_to_existing_flows() -> bool:
@@ -85,6 +123,7 @@ def list_blueprints(
 
 @router.post(
     "",
+    dependencies=[Depends(_writer_is_admin)],
     response_model=CreateFlowBlueprintResponse,
     status_code=201,
     summary="Create a flow blueprint with its tasks",
@@ -96,6 +135,7 @@ task's `category_ids` must be among the blueprint's. Each returned task
 carries its `key`.
 """,
     responses={
+        403: {"description": _VIEW_AS_403},
         404: {"description": "`CATEGORY_NOT_FOUND`"},
         409: {"description": "`BLUEPRINT_TITLE_EXISTS`: another blueprint or version has this title (case-insensitive)"},
         422: {"description": _CYCLE_422 + ", duplicate or unknown keys, `CATEGORY_NOT_ON_BLUEPRINT`"},
@@ -113,6 +153,10 @@ def create_blueprint(
             title=body.title,
             description=body.description,
             category_ids=body.category_ids,
+            settings={
+                **body.notification_settings.flow_owners.model_dump(),
+                **body.notification_settings.assignees.model_dump(),
+            },
             tasks=[item.model_dump() for item in body.tasks],
         )
     except TaskFlowError as e:
@@ -126,10 +170,10 @@ def create_blueprint(
     summary="Update a flow blueprint",
     description="The blueprint's owner or an Admin on All Scopes. Partial update of `title`, `description`, "
     "`category_ids` (replaces the categories; removed ones are also removed from its tasks); its flows' last "
-    "update follows.",
+    "update follows. `notification_settings` changes only the settings present and notifies no one.",
     responses={
         400: {"description": "No updatable field was provided"},
-        403: {"description": "Not the blueprint owner or an Admin on All Scopes"},
+        403: {"description": "Not the blueprint owner or an Admin on All Scopes, or " + _VIEW_AS_403},
         404: {"description": "Blueprint not found, or `CATEGORY_NOT_FOUND`"},
         409: {"description": "`BLUEPRINT_TITLE_EXISTS`: another blueprint or version has this title (case-insensitive)"},
     },
@@ -139,15 +183,18 @@ def update_blueprint(
     body: UpdateFlowBlueprintRequest = Body(...),
     apply_to_existing_flows: bool = _apply_to_existing_flows(),
     current: CurrentHubUser = Depends(get_current_hub_user),
+    is_admin: bool = Depends(_writer_is_admin),
     db: Session = Depends(get_db_v2),
 ) -> UpdateFlowBlueprintResponse:
-    changes = {field: getattr(body, field) for field in body.model_fields_set}
+    changes = {field: getattr(body, field) for field in body.model_fields_set if field != "notification_settings"}
+    if body.notification_settings is not None:
+        changes.update(body.notification_settings.flat())
     try:
         result = flow_blueprint_service.update_blueprint(
             db,
             blueprint_id,
             caller_id=current.hub_user_id,
-            is_admin=is_hub_admin(db, current),
+            is_admin=is_admin,
             changes=changes,
             apply_to_existing_flows=apply_to_existing_flows,
         )
@@ -163,18 +210,19 @@ def update_blueprint(
     description="The blueprint's owner or an Admin on All Scopes. Deletes this version only: its blueprint "
     "tasks, every flow instantiated from it and their tasks.",
     responses={
-        403: {"description": "Not the blueprint owner or an Admin on All Scopes"},
+        403: {"description": "Not the blueprint owner or an Admin on All Scopes, or " + _VIEW_AS_403},
         404: {"description": "Blueprint not found"},
     },
 )
 def delete_blueprint(
     blueprint_id: int = Path(...),
     current: CurrentHubUser = Depends(get_current_hub_user),
+    is_admin: bool = Depends(_writer_is_admin),
     db: Session = Depends(get_db_v2),
 ) -> DeleteResponse:
     try:
         flow_blueprint_service.delete_blueprint(
-            db, blueprint_id, caller_id=current.hub_user_id, is_admin=is_hub_admin(db, current)
+            db, blueprint_id, caller_id=current.hub_user_id, is_admin=is_admin
         )
     except TaskFlowError as e:
         raise _to_http(e)
@@ -234,7 +282,7 @@ blueprint's. A Pending instance of the task is added
 to every flow of the blueprint, assigned to the flow's assignees; the tasks
 depending on it are disabled.
 """,
-    responses={403: {"description": "Not the blueprint owner or an Admin on All Scopes"},
+    responses={403: {"description": "Not the blueprint owner or an Admin on All Scopes, or " + _VIEW_AS_403},
                404: {"description": "Blueprint not found, or `CATEGORY_NOT_FOUND`"},
                422: {"description": _CYCLE_422 + ", or `CATEGORY_NOT_ON_BLUEPRINT`"}},
 )
@@ -242,6 +290,7 @@ def create_blueprint_task(
     body: CreateBlueprintTaskRequest = Body(...),
     apply_to_existing_flows: bool = _apply_to_existing_flows(),
     current: CurrentHubUser = Depends(get_current_hub_user),
+    is_admin: bool = Depends(_writer_is_admin),
     db: Session = Depends(get_db_v2),
 ) -> BlueprintTaskMutationResponse:
     fields = body.model_dump(
@@ -251,7 +300,7 @@ def create_blueprint_task(
         result = flow_blueprint_service.create_blueprint_task(
             db,
             caller_id=current.hub_user_id,
-            is_admin=is_hub_admin(db, current),
+            is_admin=is_admin,
             flow_blueprint_id=body.flow_blueprint_id,
             fields=fields,
             prerequisite_task_ids=body.prerequisite_task_ids,
@@ -277,7 +326,7 @@ Refused if it would create a cycle. Field and link changes are applied to
 every instance of the task, and `is_enabled` is recomputed in every flow.
 """,
     responses={400: {"description": "No updatable field was provided"},
-               403: {"description": "Not the blueprint owner or an Admin on All Scopes"},
+               403: {"description": "Not the blueprint owner or an Admin on All Scopes, or " + _VIEW_AS_403},
                404: {"description": "Blueprint task not found, or `CATEGORY_NOT_FOUND`"},
                422: {"description": _CYCLE_422 + ", or `CATEGORY_NOT_ON_BLUEPRINT`"}},
 )
@@ -286,6 +335,7 @@ def update_blueprint_task(
     body: UpdateBlueprintTaskRequest = Body(...),
     apply_to_existing_flows: bool = _apply_to_existing_flows(),
     current: CurrentHubUser = Depends(get_current_hub_user),
+    is_admin: bool = Depends(_writer_is_admin),
     db: Session = Depends(get_db_v2),
 ) -> BlueprintTaskMutationResponse:
     changes = {field: getattr(body, field) for field in body.model_fields_set}
@@ -294,7 +344,7 @@ def update_blueprint_task(
             db,
             task_id,
             caller_id=current.hub_user_id,
-            is_admin=is_hub_admin(db, current),
+            is_admin=is_admin,
             changes=changes,
             apply_to_existing_flows=apply_to_existing_flows,
         )
@@ -313,13 +363,14 @@ direct prerequisites of its dependents (no duplicates), and its instances
 are deleted from every flow the same way; tasks whose remaining
 prerequisites are all Completed or Skipped are enabled.
 """,
-    responses={403: {"description": "Not the blueprint owner or an Admin on All Scopes"},
+    responses={403: {"description": "Not the blueprint owner or an Admin on All Scopes, or " + _VIEW_AS_403},
                404: {"description": "Blueprint task not found"}},
 )
 def delete_blueprint_task(
     task_id: int = Path(...),
     apply_to_existing_flows: bool = _apply_to_existing_flows(),
     current: CurrentHubUser = Depends(get_current_hub_user),
+    is_admin: bool = Depends(_writer_is_admin),
     db: Session = Depends(get_db_v2),
 ) -> DeleteBlueprintTaskResponse:
     try:
@@ -327,7 +378,7 @@ def delete_blueprint_task(
             db,
             task_id,
             caller_id=current.hub_user_id,
-            is_admin=is_hub_admin(db, current),
+            is_admin=is_admin,
             apply_to_existing_flows=apply_to_existing_flows,
         )
     except TaskFlowError as e:
@@ -339,7 +390,7 @@ def delete_blueprint_task(
 # Categories
 # ---------------------------------------------------------
 
-_MANAGER_403 = {403: {"description": "Not the blueprint owner or an Admin on All Scopes"}}
+_MANAGER_403 = {403: {"description": "Not the blueprint owner or an Admin on All Scopes, or " + _VIEW_AS_403}}
 
 
 @router.post(
@@ -355,6 +406,7 @@ def assign_blueprint_categories(
     body: AssignCategoriesRequest = Body(...),
     apply_to_existing_flows: bool = _apply_to_existing_flows(),
     current: CurrentHubUser = Depends(get_current_hub_user),
+    is_admin: bool = Depends(_writer_is_admin),
     db: Session = Depends(get_db_v2),
 ) -> BlueprintCategoriesResponse:
     try:
@@ -363,7 +415,7 @@ def assign_blueprint_categories(
             blueprint_id,
             body.category_ids,
             caller_id=current.hub_user_id,
-            is_admin=is_hub_admin(db, current),
+            is_admin=is_admin,
             apply_to_existing_flows=apply_to_existing_flows,
         )
     except TaskFlowError as e:
@@ -384,6 +436,7 @@ def revoke_blueprint_category(
     category_id: int = Path(...),
     apply_to_existing_flows: bool = _apply_to_existing_flows(),
     current: CurrentHubUser = Depends(get_current_hub_user),
+    is_admin: bool = Depends(_writer_is_admin),
     db: Session = Depends(get_db_v2),
 ) -> BlueprintCategoriesResponse:
     try:
@@ -392,7 +445,7 @@ def revoke_blueprint_category(
             blueprint_id,
             category_id,
             caller_id=current.hub_user_id,
-            is_admin=is_hub_admin(db, current),
+            is_admin=is_admin,
             apply_to_existing_flows=apply_to_existing_flows,
         )
     except TaskFlowError as e:
@@ -417,6 +470,7 @@ def assign_task_categories(
     body: AssignCategoriesRequest = Body(...),
     apply_to_existing_flows: bool = _apply_to_existing_flows(),
     current: CurrentHubUser = Depends(get_current_hub_user),
+    is_admin: bool = Depends(_writer_is_admin),
     db: Session = Depends(get_db_v2),
 ) -> BlueprintTaskCategoriesResponse:
     try:
@@ -425,7 +479,7 @@ def assign_task_categories(
             task_id,
             body.category_ids,
             caller_id=current.hub_user_id,
-            is_admin=is_hub_admin(db, current),
+            is_admin=is_admin,
             apply_to_existing_flows=apply_to_existing_flows,
         )
     except TaskFlowError as e:
@@ -445,6 +499,7 @@ def revoke_task_category(
     category_id: int = Path(...),
     apply_to_existing_flows: bool = _apply_to_existing_flows(),
     current: CurrentHubUser = Depends(get_current_hub_user),
+    is_admin: bool = Depends(_writer_is_admin),
     db: Session = Depends(get_db_v2),
 ) -> BlueprintTaskCategoriesResponse:
     try:
@@ -453,7 +508,7 @@ def revoke_task_category(
             task_id,
             category_id,
             caller_id=current.hub_user_id,
-            is_admin=is_hub_admin(db, current),
+            is_admin=is_admin,
             apply_to_existing_flows=apply_to_existing_flows,
         )
     except TaskFlowError as e:
