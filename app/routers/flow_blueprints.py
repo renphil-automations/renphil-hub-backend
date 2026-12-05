@@ -5,6 +5,7 @@
 * `PATCH  /v2/flow-blueprints/{blueprint_id}` — update a blueprint.
 * `DELETE /v2/flow-blueprints/{blueprint_id}` — delete it with its flows.
 * `GET    /v2/flow-blueprints/{blueprint_id}/tasks` — its tasks and prerequisites.
+* `GET    /v2/flow-blueprints/{blueprint_id}/flow-count` — how many flows run it.
 * `POST   /v2/flow-blueprints/tasks` — add a task to a blueprint.
 * `PATCH  /v2/flow-blueprints/tasks/{task_id}` — update a blueprint task.
 * `DELETE /v2/flow-blueprints/tasks/{task_id}` — delete a blueprint task.
@@ -16,13 +17,23 @@
 * `DELETE /v2/flow-blueprints/tasks/{task_id}/categories/{category_id}` — revoke one.
 
 The caller is always the JWT's user. A blueprint and its tasks are updated
-and deleted by the blueprint's owner or an Admin on All Scopes; task changes
-are applied to the flows instantiated from it.
+and deleted by the blueprint's owner or an Admin on All Scopes.
+
+Every edit (PATCH, task POST / DELETE, category POST / DELETE) requires the
+`apply_to_existing_flows` query parameter. `true`, or a blueprint without
+flows: the blueprint is edited and the change reaches its flows. `false` on
+a blueprint with flows: the change is saved as a new version of it (next
+`version` of its family) and its flows keep the version they run;
+`created_version` says so. Deleting a blueprint deletes that version only.
+
+Titles are unique (case-insensitive) across blueprints and versions; a new
+version is titled `<title> (v<version>)`. Any edit that would create a
+version whose title is taken returns 409 `BLUEPRINT_TITLE_EXISTS`.
 """
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Path
+from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query
 from sqlalchemy.orm import Session
 
 from app.db_v2.database import get_db_v2
@@ -30,17 +41,19 @@ from app.dependencies import CurrentHubUser, get_current_hub_user, is_hub_admin
 from app.schemas.task_flows import (
     AssignCategoriesRequest,
     BlueprintCategoriesResponse,
+    BlueprintFlowCountResponse,
     BlueprintTaskCategoriesResponse,
     BlueprintTaskMutationResponse,
     CreateBlueprintTaskRequest,
     CreateFlowBlueprintRequest,
     CreateFlowBlueprintResponse,
+    DeleteBlueprintTaskResponse,
     DeleteResponse,
-    FlowBlueprintWithTasksResponse,
     ListBlueprintTasksResponse,
     ListFlowBlueprintsResponse,
     UpdateBlueprintTaskRequest,
     UpdateFlowBlueprintRequest,
+    UpdateFlowBlueprintResponse,
 )
 from app.services import flow_blueprint_service
 from app.services.task_flow_service import TaskFlowError
@@ -48,6 +61,14 @@ from app.services.task_flow_service import TaskFlowError
 router = APIRouter(prefix="/v2/flow-blueprints", tags=["Flow Blueprints"])
 
 _CYCLE_422 = "Invalid body, a prerequisite cycle (`PREREQUISITE_CYCLE`), or a task of another blueprint"
+
+
+def _apply_to_existing_flows() -> bool:
+    return Query(
+        ...,
+        description="Apply the change to the flows of this blueprint version too. When false and the "
+        "blueprint has flows, the change is saved as a new version and the flows are left as they are.",
+    )
 
 
 def _to_http(error: TaskFlowError) -> HTTPException:
@@ -76,6 +97,7 @@ carries its `key`.
 """,
     responses={
         404: {"description": "`CATEGORY_NOT_FOUND`"},
+        409: {"description": "`BLUEPRINT_TITLE_EXISTS`: another blueprint or version has this title (case-insensitive)"},
         422: {"description": _CYCLE_422 + ", duplicate or unknown keys, `CATEGORY_NOT_ON_BLUEPRINT`"},
     },
 )
@@ -100,7 +122,7 @@ def create_blueprint(
 
 @router.patch(
     "/{blueprint_id}",
-    response_model=FlowBlueprintWithTasksResponse,
+    response_model=UpdateFlowBlueprintResponse,
     summary="Update a flow blueprint",
     description="The blueprint's owner or an Admin on All Scopes. Partial update of `title`, `description`, "
     "`category_ids` (replaces the categories; removed ones are also removed from its tasks); its flows' last "
@@ -109,30 +131,37 @@ def create_blueprint(
         400: {"description": "No updatable field was provided"},
         403: {"description": "Not the blueprint owner or an Admin on All Scopes"},
         404: {"description": "Blueprint not found, or `CATEGORY_NOT_FOUND`"},
+        409: {"description": "`BLUEPRINT_TITLE_EXISTS`: another blueprint or version has this title (case-insensitive)"},
     },
 )
 def update_blueprint(
     blueprint_id: int = Path(...),
     body: UpdateFlowBlueprintRequest = Body(...),
+    apply_to_existing_flows: bool = _apply_to_existing_flows(),
     current: CurrentHubUser = Depends(get_current_hub_user),
     db: Session = Depends(get_db_v2),
-) -> FlowBlueprintWithTasksResponse:
+) -> UpdateFlowBlueprintResponse:
     changes = {field: getattr(body, field) for field in body.model_fields_set}
     try:
         result = flow_blueprint_service.update_blueprint(
-            db, blueprint_id, caller_id=current.hub_user_id, is_admin=is_hub_admin(db, current), changes=changes
+            db,
+            blueprint_id,
+            caller_id=current.hub_user_id,
+            is_admin=is_hub_admin(db, current),
+            changes=changes,
+            apply_to_existing_flows=apply_to_existing_flows,
         )
     except TaskFlowError as e:
         raise _to_http(e)
-    return FlowBlueprintWithTasksResponse(**result)
+    return UpdateFlowBlueprintResponse(**result)
 
 
 @router.delete(
     "/{blueprint_id}",
     response_model=DeleteResponse,
     summary="Delete a flow blueprint",
-    description="The blueprint's owner or an Admin on All Scopes. Deletes its blueprint tasks, every flow "
-    "instantiated from it and their tasks.",
+    description="The blueprint's owner or an Admin on All Scopes. Deletes this version only: its blueprint "
+    "tasks, every flow instantiated from it and their tasks.",
     responses={
         403: {"description": "Not the blueprint owner or an Admin on All Scopes"},
         404: {"description": "Blueprint not found"},
@@ -170,6 +199,26 @@ def list_blueprint_tasks(
     return ListBlueprintTasksResponse(**result)
 
 
+@router.get(
+    "/{blueprint_id}/flow-count",
+    response_model=BlueprintFlowCountResponse,
+    summary="Count a flow blueprint's flows",
+    description="How many flows were created from this blueprint version, in every component. Before an edit: "
+    "when it's 0, the edit can't create a version, so there's no need to ask about `apply_to_existing_flows`.",
+    responses={404: {"description": "Blueprint not found"}},
+)
+def count_blueprint_flows(
+    blueprint_id: int = Path(...),
+    current: CurrentHubUser = Depends(get_current_hub_user),
+    db: Session = Depends(get_db_v2),
+) -> BlueprintFlowCountResponse:
+    try:
+        result = flow_blueprint_service.count_flows(db, blueprint_id)
+    except TaskFlowError as e:
+        raise _to_http(e)
+    return BlueprintFlowCountResponse(**result)
+
+
 @router.post(
     "/tasks",
     response_model=BlueprintTaskMutationResponse,
@@ -191,6 +240,7 @@ depending on it are disabled.
 )
 def create_blueprint_task(
     body: CreateBlueprintTaskRequest = Body(...),
+    apply_to_existing_flows: bool = _apply_to_existing_flows(),
     current: CurrentHubUser = Depends(get_current_hub_user),
     db: Session = Depends(get_db_v2),
 ) -> BlueprintTaskMutationResponse:
@@ -198,7 +248,7 @@ def create_blueprint_task(
         exclude={"flow_blueprint_id", "prerequisite_task_ids", "dependent_task_ids", "category_ids"}
     )
     try:
-        task = flow_blueprint_service.create_blueprint_task(
+        result = flow_blueprint_service.create_blueprint_task(
             db,
             caller_id=current.hub_user_id,
             is_admin=is_hub_admin(db, current),
@@ -207,10 +257,11 @@ def create_blueprint_task(
             prerequisite_task_ids=body.prerequisite_task_ids,
             dependent_task_ids=body.dependent_task_ids,
             category_ids=body.category_ids,
+            apply_to_existing_flows=apply_to_existing_flows,
         )
     except TaskFlowError as e:
         raise _to_http(e)
-    return BlueprintTaskMutationResponse(task=task)
+    return BlueprintTaskMutationResponse(**result)
 
 
 @router.patch(
@@ -233,22 +284,28 @@ every instance of the task, and `is_enabled` is recomputed in every flow.
 def update_blueprint_task(
     task_id: int = Path(...),
     body: UpdateBlueprintTaskRequest = Body(...),
+    apply_to_existing_flows: bool = _apply_to_existing_flows(),
     current: CurrentHubUser = Depends(get_current_hub_user),
     db: Session = Depends(get_db_v2),
 ) -> BlueprintTaskMutationResponse:
     changes = {field: getattr(body, field) for field in body.model_fields_set}
     try:
-        task = flow_blueprint_service.update_blueprint_task(
-            db, task_id, caller_id=current.hub_user_id, is_admin=is_hub_admin(db, current), changes=changes
+        result = flow_blueprint_service.update_blueprint_task(
+            db,
+            task_id,
+            caller_id=current.hub_user_id,
+            is_admin=is_hub_admin(db, current),
+            changes=changes,
+            apply_to_existing_flows=apply_to_existing_flows,
         )
     except TaskFlowError as e:
         raise _to_http(e)
-    return BlueprintTaskMutationResponse(task=task)
+    return BlueprintTaskMutationResponse(**result)
 
 
 @router.delete(
     "/tasks/{task_id}",
-    response_model=DeleteResponse,
+    response_model=DeleteBlueprintTaskResponse,
     summary="Delete a blueprint task",
     description="""
 The blueprint's owner or an Admin on All Scopes. Its prerequisites become
@@ -261,16 +318,21 @@ prerequisites are all Completed or Skipped are enabled.
 )
 def delete_blueprint_task(
     task_id: int = Path(...),
+    apply_to_existing_flows: bool = _apply_to_existing_flows(),
     current: CurrentHubUser = Depends(get_current_hub_user),
     db: Session = Depends(get_db_v2),
-) -> DeleteResponse:
+) -> DeleteBlueprintTaskResponse:
     try:
-        flow_blueprint_service.delete_blueprint_task(
-            db, task_id, caller_id=current.hub_user_id, is_admin=is_hub_admin(db, current)
+        result = flow_blueprint_service.delete_blueprint_task(
+            db,
+            task_id,
+            caller_id=current.hub_user_id,
+            is_admin=is_hub_admin(db, current),
+            apply_to_existing_flows=apply_to_existing_flows,
         )
     except TaskFlowError as e:
         raise _to_http(e)
-    return DeleteResponse(deleted_id=task_id)
+    return DeleteBlueprintTaskResponse(**result)
 
 
 # ---------------------------------------------------------
@@ -291,12 +353,18 @@ _MANAGER_403 = {403: {"description": "Not the blueprint owner or an Admin on All
 def assign_blueprint_categories(
     blueprint_id: int = Path(...),
     body: AssignCategoriesRequest = Body(...),
+    apply_to_existing_flows: bool = _apply_to_existing_flows(),
     current: CurrentHubUser = Depends(get_current_hub_user),
     db: Session = Depends(get_db_v2),
 ) -> BlueprintCategoriesResponse:
     try:
         result = flow_blueprint_service.assign_blueprint_categories(
-            db, blueprint_id, body.category_ids, caller_id=current.hub_user_id, is_admin=is_hub_admin(db, current)
+            db,
+            blueprint_id,
+            body.category_ids,
+            caller_id=current.hub_user_id,
+            is_admin=is_hub_admin(db, current),
+            apply_to_existing_flows=apply_to_existing_flows,
         )
     except TaskFlowError as e:
         raise _to_http(e)
@@ -314,12 +382,18 @@ def assign_blueprint_categories(
 def revoke_blueprint_category(
     blueprint_id: int = Path(...),
     category_id: int = Path(...),
+    apply_to_existing_flows: bool = _apply_to_existing_flows(),
     current: CurrentHubUser = Depends(get_current_hub_user),
     db: Session = Depends(get_db_v2),
 ) -> BlueprintCategoriesResponse:
     try:
         result = flow_blueprint_service.revoke_blueprint_category(
-            db, blueprint_id, category_id, caller_id=current.hub_user_id, is_admin=is_hub_admin(db, current)
+            db,
+            blueprint_id,
+            category_id,
+            caller_id=current.hub_user_id,
+            is_admin=is_hub_admin(db, current),
+            apply_to_existing_flows=apply_to_existing_flows,
         )
     except TaskFlowError as e:
         raise _to_http(e)
@@ -341,12 +415,18 @@ def revoke_blueprint_category(
 def assign_task_categories(
     task_id: int = Path(...),
     body: AssignCategoriesRequest = Body(...),
+    apply_to_existing_flows: bool = _apply_to_existing_flows(),
     current: CurrentHubUser = Depends(get_current_hub_user),
     db: Session = Depends(get_db_v2),
 ) -> BlueprintTaskCategoriesResponse:
     try:
         result = flow_blueprint_service.assign_task_categories(
-            db, task_id, body.category_ids, caller_id=current.hub_user_id, is_admin=is_hub_admin(db, current)
+            db,
+            task_id,
+            body.category_ids,
+            caller_id=current.hub_user_id,
+            is_admin=is_hub_admin(db, current),
+            apply_to_existing_flows=apply_to_existing_flows,
         )
     except TaskFlowError as e:
         raise _to_http(e)
@@ -363,12 +443,18 @@ def assign_task_categories(
 def revoke_task_category(
     task_id: int = Path(...),
     category_id: int = Path(...),
+    apply_to_existing_flows: bool = _apply_to_existing_flows(),
     current: CurrentHubUser = Depends(get_current_hub_user),
     db: Session = Depends(get_db_v2),
 ) -> BlueprintTaskCategoriesResponse:
     try:
         result = flow_blueprint_service.revoke_task_category(
-            db, task_id, category_id, caller_id=current.hub_user_id, is_admin=is_hub_admin(db, current)
+            db,
+            task_id,
+            category_id,
+            caller_id=current.hub_user_id,
+            is_admin=is_hub_admin(db, current),
+            apply_to_existing_flows=apply_to_existing_flows,
         )
     except TaskFlowError as e:
         raise _to_http(e)

@@ -6,11 +6,21 @@ and create new ones. Only a blueprint's owner may update or delete it. Its
 tasks may be added, updated or deleted by the blueprint's owner or an Admin
 on All Scopes.
 
-Changes reach the flows instantiated from the blueprint
+Every edit says whether it applies to the existing flows
+(``apply_to_existing_flows``). If so, or if the blueprint has no flows, the
+blueprint is edited in place and the change reaches its flows
 (``task_flow_service`` propagation helpers): field edits are copied onto the
 task instances, new blueprint tasks are instantiated in every flow, deleted
-ones remove their instances, and edge changes are mirrored. Deleting a
-blueprint deletes its flows.
+ones remove their instances, and edge changes are mirrored. Otherwise the
+blueprint is copied as the next version of its family (tasks, edges and
+categories) and the change is made on the copy; the flows keep the version
+they were created from. An edit that changes nothing creates no version.
+
+Deleting a blueprint deletes that version only, with its flows.
+
+Titles are unique (case-insensitive) across blueprints and versions. A new
+version is titled after the one it was copied from, with its version
+number: ``Onboarding (v2)``.
 
 Categories: a blueprint and its tasks get any number of categories
 (``flow_category_service``); a task only holds its blueprint's categories,
@@ -26,9 +36,11 @@ Notifications: ``task_flow_notification_service``.
 
 from __future__ import annotations
 
+import re
+from datetime import datetime
 from typing import Any
 
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.db_v2.models.category import FlowCategoryV2, TaskCategoryV2
@@ -92,6 +104,7 @@ BOOLEAN_FIELDS = ("editable_by_assignee", "editable_via_webhook", "notify_on_cre
 # The blueprint task fields whose change sends the "updated the task"
 # notification; the notification settings themselves send none.
 DETAIL_FIELDS = ("title", "description", "editable_by_assignee", "editable_via_webhook")
+_VERSION_SUFFIX = re.compile(r"\s*\(v\d+\)$")
 
 
 # ---------------------------------------------------------
@@ -104,6 +117,20 @@ def _validate_title(title: str | None) -> str:
     if not cleaned:
         raise TaskFlowError(422, "title is required", "TITLE_REQUIRED")
     return cleaned
+
+
+def _require_unique_title(db: Session, title: str, exclude_id: int | None = None) -> None:
+    """Titles are unique, case-insensitive, across blueprints and versions."""
+    query = db.query(FlowBlueprintV2.id).filter(func.lower(FlowBlueprintV2.title) == title.lower())
+    if exclude_id is not None:
+        query = query.filter(FlowBlueprintV2.id != exclude_id)
+    if query.first():
+        raise TaskFlowError(409, f"A flow blueprint titled {title!r} already exists", "BLUEPRINT_TITLE_EXISTS")
+
+
+def _version_title(title: str, version: int) -> str:
+    """``Onboarding`` / ``Onboarding (v2)`` -> ``Onboarding (v<version>)``."""
+    return f"{_VERSION_SUFFIX.sub('', title)} (v{version})"
 
 
 def _clean_task_fields(fields: dict[str, Any]) -> dict[str, Any]:
@@ -210,6 +237,103 @@ def _remove_edges(db: Session, edges: set[Edge]) -> None:
         ).delete(synchronize_session=False)
 
 
+def _remap(edges: set[Edge], ids: dict[int, int]) -> set[Edge]:
+    return {(ids.get(t, t), ids.get(p, p)) for t, p in edges}
+
+
+# ---------------------------------------------------------
+# Versions
+# ---------------------------------------------------------
+
+
+def _family(root_id: int) -> Any:
+    """Filter on the versions of a family (rows from before versions have no root)."""
+    return or_(FlowBlueprintV2.root_blueprint_id == root_id, FlowBlueprintV2.id == root_id)
+
+
+def _new_version(
+    db: Session, source: FlowBlueprintV2, *, caller_id: int, now: datetime
+) -> tuple[FlowBlueprintV2, dict[int, int]]:
+    """Copy ``source`` (tasks, edges, categories) as the next version of its
+    family, owned by the same user. Returns the copy and old -> new task ids."""
+    root_id = source.root_blueprint_id or source.id
+    if source.root_blueprint_id is None:
+        source.root_blueprint_id = source.id
+    latest = db.query(func.max(FlowBlueprintV2.version)).filter(_family(root_id)).scalar() or 1
+    title = _version_title(source.title, latest + 1)
+    _require_unique_title(db, title)
+    version = FlowBlueprintV2(
+        title=title,
+        description=source.description,
+        owner_id=source.owner_id,
+        created_at=now,
+        last_updated_at=now,
+        last_updated_by=caller_id,
+        root_blueprint_id=root_id,
+        based_on_blueprint_id=source.id,
+        version=latest + 1,
+    )
+    db.add(version)
+    db.flush()
+    for category_id in sorted(_blueprint_category_ids(db, source.id)):
+        db.add(FlowCategoryV2(flow_id=version.id, category_id=category_id))
+    ids: dict[int, int] = {}
+    for task in blueprint_tasks_of(db, source.id):
+        copy = BlueprintTaskV2(
+            **{field: getattr(task, field) for field in BLUEPRINT_TASK_FIELDS},
+            flow_blueprint_id=version.id,
+            owner_id=task.owner_id,
+            created_at=now,
+            last_updated_at=now,
+            last_updated_by=caller_id,
+        )
+        db.add(copy)
+        db.flush()
+        ids[task.id] = copy.id
+    if ids:
+        for task_id, category_id in (
+            db.query(TaskCategoryV2.task_id, TaskCategoryV2.category_id)
+            .filter(TaskCategoryV2.task_id.in_(list(ids)))
+            .order_by(TaskCategoryV2.id)
+            .all()
+        ):
+            db.add(TaskCategoryV2(task_id=ids[task_id], category_id=category_id))
+        _add_edges(db, _remap(set(blueprint_edges(db, list(ids))), ids))
+    db.flush()
+    return version, ids
+
+
+def _version_to_edit(
+    db: Session, blueprint: FlowBlueprintV2, apply_to_existing_flows: bool, *, caller_id: int, now: datetime
+) -> tuple[FlowBlueprintV2, dict[int, int]]:
+    """The blueprint itself, or a new version of it when it has flows that
+    must keep it as is. Returns it and old -> new task ids (empty when the
+    blueprint itself is edited)."""
+    if apply_to_existing_flows or not flows_of_blueprint(db, blueprint.id):
+        return blueprint, {}
+    version, ids = _new_version(db, blueprint, caller_id=caller_id, now=now)
+    FlowNotifier(db, caller_id).version_created(version, blueprint)
+    return version, ids
+
+
+def _detach_version(db: Session, blueprint: FlowBlueprintV2) -> None:
+    """Before a version is deleted: the versions copied from it lose that
+    link and, if it's its family's first version, the oldest remaining one
+    becomes the family's root."""
+    for other in db.query(FlowBlueprintV2).filter(FlowBlueprintV2.based_on_blueprint_id == blueprint.id).all():
+        other.based_on_blueprint_id = None
+    if (blueprint.root_blueprint_id or blueprint.id) == blueprint.id:
+        rest = (
+            db.query(FlowBlueprintV2)
+            .filter(FlowBlueprintV2.root_blueprint_id == blueprint.id, FlowBlueprintV2.id != blueprint.id)
+            .order_by(FlowBlueprintV2.version, FlowBlueprintV2.id)
+            .all()
+        )
+        for other in rest:
+            other.root_blueprint_id = rest[0].id
+    db.flush()
+
+
 # ---------------------------------------------------------
 # Serialization
 # ---------------------------------------------------------
@@ -223,6 +347,9 @@ def _serialize_blueprint(
         "title": blueprint.title,
         "description": blueprint.description,
         "categories": categories.get(blueprint.id, []),
+        "root_blueprint_id": blueprint.root_blueprint_id or blueprint.id,
+        "based_on_blueprint_id": blueprint.based_on_blueprint_id,
+        "version": blueprint.version or 1,
         "owner": user_summary(users, blueprint.owner_id),
         "created_at": blueprint.created_at,
         "last_updated_at": blueprint.last_updated_at,
@@ -271,7 +398,16 @@ def _blueprint_payload(db: Session, blueprint: FlowBlueprintV2) -> dict[str, Any
 
 
 def list_blueprints(db: Session) -> list[dict[str, Any]]:
-    blueprints = db.query(FlowBlueprintV2).order_by(FlowBlueprintV2.title, FlowBlueprintV2.id).all()
+    blueprints = (
+        db.query(FlowBlueprintV2)
+        .order_by(
+            FlowBlueprintV2.title,
+            func.coalesce(FlowBlueprintV2.root_blueprint_id, FlowBlueprintV2.id),
+            FlowBlueprintV2.version,
+            FlowBlueprintV2.id,
+        )
+        .all()
+    )
     users = users_by_id(db, [uid for b in blueprints for uid in (b.owner_id, b.last_updated_by)])
     categories = blueprint_categories(db, [b.id for b in blueprints])
     return [_serialize_blueprint(b, users, categories) for b in blueprints]
@@ -291,6 +427,7 @@ def create_blueprint(
     ``prerequisite_keys``; their categories must be among the blueprint's.
     Each returned task carries its ``key``."""
     title = _validate_title(title)
+    _require_unique_title(db, title)
     keys = [item["key"] for item in tasks]
     if len(set(keys)) != len(keys):
         raise TaskFlowError(422, "Task keys must be unique", "DUPLICATE_TASK_KEY")
@@ -322,6 +459,7 @@ def create_blueprint(
         )
         db.add(blueprint)
         db.flush()
+        blueprint.root_blueprint_id = blueprint.id
         for category_id in blueprint_category_ids:
             db.add(FlowCategoryV2(flow_id=blueprint.id, category_id=category_id))
         ids: dict[int, int] = {}
@@ -352,7 +490,13 @@ def create_blueprint(
 
 
 def update_blueprint(
-    db: Session, blueprint_id: int, *, caller_id: int, is_admin: bool, changes: dict[str, Any]
+    db: Session,
+    blueprint_id: int,
+    *,
+    caller_id: int,
+    is_admin: bool,
+    changes: dict[str, Any],
+    apply_to_existing_flows: bool,
 ) -> dict[str, Any]:
     """Owner or Admin on All Scopes. Bumps the blueprint's and its flows' last
     update. ``category_ids`` replaces the categories; removed ones leave its
@@ -367,10 +511,18 @@ def update_blueprint(
         raise TaskFlowError(400, "No updatable fields were provided", "NO_CHANGES")
     if "title" in changes:
         changes["title"] = _validate_title(changes["title"])
+    if not describe_detail_changes({f: getattr(blueprint, f) for f in BLUEPRINT_FIELDS}, changes) and (
+        category_ids is None or set(category_ids) == _blueprint_category_ids(db, blueprint.id)
+    ):
+        return {**_blueprint_payload(db, blueprint), "created_version": False}
 
     now = utc_now()
     try:
-        old = {field: getattr(blueprint, field) for field in BLUEPRINT_FIELDS}
+        source = blueprint
+        old = {field: getattr(source, field) for field in BLUEPRINT_FIELDS}
+        blueprint, _ = _version_to_edit(db, blueprint, apply_to_existing_flows, caller_id=caller_id, now=now)
+        if "title" in changes:
+            _require_unique_title(db, changes["title"], exclude_id=blueprint.id)
         for field, value in changes.items():
             setattr(blueprint, field, value)
         described = describe_detail_changes(old, changes)
@@ -396,11 +548,12 @@ def update_blueprint(
     except Exception:
         db.rollback()
         raise
-    return _blueprint_payload(db, blueprint)
+    return {**_blueprint_payload(db, blueprint), "created_version": blueprint is not source}
 
 
 def delete_blueprint(db: Session, blueprint_id: int, *, caller_id: int, is_admin: bool) -> None:
-    """Owner or Admin on All Scopes. Deletes its tasks, its flows and their tasks."""
+    """Owner or Admin on All Scopes. Deletes this version only: its tasks,
+    its flows and their tasks."""
     blueprint = get_blueprint(db, blueprint_id)
     _require_blueprint_manager(blueprint, caller_id, is_admin, "delete it")
     task_ids = [t.id for t in blueprint_tasks_of(db, blueprint.id)]
@@ -431,6 +584,7 @@ def delete_blueprint(db: Session, blueprint_id: int, *, caller_id: int, is_admin
                 )
             ).delete(synchronize_session=False)
             db.query(BlueprintTaskV2).filter(BlueprintTaskV2.id.in_(task_ids)).delete(synchronize_session=False)
+        _detach_version(db, blueprint)
         db.delete(blueprint)
         db.commit()
     except Exception:
@@ -441,6 +595,13 @@ def delete_blueprint(db: Session, blueprint_id: int, *, caller_id: int, is_admin
 # ---------------------------------------------------------
 # Blueprint tasks
 # ---------------------------------------------------------
+
+
+def count_flows(db: Session, blueprint_id: int) -> dict[str, Any]:
+    """How many flows run this blueprint version, in every component: an
+    edit without ``apply_to_existing_flows`` creates a version only if > 0."""
+    blueprint = get_blueprint(db, blueprint_id)
+    return {"flow_blueprint_id": blueprint.id, "flow_count": len(flows_of_blueprint(db, blueprint.id))}
 
 
 def list_blueprint_tasks(db: Session, blueprint_id: int) -> dict[str, Any]:
@@ -458,13 +619,14 @@ def create_blueprint_task(
     prerequisite_task_ids: list[int],
     dependent_task_ids: list[int],
     category_ids: list[int] | None = None,
+    apply_to_existing_flows: bool,
 ) -> dict[str, Any]:
     """Add a task to a blueprint (blueprint owner or Admin on All Scopes),
     with categories among the blueprint's,
     linked after ``prerequisite_task_ids`` and before ``dependent_task_ids``.
     Direct edges from those dependents to those prerequisites are dropped:
     the path through the new task keeps them. Instantiated in every existing
-    flow."""
+    flow. Returns ``{"task", "created_version"}``."""
     blueprint = get_blueprint(db, flow_blueprint_id)
     _require_blueprint_manager(blueprint, caller_id, is_admin, "add tasks to it")
     values = _clean_task_fields({**fields, "title": fields.get("title")})
@@ -486,6 +648,11 @@ def create_blueprint_task(
     now = utc_now()
     notifier = FlowNotifier(db, caller_id)
     try:
+        source = blueprint
+        blueprint, ids = _version_to_edit(db, blueprint, apply_to_existing_flows, caller_id=caller_id, now=now)
+        prerequisites = [ids.get(i, i) for i in prerequisites]
+        dependents = [ids.get(i, i) for i in dependents]
+        made_transitive = _remap(made_transitive, ids)
         notifier.snapshot_enabled(f.id for f in flows_of_blueprint(db, blueprint.id))
         task = BlueprintTaskV2(
             **values,
@@ -508,7 +675,8 @@ def create_blueprint_task(
         notifier.blueprint_event(
             blueprint,
             NOTIFICATION_TYPE_FLOW_BLUEPRINT_TASK_ADDED,
-            f"{notifier.actor_name} added the task {task.title} to the flow blueprint {blueprint.title}",
+            f"{notifier.actor_name} added the task {task.title} to the flow blueprint "
+            f"{blueprint.title}",
         )
         propagate_new_blueprint_task(
             db, task, added, made_transitive, caller_id=caller_id, now=now, notifier=notifier
@@ -522,17 +690,24 @@ def create_blueprint_task(
         db.rollback()
         raise
     db.refresh(task)
-    return _serialize_tasks(db, [task])[0]
+    return {"task": _serialize_tasks(db, [task])[0], "created_version": blueprint is not source}
 
 
 def update_blueprint_task(
-    db: Session, task_id: int, *, caller_id: int, is_admin: bool, changes: dict[str, Any]
+    db: Session,
+    task_id: int,
+    *,
+    caller_id: int,
+    is_admin: bool,
+    changes: dict[str, Any],
+    apply_to_existing_flows: bool,
 ) -> dict[str, Any]:
     """Partial update (blueprint owner or Admin on All Scopes). ``category_ids``
     (among the blueprint's), ``prerequisite_task_ids`` / ``dependent_task_ids``
     replace the task's lists: removed edges are just
     dropped; for added ones, direct edges they make transitive are dropped.
-    Field and edge changes are applied to every instance."""
+    Field and edge changes are applied to every instance. Returns
+    ``{"task", "created_version"}``."""
     task = _get_blueprint_task(db, task_id)
     blueprint = get_blueprint(db, task.flow_blueprint_id)
     _require_blueprint_manager(blueprint, caller_id, is_admin, "update its tasks")
@@ -561,10 +736,22 @@ def update_blueprint_task(
     )
     removed |= made_transitive
     _require_acyclic((edges - removed) | added)
+    if (
+        not added
+        and not removed
+        and all(getattr(task, f) == v for f, v in values.items())
+        and (category_ids is None or set(category_ids) == _task_category_ids(db, task.id))
+    ):
+        return {"task": _serialize_tasks(db, [task])[0], "created_version": False}
 
     now = utc_now()
     notifier = FlowNotifier(db, caller_id)
     try:
+        source = blueprint
+        blueprint, ids = _version_to_edit(db, blueprint, apply_to_existing_flows, caller_id=caller_id, now=now)
+        if ids:
+            task = db.get(BlueprintTaskV2, ids[task.id])
+            added, removed = _remap(added, ids), _remap(removed, ids)
         notifier.snapshot_enabled(f.id for f in flows_of_blueprint(db, blueprint.id))
         old = {field: getattr(task, field) for field in BLUEPRINT_TASK_FIELDS}
         changed = {f: v for f, v in values.items() if old[f] != v}
@@ -598,26 +785,34 @@ def update_blueprint_task(
         db.rollback()
         raise
     db.refresh(task)
-    return _serialize_tasks(db, [task])[0]
+    return {"task": _serialize_tasks(db, [task])[0], "created_version": blueprint is not source}
 
 
-def delete_blueprint_task(db: Session, task_id: int, *, caller_id: int, is_admin: bool) -> None:
+def delete_blueprint_task(
+    db: Session, task_id: int, *, caller_id: int, is_admin: bool, apply_to_existing_flows: bool
+) -> dict[str, Any]:
     """Delete a blueprint task (blueprint owner or Admin on All Scopes) and
     its instances. Its prerequisites become direct prerequisites of its
-    dependents, in the blueprint and in every flow."""
+    dependents, in the blueprint and in every flow. Returns the deleted id,
+    its blueprint and ``created_version``."""
     task = _get_blueprint_task(db, task_id)
     blueprint = get_blueprint(db, task.flow_blueprint_id)
     _require_blueprint_manager(blueprint, caller_id, is_admin, "delete its tasks")
-    edges = set(blueprint_edges(db, [t.id for t in blueprint_tasks_of(db, blueprint.id)]))
 
     now = utc_now()
     notifier = FlowNotifier(db, caller_id)
     try:
+        source = blueprint
+        blueprint, ids = _version_to_edit(db, blueprint, apply_to_existing_flows, caller_id=caller_id, now=now)
+        if ids:
+            task = db.get(BlueprintTaskV2, ids[task.id])
+        edges = set(blueprint_edges(db, [t.id for t in blueprint_tasks_of(db, blueprint.id)]))
         notifier.snapshot_enabled(f.id for f in flows_of_blueprint(db, blueprint.id))
         notifier.blueprint_event(
             blueprint,
             NOTIFICATION_TYPE_FLOW_BLUEPRINT_TASK_REMOVED,
-            f"{notifier.actor_name} removed the task {task.title} from the flow blueprint {blueprint.title}",
+            f"{notifier.actor_name} removed the task {task.title} from the flow blueprint "
+            f"{blueprint.title}",
         )
         linked = {(t, p) for t, p in edges if task.id in (t, p)}
         bridged = bridge_edges_on_removal(edges, task.id)
@@ -637,10 +832,12 @@ def delete_blueprint_task(db: Session, task_id: int, *, caller_id: int, is_admin
         blueprint.last_updated_by = caller_id
         _notify_edited(notifier, blueprint, neighbours)
         notifier.enablement_changed()
+        deleted = {"deleted_id": task.id, "flow_blueprint_id": blueprint.id, "created_version": blueprint is not source}
         db.commit()
     except Exception:
         db.rollback()
         raise
+    return deleted
 
 
 # ---------------------------------------------------------
@@ -711,53 +908,77 @@ def _set_task_categories(db: Session, task_id: int, category_ids: list[int]) -> 
     return added, removed
 
 
-def _blueprint_categories_payload(db: Session, blueprint: FlowBlueprintV2) -> dict[str, Any]:
-    return {"flow_blueprint_id": blueprint.id, "categories": blueprint_categories(db, [blueprint.id]).get(blueprint.id, [])}
+def _blueprint_categories_payload(db: Session, blueprint: FlowBlueprintV2, created_version: bool) -> dict[str, Any]:
+    return {
+        "flow_blueprint_id": blueprint.id,
+        "categories": blueprint_categories(db, [blueprint.id]).get(blueprint.id, []),
+        "created_version": created_version,
+    }
 
 
-def _task_categories_payload(db: Session, task: BlueprintTaskV2) -> dict[str, Any]:
+def _task_categories_payload(db: Session, task: BlueprintTaskV2, created_version: bool) -> dict[str, Any]:
     return {
         "task_id": task.id,
         "flow_blueprint_id": task.flow_blueprint_id,
         "categories": task_categories(db, [task.id]).get(task.id, []),
+        "created_version": created_version,
     }
 
 
 def assign_blueprint_categories(
-    db: Session, blueprint_id: int, category_ids: list[int], *, caller_id: int, is_admin: bool
+    db: Session,
+    blueprint_id: int,
+    category_ids: list[int],
+    *,
+    caller_id: int,
+    is_admin: bool,
+    apply_to_existing_flows: bool,
 ) -> dict[str, Any]:
     """Blueprint owner or Admin on All Scopes. Already assigned ones are ignored."""
     blueprint = get_blueprint(db, blueprint_id)
     _require_blueprint_manager(blueprint, caller_id, is_admin, "assign categories to it")
     ids = require_categories(db, category_ids)
     new_ids = [i for i in ids if i not in _blueprint_category_ids(db, blueprint.id)]
+    if not new_ids:
+        return _blueprint_categories_payload(db, blueprint, False)
+    now = utc_now()
     try:
+        source = blueprint
+        blueprint, _ = _version_to_edit(db, blueprint, apply_to_existing_flows, caller_id=caller_id, now=now)
         for category_id in new_ids:
             db.add(FlowCategoryV2(flow_id=blueprint.id, category_id=category_id))
-        if new_ids:
-            categories_changed(
-                db,
-                blueprint_changes={blueprint.id: describe_categories(category_names(db, new_ids), added=new_ids)},
-                task_changes={},
-                caller_id=caller_id,
-                now=utc_now(),
-            )
+        categories_changed(
+            db,
+            blueprint_changes={blueprint.id: describe_categories(category_names(db, new_ids), added=new_ids)},
+            task_changes={},
+            caller_id=caller_id,
+            now=now,
+        )
         db.commit()
     except Exception:
         db.rollback()
         raise
-    return _blueprint_categories_payload(db, blueprint)
+    return _blueprint_categories_payload(db, blueprint, blueprint is not source)
 
 
 def revoke_blueprint_category(
-    db: Session, blueprint_id: int, category_id: int, *, caller_id: int, is_admin: bool
+    db: Session,
+    blueprint_id: int,
+    category_id: int,
+    *,
+    caller_id: int,
+    is_admin: bool,
+    apply_to_existing_flows: bool,
 ) -> dict[str, Any]:
     """Blueprint owner or Admin on All Scopes. Also revoked from the blueprint's tasks."""
     blueprint = get_blueprint(db, blueprint_id)
     _require_blueprint_manager(blueprint, caller_id, is_admin, "revoke its categories")
     if category_id not in _blueprint_category_ids(db, blueprint.id):
         raise TaskFlowError(404, "The category isn't assigned to this flow blueprint", "CATEGORY_NOT_ASSIGNED")
+    now = utc_now()
     try:
+        source = blueprint
+        blueprint, _ = _version_to_edit(db, blueprint, apply_to_existing_flows, caller_id=caller_id, now=now)
         task_ids = [
             row[0]
             for row in db.query(TaskCategoryV2.task_id)
@@ -776,17 +997,23 @@ def revoke_blueprint_category(
             blueprint_changes={blueprint.id: removed},
             task_changes={i: removed for i in task_ids},
             caller_id=caller_id,
-            now=utc_now(),
+            now=now,
         )
         db.commit()
     except Exception:
         db.rollback()
         raise
-    return _blueprint_categories_payload(db, blueprint)
+    return _blueprint_categories_payload(db, blueprint, blueprint is not source)
 
 
 def assign_task_categories(
-    db: Session, task_id: int, category_ids: list[int], *, caller_id: int, is_admin: bool
+    db: Session,
+    task_id: int,
+    category_ids: list[int],
+    *,
+    caller_id: int,
+    is_admin: bool,
+    apply_to_existing_flows: bool,
 ) -> dict[str, Any]:
     """Blueprint owner or Admin on All Scopes. Each category must already be
     on the task's blueprint; already assigned ones are ignored."""
@@ -796,26 +1023,38 @@ def assign_task_categories(
     ids = require_categories(db, category_ids)
     _require_on_blueprint(ids, _blueprint_category_ids(db, blueprint.id))
     new_ids = [i for i in ids if i not in _task_category_ids(db, task.id)]
+    if not new_ids:
+        return _task_categories_payload(db, task, False)
+    now = utc_now()
     try:
+        source = blueprint
+        blueprint, task_ids = _version_to_edit(db, blueprint, apply_to_existing_flows, caller_id=caller_id, now=now)
+        if task_ids:
+            task = db.get(BlueprintTaskV2, task_ids[task.id])
         for category_id in new_ids:
             db.add(TaskCategoryV2(task_id=task.id, category_id=category_id))
-        if new_ids:
-            categories_changed(
-                db,
-                blueprint_changes={},
-                task_changes={task.id: describe_categories(category_names(db, new_ids), added=new_ids)},
-                caller_id=caller_id,
-                now=utc_now(),
-            )
+        categories_changed(
+            db,
+            blueprint_changes={},
+            task_changes={task.id: describe_categories(category_names(db, new_ids), added=new_ids)},
+            caller_id=caller_id,
+            now=now,
+        )
         db.commit()
     except Exception:
         db.rollback()
         raise
-    return _task_categories_payload(db, task)
+    return _task_categories_payload(db, task, blueprint is not source)
 
 
 def revoke_task_category(
-    db: Session, task_id: int, category_id: int, *, caller_id: int, is_admin: bool
+    db: Session,
+    task_id: int,
+    category_id: int,
+    *,
+    caller_id: int,
+    is_admin: bool,
+    apply_to_existing_flows: bool,
 ) -> dict[str, Any]:
     """Blueprint owner or Admin on All Scopes."""
     task = _get_blueprint_task(db, task_id)
@@ -823,17 +1062,22 @@ def revoke_task_category(
     _require_blueprint_manager(blueprint, caller_id, is_admin, "revoke its tasks' categories")
     if category_id not in _task_category_ids(db, task.id):
         raise TaskFlowError(404, "The category isn't assigned to this blueprint task", "CATEGORY_NOT_ASSIGNED")
+    now = utc_now()
     try:
+        source = blueprint
+        blueprint, task_ids = _version_to_edit(db, blueprint, apply_to_existing_flows, caller_id=caller_id, now=now)
+        if task_ids:
+            task = db.get(BlueprintTaskV2, task_ids[task.id])
         delete_task_links(db, [task.id], category_id)
         categories_changed(
             db,
             blueprint_changes={},
             task_changes={task.id: describe_categories(category_names(db, [category_id]), removed=[category_id])},
             caller_id=caller_id,
-            now=utc_now(),
+            now=now,
         )
         db.commit()
     except Exception:
         db.rollback()
         raise
-    return _task_categories_payload(db, task)
+    return _task_categories_payload(db, task, blueprint is not source)

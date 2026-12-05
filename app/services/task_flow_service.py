@@ -36,9 +36,9 @@ single assignee. Shared -> Replica keeps the flow, its tasks and their
 statuses with its earliest kept assignee (every task assigned to them) and
 creates a ``Pending`` Replica flow for each other assignee.
 
-A user can't be assigned a second flow of the same blueprint, in any
-component, while a flow of it already assigned to them isn't Completed or
-Skipped.
+A user can't be assigned a second flow of the same blueprint, any of its
+versions included, in any component, while a flow of it already assigned
+to them isn't Completed or Skipped.
 
 Notifications: ``task_flow_notification_service``.
 
@@ -209,15 +209,21 @@ def _require_assignee_view(db: Session, component_id: int, user_ids: list[int]) 
 def _require_not_already_assigned(
     db: Session, blueprint_id: int, user_ids: list[int], exclude_flow_ids: Iterable[int] = ()
 ) -> None:
-    """Refuse a user who already has a flow of this blueprint, in any
-    component, that is neither Completed nor Skipped."""
+    """Refuse a user who already has a flow of this blueprint, or of any
+    other version of it, in any component, that is neither Completed nor
+    Skipped."""
     if not user_ids:
         return
+    blueprint = db.get(FlowBlueprintV2, blueprint_id)
+    root_id = (blueprint.root_blueprint_id if blueprint is not None else None) or blueprint_id
+    versions = db.query(FlowBlueprintV2.id).filter(
+        or_(FlowBlueprintV2.root_blueprint_id == root_id, FlowBlueprintV2.id == root_id)
+    )
     query = (
         db.query(FlowAssigneeV2.assignee_id)
         .join(TaskFlowV2, TaskFlowV2.id == FlowAssigneeV2.flow_id)
         .filter(
-            TaskFlowV2.flow_blueprint_id == blueprint_id,
+            TaskFlowV2.flow_blueprint_id.in_(versions.scalar_subquery()),
             TaskFlowV2.status.notin_(DONE_STATUSES),
             FlowAssigneeV2.assignee_id.in_(user_ids),
         )
@@ -229,7 +235,8 @@ def _require_not_already_assigned(
     if taken:
         raise TaskFlowError(
             409,
-            f"User(s) {', '.join(map(str, taken))} already have an unfinished flow of this blueprint",
+            f"User(s) {', '.join(map(str, taken))} already have an unfinished flow of this blueprint "
+            "(any version)",
             "ALREADY_ASSIGNED",
         )
 
@@ -739,8 +746,13 @@ def serialize_flows(
     # A flow and its tasks show their blueprint's and blueprint tasks' categories.
     flow_cats = blueprint_categories(db, blueprint_ids)
     task_cats = task_categories(db, {t.blueprint_task_id for ts in tasks.values() for t in ts if t.blueprint_task_id})
-    titles = (
-        dict(db.query(FlowBlueprintV2.id, FlowBlueprintV2.title).filter(FlowBlueprintV2.id.in_(blueprint_ids)).all())
+    blueprint_rows = (
+        {
+            row.id: row
+            for row in db.query(FlowBlueprintV2.id, FlowBlueprintV2.title, FlowBlueprintV2.version)
+            .filter(FlowBlueprintV2.id.in_(blueprint_ids))
+            .all()
+        }
         if blueprint_ids
         else {}
     )
@@ -794,7 +806,8 @@ def serialize_flows(
             {
                 "id": flow.id,
                 "flow_blueprint_id": flow.flow_blueprint_id,
-                "flow_blueprint_title": titles.get(flow.flow_blueprint_id),
+                "flow_blueprint_title": getattr(blueprint_rows.get(flow.flow_blueprint_id), "title", None),
+                "flow_blueprint_version": getattr(blueprint_rows.get(flow.flow_blueprint_id), "version", None),
                 "categories": flow_cats.get(flow.flow_blueprint_id, []),
                 "component_id": flow.component_id,
                 "status": flow.status,
