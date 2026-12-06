@@ -74,7 +74,7 @@ import re
 import unicodedata
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from typing import Any
 
 from fastapi import HTTPException, status
@@ -107,6 +107,7 @@ from app.db_v2.models.thread import (
     ThreadVoteV2,
 )
 from app.db_v2.models.user import UserV2
+from app.helpers.thread_markdown_guard import same_body, structure_violation
 from app.models.auth import UserInfo
 from app.schemas.thread import (
     MAX_MENTIONS_PER_POST,
@@ -468,6 +469,37 @@ def _require_approved(thread: ThreadV2) -> None:
     own author (there is nothing to discuss until it's public)."""
     if thread.status != THREAD_STATUS_APPROVED:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Thread not found")
+
+
+# plan_thread_reactions_list_and_card_body_2026-12-05.md §9a G2 — the server
+# structure rule on write (`app/helpers/thread_markdown_guard.py`). Plain
+# string `detail`, so the client's error text reads as a sentence.
+THREAD_TOO_COMPLEX_MESSAGE = "This post is too complex to format. Simplify it and try again."
+COMMENT_TOO_COMPLEX_MESSAGE = "This comment is too complex to format. Simplify it and try again."
+
+
+def _structure_problem(
+    content: str | None, message: str, baselines: Iterable[str | None] = ()
+) -> HTTPException | None:
+    """G2: a 422 when `content` breaks the structure rule, else None.
+
+    `baselines` are the stored texts this write may legitimately re-send
+    unchanged (the edit exemption: an old over-limit body can still get a
+    title-only fix). They are compared with newlines normalised (CRLF / CR →
+    LF) and only consulted when the rule fails, so a lazy iterable that
+    queries is only run then. Create paths pass none (no exemption).
+
+    Called only by the write services AFTER their authorization gates, so a
+    caller who may not write never learns anything from it. Approve,
+    decline, delete and votes never call it."""
+    if content is None or structure_violation(content) is None:
+        return None
+    for baseline in baselines:
+        if same_body(content, baseline):
+            return None
+    # A literal 422: Starlette renamed the constant (`..._ENTITY` is
+    # deprecated, `..._CONTENT` is new), so neither name is portable.
+    return HTTPException(422, message)
 
 
 def _moderated_component_ids(db: Session, access: ViewerAccess | None) -> list[int]:
@@ -2436,6 +2468,13 @@ def create_thread_for_link(
     # `db.add`ed yet at this point).
     resolved = _validate_and_resolve_mentions(db, mentions or [], content, component=component)
 
+    # G2 structure rule: always on create (no stored baseline), after the
+    # 404/403 gates and the mention-cap 400 (the resubmit order), before
+    # anything is written.
+    problem = _structure_problem(content, THREAD_TOO_COMPLEX_MESSAGE)
+    if problem is not None:
+        raise problem
+
     # plan_thread_moderation_2026-09-18.md §0.1(1)/(2), §4.1 — an editor of
     # the widget or any of its ancestors auto-approves; a granted VIEWER's
     # post lands `pending` until an editor decides.
@@ -2577,6 +2616,10 @@ def update_thread_by_id(
             "This thread was not approved and can no longer be edited",
         )
 
+    # G2 structure rule: runs inside each branch below, LAST among that
+    # branch's checks (after every existing 400/409) and before its first
+    # write, so it never changes which error an existing request gets.
+
     if thread.status == THREAD_STATUS_APPROVED:
         # plan_thread_edit_versioning §4.2 (owner decision 2) — the SAME
         # `_is_component_editor(component, access)` predicate
@@ -2644,6 +2687,14 @@ def update_thread_by_id(
                 "This is the text that was declined — change it before it goes back for review",
             )
 
+    # G2 structure rule, only when the body changes from the pending
+    # thread's own `content` (the Edit form's base). After U10, before any
+    # write.
+    problem = _structure_problem(content, THREAD_TOO_COMPLEX_MESSAGE, _thread_edit_baselines(db, thread))
+    if problem is not None:
+        db.rollback()  # release the lock before raising
+        raise problem
+
     # U9 — the stale-check token moves on every REAL change (title, content
     # or the set of mentioned emails), not on an unchanged resend: the
     # composer sends every field on each save, and a no-op must not make a
@@ -2684,6 +2735,33 @@ def update_thread_by_id(
         ),
         revision=None,
     )
+
+
+def _thread_edit_baselines(db: Session, thread: ThreadV2) -> Iterable[str | None]:
+    """G2: the stored texts a PATCH may re-send unchanged — the thread's own
+    `content` first, then (lazily, only if needed) every PENDING revision's
+    content (the "Update pending edit" form's base; on a legacy thread with
+    several pending edits any of them)."""
+    yield thread.content
+    rows = (
+        db.query(ThreadRevisionV2.content)
+        .filter(
+            ThreadRevisionV2.thread_id == thread.id,
+            ThreadRevisionV2.status == REVISION_STATUS_PENDING,
+        )
+        .all()
+    )
+    for (content,) in rows:
+        yield content
+
+
+def _stage_structure_check(db: Session, thread: ThreadV2, content: str | None) -> None:
+    """G2 on `_stage_thread_edit`'s PATCH paths: 422 (lock released) when
+    the changed body breaks the structure rule."""
+    problem = _structure_problem(content, THREAD_TOO_COMPLEX_MESSAGE, _thread_edit_baselines(db, thread))
+    if problem is not None:
+        db.rollback()  # release the locks before raising
+        raise problem
 
 
 def _ensure_original_revision(db: Session, thread: ThreadV2) -> None:
@@ -2955,6 +3033,23 @@ def _apply_editor_edit(
         db.rollback()  # release the lock before raising
         raise conflict
 
+    # G2 structure rule, after the 409 above and before any write, only when
+    # the body changes from its baselines:
+    # - PATCH: the live `content` or a pending revision's (publishing a
+    #   pending edit's own text equals approving it);
+    # - an editor-author's rework (`resubmission_of`, from
+    #   `resubmit_revision`, which leaves this branch's check to here so the
+    #   409 keeps its precedence): the declined edit's content or the live
+    #   `content`, the same baselines as the staged rework.
+    if resubmission_of is None:
+        baselines = [thread.content, *(row.content for row in pending)]
+    else:
+        baselines = [resubmission_of.content, thread.content]
+    problem = _structure_problem(content, THREAD_TOO_COMPLEX_MESSAGE, baselines)
+    if problem is not None:
+        db.rollback()  # release the lock before raising
+        raise problem
+
     _ensure_original_revision(db, thread)
     now = _utc_now()
     editor_email = _norm_email(user.email)
@@ -3157,6 +3252,10 @@ def _stage_thread_edit(
             if _is_unchanged(new_title, new_content, new_mentions, thread):
                 db.rollback()
                 raise _conflict("no_change", "This is already the published version of the thread")
+        # G2 structure rule ("Update pending edit"), only when the body
+        # changes from the live `content` or a pending edit's. After U4,
+        # before any write.
+        _stage_structure_check(db, thread, content)
         # A PLAIN edit updated back to the live text stays pending (U7).
         latest_pending.title = new_title
         latest_pending.content = new_content
@@ -3192,6 +3291,10 @@ def _stage_thread_edit(
             )
             db.rollback()
             raise conflict
+        # G2 structure rule (a new staged edit), only when the body changes
+        # from the live `content`. After U5, before any write. A rework
+        # (`resubmission_of`) was already checked by `resubmit_revision`.
+        _stage_structure_check(db, thread, content)
 
     # A pre-versioning thread gets its v1 first, so the history never
     # starts at v2 (a no-op after the migration's backfill).
@@ -3341,6 +3444,12 @@ def resubmit_thread(
     if _is_unchanged(title, content, resolved, thread):
         db.rollback()
         raise _conflict("unchanged_resubmission", "Change the thread before resubmitting")
+    # G2 structure rule, only when the body changes from the declined
+    # thread's `content` (the resubmit form's base). Nothing written yet.
+    problem = _structure_problem(content, THREAD_TOO_COMPLEX_MESSAGE, (thread.content,))
+    if problem is not None:
+        db.rollback()  # release the lock before raising
+        raise problem
 
     now = _utc_now()
     thread.title = title
@@ -3545,9 +3654,24 @@ def resubmit_revision(
     if _is_unchanged(title, content, resolved, thread):
         db.rollback()
         raise _conflict("no_change", "This is already the published version of the thread")
+    is_editor = _is_component_editor(component, access)
+    # G2 structure rule, only when the body changes from the declined edit's
+    # content (the rework form's base) or from the live thread's content
+    # (also stored text, shown beside the form). Nothing written yet. The
+    # staged branch has no later 409, so it is checked here; the editor
+    # branch is checked inside `_apply_editor_edit` with the same baselines,
+    # AFTER its 409 `earlier_revisions_pending`, so that 409 keeps its
+    # precedence.
+    if not is_editor:
+        problem = _structure_problem(
+            content, THREAD_TOO_COMPLEX_MESSAGE, (revision.content, thread.content)
+        )
+        if problem is not None:
+            db.rollback()  # release the locks before raising
+            raise problem
 
     try:
-        if _is_component_editor(component, access):
+        if is_editor:
             return _apply_editor_edit(
                 db, thread_id, component, user, title, content, None,
                 overwrite=overwrite, access=access,
@@ -5941,6 +6065,12 @@ def create_comment_for_thread(
     # leave a half-built comment or a bumped comment_count behind.
     resolved = _validate_and_resolve_mentions(db, mentions or [], content, component=component)
 
+    # G2 structure rule: always on create, after the 404/403 gates and the
+    # mention-cap 400, before anything is written.
+    problem = _structure_problem(content, COMMENT_TOO_COMPLEX_MESSAGE)
+    if problem is not None:
+        raise problem
+
     # Lock the parent thread before the recompute below, same reasoning as
     # the vote recipe (plan §4.4): the recompute's snapshot must be taken
     # after any concurrent comment-create/delete on this same thread has
@@ -6007,13 +6137,24 @@ def update_comment_by_id(
     _require_approved(thread)
     _require_author(comment.author_email, user)
 
-    # Same effective-content reasoning as update_thread_by_id.
+    # Same effective-content reasoning as update_thread_by_id. Resolved (a
+    # read, may 400 on the cap) before the G2 check below, nothing written.
+    resolved = None
     if mentions is not None:
         effective_content = content if content is not None else comment.content
-        previous_mentions = comment.mentions
         resolved = _validate_and_resolve_mentions(
             db, mentions, effective_content, component=component
         )
+
+    # G2 structure rule, only when the body changes from the stored comment
+    # (the edit form's base; comments have no revisions). After the
+    # 404/403 gates and the mention-cap 400, before any write.
+    problem = _structure_problem(content, COMMENT_TOO_COMPLEX_MESSAGE, (comment.content,))
+    if problem is not None:
+        raise problem
+
+    if resolved is not None:
+        previous_mentions = comment.mentions
         comment.mentions = resolved
         # plan §5.7 — same "only newly added mentions" rule as thread edits.
         _notify_newly_added_mentions(
