@@ -1918,5 +1918,44 @@ class DecisionNotifications(_RevisionFixture):
         self.assertEqual(self._count(), 0)
 
 
+class CardPreviewIgnoresPendingEdits(_RevisionFixture):
+    """plan_thread_reactions_list_and_card_body P1 / S8 — `content_preview`
+    comes from the PUBLISHED body only; a staged edit never reaches it."""
+
+    def test_preview_is_the_published_body_while_an_edit_is_pending(self) -> None:
+        widget = self._widget("card-preview-pending")
+        published = "# Published\n\n" + ("original text\n" * 150)
+        thread = self._approved(widget, content=published)
+        staged = "SECRET-STAGED-EDIT " * 20
+        resp = self._patch(thread.id, {"content": staged})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertFalse(resp.json()["applied"], resp.text)
+        # The author's own PATCH response is the published body's preview too.
+        expected, expected_truncated = thread_service.generate_card_preview(published)
+        self.assertTrue(expected_truncated)
+        self.assertEqual(resp.json()["thread"]["content_preview"], expected)
+
+        audiences = (
+            ("author", self._auth(AUTHOR)),
+            ("component editor", self._auth(EDITOR)),
+            ("hub admin", self._admin_auth("root-admin@example.com")),
+            ("plain viewer", self._auth(VIEWER)),
+        )
+        for label, headers in audiences:
+            listing = self.client.get(
+                "/data/threads/component/card-preview-pending", headers=headers
+            )
+            self.assertEqual(listing.status_code, 200, (label, listing.text))
+            item = listing.json()["items"][0]
+            self.assertEqual(item["content_preview"], expected, label)
+            self.assertTrue(item["content_truncated"], label)
+            self.assertNotIn("SECRET-STAGED", listing.text, label)
+            detail = self.client.get(f"/data/threads/{thread.id}", headers=headers)
+            self.assertEqual(detail.status_code, 200, (label, detail.text))
+            self.assertEqual(detail.json()["content_preview"], expected, label)
+        # The pending edit really is staged (this is not a vacuous check).
+        self.assertEqual(self._shape(thread.id)[-1], (2, "pending", "author"))
+
+
 if __name__ == "__main__":
     unittest.main()
