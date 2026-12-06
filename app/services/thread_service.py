@@ -6118,8 +6118,12 @@ def _cast_vote(
     else:
         now = _utc_now()
         if existing_vote is not None:
-            existing_vote.value = value
-            existing_vote.updated_at = now
+            # Only a real switch moves the vote time: a same-value re-vote
+            # leaves the row untouched, so the voters list (ordered by
+            # `updated_at`) does not jump the person to "just now".
+            if existing_vote.value != value:
+                existing_vote.value = value
+                existing_vote.updated_at = now
         else:
             db.add(
                 ThreadVoteV2(

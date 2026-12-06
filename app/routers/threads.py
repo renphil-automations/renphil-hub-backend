@@ -88,13 +88,16 @@ from app.db_v2.database import get_db_v2
 from app.dependencies import (
     CurrentHubUser,
     ViewAsAccess,
+    ViewAsQuery,
     get_current_hub_user,
     get_current_user,
     get_view_as_access,
     get_view_as_anonymous,
+    get_view_as_query,
     get_view_as_selection,
     get_viewer_access,
     is_hub_admin,
+    resolve_view_as_access_sync,
 )
 from app.helpers.rate_limit import rate_limited
 from app.models.auth import UserInfo
@@ -195,16 +198,41 @@ async def refuse_anonymous_voters(anonymous: bool = Depends(get_view_as_anonymou
     """Anonymous View As never shows names (plan S2 / owner decision R3).
 
     A dependency, declared on the voters routes AFTER `user` (so a missing
-    or bad token is still a 401) and BEFORE `view_as_access`: FastAPI solves
-    a route's dependencies in declaration order and stops at the first
-    exception, so the anonymous path never runs the View As / access
-    resolution. Pinned by `VoterListTests.test_anonymous_refusal_skips_access_resolution`.
+    or bad token is still a 401). The View As / access resolution is not a
+    dependency of these routes: the handler runs it in its worker thread
+    (`_list_voters_sync`). FastAPI solves every dependency before calling
+    the handler and stops at the first exception, so this refusal raises
+    before the handler, and the anonymous path never runs that resolution.
+    Pinned by `VoterListTests.test_anonymous_refusal_skips_access_resolution`.
     Pure check, no IO, so `async def` blocks nothing."""
     if anonymous:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN,
             "The reactions list is not available in anonymous view.",
         )
+
+
+def _list_voters_sync(
+    list_voters,
+    db: Session,
+    user: UserInfo,
+    view_as_query: ViewAsQuery,
+    anonymous: bool,
+    target_id: int,
+    value: int,
+    cursor: str | None,
+) -> VoterListResponse:
+    """The voters routes' whole request in ONE `asyncio.to_thread` call:
+    the access `Depends(get_view_as_access)` would resolve (hub user, View
+    As pairs, access: `resolve_view_as_access_sync`, same functions in the
+    same order), then the service call. The shared dependencies are
+    `async def` with blocking queries, so resolving them through `Depends`
+    would stall the event loop on every click."""
+    view_as_access = resolve_view_as_access_sync(user, db, view_as_query, anonymous)
+    result = list_voters(db, target_id, value, cursor, access=view_as_access.access)
+    return result.model_copy(
+        update={"view_as": view_as_access.view_as, "view_as_from": view_as_access.view_as_from}
+    )
 
 
 def _thread_subject(user: UserInfo, anonymous: bool) -> UserInfo | None:
@@ -1270,18 +1298,27 @@ async def list_thread_voters(
     db: Session = Depends(get_db_v2),
     user: UserInfo = Depends(get_current_user),
     _anonymous_refused: None = Depends(refuse_anonymous_voters),
-    view_as_access: ViewAsAccess = Depends(get_view_as_access),
+    view_as_query: ViewAsQuery = Depends(get_view_as_query),
 ):
     """Same dependencies and the same gate as `list_comments` (plan S1);
     refused under `anonymous` View As (S2) by `refuse_anonymous_voters`,
     before `view_as_access` resolves. Fixed page size, no `limit`."""
+    # The docstring is the route's OpenAPI description, kept as it was. The
+    # View As access is no longer a `Depends`: `_list_voters_sync` resolves
+    # it with the same functions, in the same order, off the event loop.
     result = await asyncio.to_thread(
-        thread_service.list_voters_for_thread, db, thread_id, value, cursor, access=view_as_access.access
+        _list_voters_sync,
+        thread_service.list_voters_for_thread,
+        db,
+        user,
+        view_as_query,
+        anonymous,
+        thread_id,
+        value,
+        cursor,
     )
     response.headers["Cache-Control"] = "no-store"
-    return result.model_copy(
-        update={"view_as": view_as_access.view_as, "view_as_from": view_as_access.view_as_from}
-    )
+    return result
 
 
 # ---------------------------------------------------------
@@ -1413,17 +1450,23 @@ async def list_comment_voters(
     db: Session = Depends(get_db_v2),
     user: UserInfo = Depends(get_current_user),
     _anonymous_refused: None = Depends(refuse_anonymous_voters),
-    view_as_access: ViewAsAccess = Depends(get_view_as_access),
+    view_as_query: ViewAsQuery = Depends(get_view_as_query),
 ):
     """The comment twin of `list_thread_voters`: the comment's thread and
     widget are gated exactly as for the thread itself."""
     result = await asyncio.to_thread(
-        thread_service.list_voters_for_comment, db, comment_id, value, cursor, access=view_as_access.access
+        _list_voters_sync,
+        thread_service.list_voters_for_comment,
+        db,
+        user,
+        view_as_query,
+        anonymous,
+        comment_id,
+        value,
+        cursor,
     )
     response.headers["Cache-Control"] = "no-store"
-    return result.model_copy(
-        update={"view_as": view_as_access.view_as, "view_as_from": view_as_access.view_as_from}
-    )
+    return result
 
 
 # ---------------------------------------------------------

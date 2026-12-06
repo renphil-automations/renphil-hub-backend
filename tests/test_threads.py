@@ -69,7 +69,7 @@ from app.db_v2.models.gridstack import GridstackV2  # noqa: E402
 from app.db_v2.models.hub import HubV2  # noqa: E402
 from app.db_v2.models.notification import NotificationV2  # noqa: E402
 from app.db_v2.models.resource_grant import NODE_COLUMNS, ResourceGrantV2  # noqa: E402
-from app.db_v2.models.role import RoleV2  # noqa: E402
+from app.db_v2.models.role import RoleEdgeV2, RoleV2  # noqa: E402
 from app.db_v2.models.role_assignment import RoleAssignmentV2  # noqa: E402
 from app.db_v2.models.scope import ScopeV2  # noqa: E402
 from app.db_v2.models.tab import TabV2  # noqa: E402
@@ -1064,7 +1064,9 @@ VOTER_ENTRY_KEYS = {"name", "email", "headshot_url", "voted_at"}
 VOTER_LIST_KEYS = {"items", "next_cursor", "view_as", "view_as_from"}
 
 
-class VoterListTests(_ThreadFixture):
+class _VoterFixture(_ThreadFixture):
+    """Setup and helpers shared by the voters test classes."""
+
     def setUp(self) -> None:
         super().setUp()
         self.component = self._seed_thread_widget("voters-widget")
@@ -1128,6 +1130,8 @@ class VoterListTests(_ThreadFixture):
         parsed = datetime.fromisoformat(value) if isinstance(value, str) else value
         return parsed.replace(tzinfo=None)
 
+
+class VoterListTests(_VoterFixture):
     def test_one_side_newest_first_with_exactly_the_allowed_keys(self) -> None:
         """S4: the response and each entry carry exactly the allowed keys,
         and nothing else from the voter's `users` row leaks into the body."""
@@ -1483,6 +1487,444 @@ class VoterListTests(_ThreadFixture):
             thread_service.list_voters_for_thread(self.db, self.thread.id, 1, None)  # type: ignore[call-arg]
         with self.assertRaises(TypeError):
             thread_service.list_voters_for_comment(self.db, self.comment.id, 1, None)  # type: ignore[call-arg]
+
+
+class VoteTimeTests(_VoterFixture):
+    """A same-value re-vote leaves the vote row alone, so the person keeps
+    their place in the voters list; a switch moves the vote time (L1b fix B)."""
+
+    def _row(self, email: str, *, thread_id: int | None = None, comment_id: int | None = None) -> ThreadVoteV2:
+        self.db.expire_all()
+        query = self.db.query(ThreadVoteV2).filter(ThreadVoteV2.voter_email == email)
+        if comment_id is not None:
+            return query.filter(ThreadVoteV2.comment_id == comment_id).one()
+        return query.filter(ThreadVoteV2.thread_id == (thread_id or self.thread.id)).one()
+
+    def _check_same_value_then_switch(self, vote_path: str, list_voters, row_of) -> None:
+        bob = self._member_auth("bob@example.com")
+        carol = self._member_auth("carol@example.com")
+        first = self.client.put(vote_path, json={"value": 1}, headers=bob)
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(self.client.put(vote_path, json={"value": 1}, headers=carol).status_code, 200)
+
+        # Pin both rows to known, distinct times so a re-stamp cannot hide
+        # inside the same clock tick.
+        for email, minutes in (("bob@example.com", 1), ("carol@example.com", 2)):
+            row = row_of(email)
+            row.updated_at = self.base + timedelta(minutes=minutes)
+            self.db.commit()
+        pinned = self._naive(row_of("bob@example.com").updated_at)
+        order = [i["email"] for i in list_voters(1).json()["items"]]
+        self.assertEqual(order, ["carol@example.com", "bob@example.com"])
+
+        again = self.client.put(vote_path, json={"value": 1}, headers=bob)
+        self.assertEqual(again.status_code, 200, again.text)
+        self.assertEqual(again.json(), {"up_count": 2, "down_count": 0, "my_vote": 1})
+        row = row_of("bob@example.com")
+        self.assertEqual((row.value, self._naive(row.updated_at)), (1, pinned))
+        self.assertEqual([i["email"] for i in list_voters(1).json()["items"]], order)
+
+        switch = self.client.put(vote_path, json={"value": -1}, headers=bob)
+        self.assertEqual(switch.status_code, 200, switch.text)
+        self.assertEqual(switch.json(), {"up_count": 1, "down_count": 1, "my_vote": -1})
+        row = row_of("bob@example.com")
+        self.assertEqual(row.value, -1)
+        self.assertGreater(self._naive(row.updated_at), pinned)
+        self.assertEqual([i["email"] for i in list_voters(-1).json()["items"]], ["bob@example.com"])
+
+        # Switching back moves it again; clearing still deletes the row.
+        row.updated_at = self.base
+        self.db.commit()
+        back = self.client.put(vote_path, json={"value": 1}, headers=bob)
+        self.assertEqual(back.json(), {"up_count": 2, "down_count": 0, "my_vote": 1})
+        self.assertGreater(self._naive(row_of("bob@example.com").updated_at), self._naive(self.base))
+        clear = self.client.put(vote_path, json={"value": 0}, headers=bob)
+        self.assertEqual(clear.json(), {"up_count": 1, "down_count": 0, "my_vote": 0})
+        self.db.expire_all()
+        self.assertEqual(
+            self.db.query(ThreadVoteV2).filter(ThreadVoteV2.voter_email == "bob@example.com").count(), 0
+        )
+
+    def test_thread_same_value_revote_keeps_the_vote_time(self) -> None:
+        self._check_same_value_then_switch(
+            f"/data/threads/{self.thread.id}/vote", self._thread_voters, lambda email: self._row(email)
+        )
+
+    def test_comment_same_value_revote_keeps_the_vote_time(self) -> None:
+        self._check_same_value_then_switch(
+            f"/data/threads/comments/{self.comment.id}/vote",
+            self._comment_voters,
+            lambda email: self._row(email, comment_id=self.comment.id),
+        )
+
+
+class VoterAccessParityTests(_ThreadFixture):
+    """L1b fix A: the voters routes resolve View As access inside their own
+    `asyncio.to_thread` (`dependencies.resolve_view_as_access_sync`) instead
+    of through `Depends(get_view_as_access)`. Same gate as `list_comments`:
+    for every access case below, both voters routes must answer exactly what
+    `list_comments` answers on the same thread (status and error body), so a
+    future drift between the two paths fails here. The one deliberate
+    difference is `anonymous`, refused on the voters routes (S2)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        now = thread_service._utc_now()
+        self.widget = self._seed_thread_widget("parity-widget")
+        self._grant(email="grantee@example.com", node=("component", self.widget.id))
+        self._grant(email="author@example.com", node=("component", self.widget.id))
+        # A granted sibling under the same gridstack reveals the enclosing
+        # tab to this caller without granting the thread widget.
+        sibling = ComponentV2(link="parity-sibling", title="s", type="text", gridstack_id=self.root_gridstack.id)
+        self.db.add(sibling)
+        self.db.commit()
+        self._grant(email="revealed@example.com", node=("component", sibling.id))
+
+        # View As: `pairs@example.com` holds (member, progA), granted on the
+        # widget, and (lead, progB), granted nowhere.
+        roles = {key: RoleV2(key=key, name=key.title(), is_public=False, is_system=False, created_at=now) for key in ("member", "lead", "outsider")}
+        scopes = {key: ScopeV2(key=key, name=key, is_universal=False, is_public=False, is_system=False, created_at=now) for key in ("progA", "progB")}
+        self.db.add_all([*roles.values(), *scopes.values()])
+        self.db.flush()
+        pairs_user = self._seed_hub_user("pairs@example.com")
+        for role, scope in (("member", "progA"), ("lead", "progB")):
+            self.db.add(RoleAssignmentV2(user_id=pairs_user.id, role_id=roles[role].id, scope_id=scopes[scope].id, created_at=now))
+        self.db.add(
+            ResourceGrantV2(component_id=self.widget.id, role_id=roles["member"].id, scope_id=scopes["progA"].id, level="view", created_at=now)
+        )
+        self.db.add(UserV2(work_email="removed@example.com", name="Removed", is_deleted=True, created_at=now))
+        self.db.commit()
+
+        self.threads = {
+            status: self._insert_thread(self.widget.id, author_email="author@example.com", status=status)
+            for status in ("approved", "pending", "rejected")
+        }
+        self.comments = {}
+        for status, thread in self.threads.items():
+            comment = ThreadCommentV2(
+                thread_id=thread.id, content="c", author_email="someone@example.com",
+                mentions=[], up_count=0, down_count=0, created_at=now,
+            )
+            self.db.add(comment)
+            self.db.commit()
+            self.db.refresh(comment)
+            self.comments[status] = comment
+        self.admin_headers = self._admin_auth("admin@example.com")
+
+        # Ancestor grants: on the root tab and on the hub, not on the widget.
+        self._grant(email="tab-grantee@example.com", node=("tab", self.root_tab_id))
+        self._grant(email="hub-grantee@example.com", node=("hub", self.hub.id))
+        # A Hub Admin may adopt (member, *) and (lead, *) through these edges.
+        hub_admin_role = self.db.query(RoleV2).filter(RoleV2.key == "hub_admin").one()
+        for child in ("member", "lead"):
+            self.db.add(RoleEdgeV2(parent_role_id=hub_admin_role.id, child_role_id=roles[child].id, created_at=now))
+        # Shared with directly AND holding (lead, progB), granted nowhere:
+        # the `direct_grants_user_id` branch of `get_view_as_access_sync`.
+        sharer = self._seed_hub_user("sharer@example.com")
+        self.db.add(RoleAssignmentV2(user_id=sharer.id, role_id=roles["lead"].id, scope_id=scopes["progB"].id, created_at=now))
+        self.db.add(ResourceGrantV2(component_id=self.widget.id, user_id=sharer.id, level="view", created_at=now))
+        # A row found by its alias email, granted on the widget.
+        aliased = UserV2(work_email="alias-work@example.com", alias_email="alias-me@example.com", name="Aliased", has_signed_in=True, created_at=now)
+        self.db.add(aliased)
+        self.db.flush()
+        self.db.add(ResourceGrantV2(component_id=self.widget.id, user_id=aliased.id, level="view", created_at=now))
+        self.db.commit()
+
+        # Known voters, one per side and target, for the 200 cases.
+        approved, approved_comment = self.threads["approved"], self.comments["approved"]
+        for email, value, thread_id, comment_id in (
+            ("thread-fan@example.com", 1, approved.id, None),
+            ("thread-critic@example.com", -1, approved.id, None),
+            ("comment-fan@example.com", 1, None, approved_comment.id),
+            ("comment-critic@example.com", -1, None, approved_comment.id),
+        ):
+            self.db.add(ThreadVoteV2(thread_id=thread_id, comment_id=comment_id, voter_email=email, value=value, created_at=now, updated_at=now))
+        self.db.commit()
+
+    # `_get_all`'s voters order: thread +1, thread -1, comment +1, comment -1.
+    EXPECTED_VOTERS = [
+        ["thread-fan@example.com"],
+        ["thread-critic@example.com"],
+        ["comment-fan@example.com"],
+        ["comment-critic@example.com"],
+    ]
+
+    def _seed_dormant(self, email: str) -> None:
+        """An existing row that has never signed in, granted on the widget."""
+        now = thread_service._utc_now()
+        row = UserV2(work_email=email, name="Dormant", has_signed_in=False, created_at=now)
+        self.db.add(row)
+        self.db.flush()
+        self.db.add(ResourceGrantV2(component_id=self.widget.id, user_id=row.id, level="view", created_at=now))
+        self.db.commit()
+
+    def _get_all(self, status: str, headers: dict, params: dict):
+        thread, comment = self.threads[status], self.comments[status]
+        comments = self.client.get(f"/data/threads/{thread.id}/comments", params=params, headers=headers)
+        voters = [
+            self.client.get(path, params={**params, "value": value}, headers=headers)
+            for path in (f"/data/threads/{thread.id}/voters", f"/data/threads/comments/{comment.id}/voters")
+            for value in (1, -1)
+        ]
+        return comments, voters
+
+    def test_voters_answer_exactly_what_list_comments_answers(self) -> None:
+        auth = self._auth
+        bad_token = {"Authorization": "Bearer not-a-jwt"}
+        # (case, thread status, headers, params, expected list_comments status)
+        cases = [
+            ("ungranted", "approved", auth("outsider@example.com"), {}, 403),
+            ("granted", "approved", auth("grantee@example.com"), {}, 200),
+            ("hub admin", "approved", self.admin_headers, {}, 200),
+            ("revealed sibling", "approved", auth("revealed@example.com"), {}, 403),
+            ("pending thread", "pending", auth("grantee@example.com"), {}, 404),
+            ("pending thread, its author", "pending", auth("author@example.com"), {}, 404),
+            ("rejected thread", "rejected", auth("grantee@example.com"), {}, 404),
+            ("hub admin, pending thread", "pending", self.admin_headers, {}, 404),
+            ("own access via role", "approved", auth("pairs@example.com"), {}, 200),
+            ("view as pair with the grant", "approved", auth("pairs@example.com"),
+             {"view_as": "member:progA", "view_as_from": "someone@example.com"}, 200),
+            ("view as pair without the grant", "approved", auth("pairs@example.com"), {"view_as": "lead:progB"}, 403),
+            ("view as both pairs", "approved", auth("pairs@example.com"), {"view_as": ["member:progA", "lead:progB"]}, 200),
+            ("view as pair not adoptable", "approved", auth("pairs@example.com"), {"view_as": "outsider:progA"}, 403),
+            ("view as pair, ungranted caller", "approved", auth("outsider@example.com"), {"view_as": "member:progA"}, 403),
+            ("view as malformed pair", "approved", auth("grantee@example.com"), {"view_as": "bogus"}, 400),
+            ("view as unknown keys", "approved", auth("grantee@example.com"), {"view_as": "nope:nowhere"}, 400),
+            ("view_as_from alone", "approved", auth("grantee@example.com"), {"view_as_from": "x@example.com"}, 200),
+            ("view as on a pending thread", "pending", auth("pairs@example.com"), {"view_as": "member:progA"}, 404),
+            ("bad token", "approved", bad_token, {}, 401),
+            ("no token", "approved", {}, {}, None),
+            ("soft-deleted user", "approved", auth("removed@example.com"), {}, 401),
+            ("external email with no row", "approved", auth("someone@outside-org.com"), {}, 401),
+            # Review follow-up: the branches the shared chain treats differently.
+            ("JWT-only Hub Admin, no assignment", "approved", auth("jwt-admin@example.com", roles=["Hub Admin"]), {}, 403),
+            ("hub admin with a granted pair", "approved", self.admin_headers, {"view_as": "member:progA"}, 200),
+            ("hub admin with an ungranted pair", "approved", self.admin_headers, {"view_as": "lead:progB"}, 403),
+            ("grant on the root tab", "approved", auth("tab-grantee@example.com"), {}, 200),
+            ("grant on the hub", "approved", auth("hub-grantee@example.com"), {}, 200),
+            ("direct share, no pairs", "approved", auth("sharer@example.com"), {}, 200),
+            ("direct share plus an ungranted pair", "approved", auth("sharer@example.com"), {"view_as": "lead:progB"}, 200),
+            ("mixed-case JWT email", "approved", auth("Grantee@Example.COM"), {}, 200),
+            ("alias-email JWT", "approved", auth("alias-me@example.com"), {}, 200),
+            ("never signed in before", "approved", auth("dormant-table@example.com"), {}, 200),
+            ("blank view_as", "approved", auth("grantee@example.com"), {"view_as": ""}, 200),
+            ("blank view_as, ungranted", "approved", auth("outsider@example.com"), {"view_as": ""}, 403),
+        ]
+        self._seed_dormant("dormant-table@example.com")
+        for name, status, headers, params, expected in cases:
+            with self.subTest(case=name):
+                comments, voters = self._get_all(status, headers, params or {})
+                if expected is not None:
+                    self.assertEqual(comments.status_code, expected, comments.text)
+                for resp, expected_emails in zip(voters, self.EXPECTED_VOTERS):
+                    self.assertEqual(resp.status_code, comments.status_code, resp.text)
+                    if comments.status_code == 200:
+                        body, ref = resp.json(), comments.json()
+                        self.assertEqual((body["view_as"], body["view_as_from"]), (ref["view_as"], ref["view_as_from"]))
+                        self.assertEqual([i["email"] for i in body["items"]], expected_emails)
+                    else:
+                        self.assertEqual(resp.json(), comments.json())
+
+    def test_a_never_signed_in_row_is_flipped_by_either_path(self) -> None:
+        """`_ensure_hub_user`'s `has_signed_in` flip (and its commit) runs
+        through each route on its own, voters included."""
+        thread, comment = self.threads["approved"], self.comments["approved"]
+        paths = {
+            "comments": (f"/data/threads/{thread.id}/comments", {}),
+            "thread voters": (f"/data/threads/{thread.id}/voters", {"value": 1}),
+            "comment voters": (f"/data/threads/comments/{comment.id}/voters", {"value": 1}),
+        }
+        for i, (name, (path, params)) in enumerate(paths.items()):
+            email = f"dormant-{i}@example.com"
+            self._seed_dormant(email)
+            with self.subTest(route=name):
+                resp = self.client.get(path, params=params, headers=self._auth(email))
+                self.assertEqual(resp.status_code, 200, resp.text)
+                self.db.expire_all()
+                row = self.db.query(UserV2).filter(UserV2.matches_email(email)).one()
+                self.assertTrue(row.has_signed_in, "the request did not flip has_signed_in")
+
+    def test_anonymous_is_the_one_deliberate_difference(self) -> None:
+        for params in ({"anonymous": "true"}, {"anonymous": "true", "view_as": "member:progA"}):
+            with self.subTest(params=params):
+                comments, voters = self._get_all("approved", self._auth("pairs@example.com"), params)
+                self.assertEqual(comments.status_code, 200, comments.text)
+                for resp in voters:
+                    self.assertEqual(resp.status_code, 403, resp.text)
+                    self.assertEqual(resp.json(), {"detail": "The reactions list is not available in anonymous view."})
+
+    def test_a_caller_with_no_users_row_is_provisioned_by_either_path(self) -> None:
+        """Each route on its own provisions a first-time org-domain caller
+        (the `_ensure_hub_user` commit, now run in the worker thread) and
+        then answers the same 403 for that ungranted caller."""
+        thread, comment = self.threads["approved"], self.comments["approved"]
+        paths = {
+            "comments": (f"/data/threads/{thread.id}/comments", {}),
+            "thread voters": (f"/data/threads/{thread.id}/voters", {"value": 1}),
+            "comment voters": (f"/data/threads/comments/{comment.id}/voters", {"value": 1}),
+        }
+        for i, (name, (path, params)) in enumerate(paths.items()):
+            email = f"first-timer-{i}@example.com"
+            with self.subTest(route=name):
+                self.db.expire_all()
+                self.assertIsNone(self.db.query(UserV2).filter(UserV2.matches_email(email)).first())
+                resp = self.client.get(path, params=params, headers=self._auth(email))
+                self.assertEqual(resp.status_code, 403, resp.text)
+                self.db.expire_all()
+                row = self.db.query(UserV2).filter(UserV2.matches_email(email)).first()
+                self.assertIsNotNone(row, "the request did not provision the caller")
+                self.assertTrue(row.has_signed_in)
+
+
+class VotersResolveAccessOffTheLoopTests(_VoterFixture):
+    """L1b fix A: on the voters routes the hub-user resolution, the View As
+    verification and the access resolution run in a worker thread, not on
+    the event loop. Detected by whether the spied function sees a running
+    event loop; `list_comments` (still on the `Depends` path) is the
+    control that shows the detector does see the loop."""
+
+    @staticmethod
+    def _on_loop() -> bool:
+        import asyncio
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        return True
+
+    def _spy(self, target, name: str, seen: dict) -> None:
+        original = getattr(target, name)
+
+        def recorder(*args, **kwargs):
+            seen.setdefault(name, []).append(self._on_loop())
+            return original(*args, **kwargs)
+
+        patcher = mock.patch.object(target, name, side_effect=recorder)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _spy_resolvers(self) -> dict:
+        from app import dependencies
+
+        seen: dict[str, list[bool]] = {}
+        self._spy(dependencies, "_ensure_hub_user", seen)
+        self._spy(dependencies, "is_hub_admin", seen)
+        self._spy(dependencies, "resolve_viewer_access", seen)
+        self._spy(dependencies.view_as_service, "resolve_view_as_selection", seen)
+        self._spy(dependencies.view_as_service, "resolve_view_as_access", seen)
+        self._spy(thread_service, "list_voters_for_thread", seen)
+        self._spy(thread_service, "list_voters_for_comment", seen)
+        return seen
+
+    def _seed_pair(self) -> None:
+        now = thread_service._utc_now()
+        role = RoleV2(key="member", name="Member", is_public=False, is_system=False, created_at=now)
+        scope = ScopeV2(key="progA", name="progA", is_universal=False, is_public=False, is_system=False, created_at=now)
+        self.db.add_all([role, scope])
+        self.db.flush()
+        viewer = self.db.query(UserV2).filter(UserV2.matches_email("viewer@example.com")).one()
+        self.db.add(RoleAssignmentV2(user_id=viewer.id, role_id=role.id, scope_id=scope.id, created_at=now))
+        self.db.add(ResourceGrantV2(component_id=self.component.id, role_id=role.id, scope_id=scope.id, level="view", created_at=now))
+        self.db.commit()
+
+    def test_access_resolution_runs_in_a_worker_thread(self) -> None:
+        self._seed_pair()
+        self._vote("bob@example.com", 1)
+        seen = self._spy_resolvers()
+        for get in (self._thread_voters, self._comment_voters):
+            for params in ({}, {"view_as": "member:progA"}):
+                with self.subTest(route=get.__name__, params=params):
+                    resp = get(1, **params)
+                    self.assertEqual(resp.status_code, 200, resp.text)
+        for name in (
+            "_ensure_hub_user",
+            "is_hub_admin",
+            "resolve_viewer_access",
+            "resolve_view_as_selection",
+            "resolve_view_as_access",
+            "list_voters_for_thread",
+            "list_voters_for_comment",
+        ):
+            with self.subTest(spy=name):
+                self.assertTrue(seen.get(name), f"{name} never ran")
+                self.assertEqual(set(seen[name]), {False}, f"{name} ran on the event loop")
+
+    def test_control_list_comments_still_resolves_on_the_loop(self) -> None:
+        """The same spies DO see the loop on the unchanged `Depends` path:
+        proves the detector works, and that `list_comments` was not moved."""
+        self._seed_pair()
+        seen = self._spy_resolvers()
+        for params in ({}, {"view_as": "member:progA"}):
+            resp = self.client.get(f"/data/threads/{self.thread.id}/comments", params=params, headers=self.viewer)
+            self.assertEqual(resp.status_code, 200, resp.text)
+        for name in ("_ensure_hub_user", "is_hub_admin", "resolve_viewer_access", "resolve_view_as_selection", "resolve_view_as_access"):
+            with self.subTest(spy=name):
+                self.assertTrue(seen.get(name), f"{name} never ran")
+                self.assertEqual(set(seen[name]), {True}, f"{name} did not run on the event loop")
+
+    def test_errors_raised_in_the_worker_thread_reach_the_client_unchanged(self) -> None:
+        """An HTTPException from inside `asyncio.to_thread` (View As 400,
+        the 401 for a removed account, the service's 403/404) keeps its
+        status, body and headers."""
+        self.db.add(UserV2(work_email="removed@example.com", name="Removed", is_deleted=True))
+        self.db.commit()
+        outsider = self._auth("outsider@example.com", roles=["Hub Member"])
+        for get in (self._thread_voters, self._comment_voters):
+            with self.subTest(route=get.__name__):
+                bad = get(1, view_as="bogus")
+                self.assertEqual(bad.status_code, 400, bad.text)
+                self.assertEqual(bad.json()["detail"]["code"], "view_as_invalid_pairs")
+                removed = get(1, headers=self._auth("removed@example.com"))
+                self.assertEqual(removed.status_code, 401, removed.text)
+                self.assertEqual(removed.json()["detail"], {"code": "user_removed", "message": "Your account was removed."})
+                self.assertEqual(get(1, headers=outsider).status_code, 403)
+        self.assertEqual(self.client.get("/data/threads/999999/voters", params={"value": 1}, headers=self.viewer).status_code, 404)
+
+
+class VotersQueryContractTests(_ThreadFixture):
+    """L1b fix A must not change the voters routes' query contract. The
+    expected list is what L1 (commit 76f2637) exposed; the View As
+    parameters must also stay identical to `list_comments`', which still
+    reads them through `get_view_as_selection`."""
+
+    EXPECTED = [
+        ("value", "query", True),
+        ("cursor", "query", False),
+        ("anonymous", "query", False),
+        ("view_as", "query", False),
+        ("view_as_from", "query", False),
+    ]
+
+    def test_parameters_and_security_are_unchanged(self) -> None:
+        spec = self.client.app.openapi()
+        comments = {p["name"]: p for p in spec["paths"]["/data/threads/{thread_id}/comments"]["get"]["parameters"]}
+        for path, id_name in (
+            ("/data/threads/{thread_id}/voters", "thread_id"),
+            ("/data/threads/comments/{comment_id}/voters", "comment_id"),
+        ):
+            with self.subTest(path=path):
+                operation = spec["paths"][path]["get"]
+                params = operation["parameters"]
+                self.assertEqual(
+                    [(p["name"], p["in"], p.get("required", False)) for p in params],
+                    [(id_name, "path", True), *self.EXPECTED],
+                )
+                self.assertEqual(operation.get("security"), [{"HTTPBearer": []}])
+                by_name = {p["name"]: p for p in params}
+                for shared in ("cursor", "anonymous", "view_as", "view_as_from"):
+                    self.assertEqual(by_name[shared], comments[shared], shared)
+                side = "Which side to list: 1 = likes, -1 = dislikes."
+                self.assertEqual(
+                    by_name["value"],
+                    {
+                        "name": "value",
+                        "in": "query",
+                        "required": True,
+                        "description": side,
+                        "schema": {"description": side, "enum": [1, -1], "title": "Value", "type": "integer"},
+                    },
+                )
 
 
 # ---------------------------------------------------------
