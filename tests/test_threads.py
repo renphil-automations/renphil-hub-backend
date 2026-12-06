@@ -2440,6 +2440,340 @@ class PreviewExcerptTests(unittest.TestCase):
             self.assertLessEqual(len(excerpt), 1501)
 
 
+def _nonws(text: str) -> str:
+    return "".join(text.split())
+
+
+class CardPreviewTests(unittest.TestCase):
+    """plan_thread_reactions_list_and_card_body P1 — the structured preview."""
+
+    CAP = thread_service.CARD_PREVIEW_MAX_CHARS
+    MAX_OUT = thread_service.CARD_PREVIEW_MAX_OUTPUT_CHARS
+
+    def _p(self, body: str) -> tuple[str, bool]:
+        return thread_service.generate_card_preview(body)
+
+    def _assert_invariants(self, body: str, label: str = "") -> tuple[str, bool]:
+        """Bound, non-empty for visible text, and `truncated` iff visible
+        (non-whitespace) content was dropped."""
+        text, truncated = self._p(body)
+        self.assertLessEqual(len(text), self.MAX_OUT, label)
+        if body.strip():
+            self.assertTrue(text.strip(), label)
+        if not truncated:
+            self.assertEqual(_nonws(text), _nonws(body), label)
+        elif "`" not in body and "~" not in body:  # no closing fence appended
+            self.assertTrue(_nonws(body).startswith(_nonws(text)), label)
+            self.assertLess(len(_nonws(text)), len(_nonws(body)), label)
+        return text, truncated
+
+    def test_max_output_constant_is_cap_plus_closer(self) -> None:
+        self.assertEqual(self.MAX_OUT, self.CAP + 1 + 8 + 32)
+
+    def test_short_body_is_returned_whole_and_not_truncated(self) -> None:
+        body = "# Title\n\n- one\n- two\n\n> quote\n\n```py\nx = 1\n```\n"
+        self.assertEqual(self._p(body), (body, False))
+        self.assertEqual(self._p(""), ("", False))
+
+    def test_block_syntax_is_kept(self) -> None:
+        body = "## H\n\n| a | b |\n|---|---|\n| 1 | 2 |"
+        self.assertEqual(self._p(body)[0], body)
+
+    def test_exact_cap_is_whole_and_cap_plus_one_is_truncated(self) -> None:
+        at_cap = "a" * self.CAP
+        self.assertEqual(self._p(at_cap), (at_cap, False))
+        text, truncated = self._p(("word " * 400)[: self.CAP + 1])
+        self.assertTrue(truncated)
+        self.assertLessEqual(len(text), self.CAP)
+
+    def test_overflow_of_only_whitespace_is_not_truncated(self) -> None:
+        body = ("a" * (self.CAP - 5)) + " " * 50
+        text, truncated = self._p(body)
+        self.assertFalse(truncated)
+        self.assertEqual(text, "a" * (self.CAP - 5))
+
+    def test_cut_at_a_line_boundary(self) -> None:
+        lines = [f"line number {i:03d} with some text" for i in range(100)]
+        text, truncated = self._p("\n".join(lines))
+        self.assertTrue(truncated)
+        self.assertLessEqual(len(text), self.CAP)
+        for kept in text.split("\n"):
+            self.assertIn(kept, lines)  # no line was cut in half
+
+    def test_cut_at_whitespace_when_there_is_no_line_break(self) -> None:
+        words = [f"w{i:04d}" for i in range(600)]
+        text, truncated = self._p(" ".join(words))
+        self.assertTrue(truncated)
+        self.assertTrue(set(text.split(" ")) <= set(words))
+
+    def test_line_break_at_or_above_the_floor_is_used(self) -> None:
+        text, truncated = self._p("x" * 800 + "\n" + "word " * 400)
+        self.assertTrue(truncated)
+        self.assertEqual(text, "x" * 800)
+
+    def test_line_break_below_the_floor_falls_back_to_whitespace(self) -> None:
+        text, truncated = self._p("x" * 700 + "\n" + "word " * 400)
+        self.assertTrue(truncated)
+        self.assertGreater(len(text), self.CAP - 20)
+        self.assertTrue(text.endswith("word"))
+
+    def test_single_line_without_whitespace_is_hard_cut_not_empty(self) -> None:
+        text, truncated = self._p("x" * 5000)
+        self.assertTrue(truncated)
+        self.assertEqual(text, "x" * self.CAP)
+
+    def test_crlf_body_has_no_dangling_carriage_return(self) -> None:
+        for body in ("line of text\r\n" * 200, "word \r\n" * 400, "a\r\n" + "word " * 400):
+            text, truncated = self._p(body)
+            self.assertTrue(truncated)
+            self.assertFalse(text.endswith("\r"), repr(text[-5:]))
+        text, _ = self._p("```\r\n" + "code\r\n" * 400)
+        self.assertTrue(text.endswith("\n```"))
+
+    # --- code fences ---
+
+    def test_open_fence_is_closed(self) -> None:
+        body = "intro\n```python\n" + "\n".join(f"x = {i}" for i in range(400))
+        text, truncated = self._p(body)
+        self.assertTrue(truncated)
+        self.assertTrue(text.endswith("\n```"))
+        self.assertEqual(sum(1 for ln in text.split("\n") if ln.startswith("```")), 2)
+
+    def test_tilde_and_long_fences_are_closed_with_matching_marks(self) -> None:
+        for opener in ("~~~", "`````", "~~~~~~"):
+            body = f"{opener}\n" + "\n".join(f"row {i}" for i in range(400))
+            text, _ = self._p(body)
+            self.assertTrue(text.endswith("\n" + opener), opener)
+
+    def test_closed_fence_is_not_closed_twice(self) -> None:
+        body = "```\ncode\n```\n" + "\n".join(f"para {i}" for i in range(400))
+        text, truncated = self._p(body)
+        self.assertTrue(truncated)
+        self.assertEqual(sum(1 for ln in text.split("\n") if ln.startswith("```")), 2)
+        self.assertFalse(text.endswith("```\n```"))
+
+    def test_fence_inside_a_blockquote_is_closed_with_the_same_prefix(self) -> None:
+        text, truncated = self._p("> ```\n" + "> code line\n" * 200)
+        self.assertTrue(truncated)
+        self.assertTrue(text.endswith("\n> ```"))
+
+    def test_fence_with_a_long_prefix_is_not_closed_and_output_stays_bounded(self) -> None:
+        for prefix, closed in ((">" * 8, True), (">" * 9, False)):
+            body = prefix + "```\n" + "code\n" * 400
+            text, _ = self._p(body)
+            self.assertEqual(text.endswith("\n" + prefix + "```"), closed, prefix)
+            self.assertLessEqual(len(text), self.MAX_OUT)
+        text, _ = self._p(">" * 1400 + "```\n" + "code\n" * 100)
+        self.assertLessEqual(len(text), self.CAP)
+
+    def test_fence_longer_than_the_limit_is_not_closed(self) -> None:
+        text, _ = self._p("`" * 40 + "\n" + "code\n" * 400)
+        self.assertFalse(text.endswith("`" * 40))
+        self.assertLessEqual(len(text), self.CAP)
+
+    def test_backtick_fence_info_with_backtick_is_not_a_fence(self) -> None:
+        self.assertIsNone(thread_service._open_code_fence("```a`b\ntext"))
+        self.assertEqual(thread_service._open_code_fence("~~~a`b\ntext")[:2], ("~", 3))
+
+    def test_half_link_drop_is_skipped_inside_an_open_fence(self) -> None:
+        body = "```\n" + ("z " * 740) + "x = a[i" + " tail" * 50
+        with mock.patch.object(thread_service, "_drop_trailing_half_link") as drop:
+            text, _ = self._p(body)
+        drop.assert_not_called()
+        self.assertTrue(text.endswith("\n```"))
+
+    # --- half links ---
+
+    def test_half_link_label_cut_is_dropped(self) -> None:
+        body = ("w " * 740) + "see [a long label here](https://example.org/x) " + "tail " * 200
+        text, truncated = self._p(body)
+        self.assertTrue(truncated)
+        self.assertNotIn("[", text)
+
+    def test_cut_url_is_dropped_even_far_from_the_end(self) -> None:
+        text, truncated = self._p("x" * 10 + "[l](" + "u" * 1600)
+        self.assertTrue(truncated)
+        self.assertEqual(text, "x" * 10)
+        self.assertEqual(
+            thread_service._drop_trailing_half_link("see [label](https://exa", False), "see"
+        )
+        self.assertEqual(
+            thread_service._drop_trailing_half_link("hi ![alt](https://e", True), "hi"
+        )
+
+    def test_dangling_bang_is_dropped_with_the_image(self) -> None:
+        self.assertEqual(thread_service._drop_trailing_half_link("hi ![alt text", False), "hi")
+
+    def test_complete_bracket_text_is_kept_after_a_line_or_word_cut(self) -> None:
+        for kept in ("see note [^1]", "arr[i]", "[click][1]", "- [ ]", "- [ ] todo", "see [ok]"):
+            self.assertEqual(thread_service._drop_trailing_half_link(kept, False), kept)
+
+    def test_complete_bracket_at_a_hard_cut_may_be_a_link_head(self) -> None:
+        self.assertEqual(thread_service._drop_trailing_half_link("see [ok]", True), "see")
+
+    def test_half_link_never_empties_the_preview(self) -> None:
+        for body in (
+            "[" + "word " * 400,
+            "Range [0, 10) " + "word " * 400,
+            "intro\n[" + "word " * 400,
+        ):
+            text, truncated = self._p(body)
+            self.assertTrue(truncated)
+            self.assertGreater(len(text), 100)
+        text, _ = self._p("Range [0, 10) " + "word " * 400)
+        self.assertTrue(text.startswith("Range [0, 10) word"))
+
+    def test_far_stray_bracket_is_ordinary_text(self) -> None:
+        text, _ = self._p("note [ " + "word " * 400)
+        self.assertIn("note [", text)
+
+    def test_color_directive_cut_in_half_is_dropped(self) -> None:
+        self.assertEqual(
+            thread_service._drop_trailing_half_link("hello :color[red wor", False), "hello"
+        )
+
+    def test_complete_link_ending_exactly_at_a_hard_cut_is_kept(self) -> None:
+        body = "x" * 1483 + "[a](http://e.org)" + "tail" * 10
+        text, truncated = self._p(body)
+        self.assertTrue(truncated)
+        self.assertEqual(text, "x" * 1483 + "[a](http://e.org)")
+
+    # --- block syntax created by a mid-line cut ---
+
+    def test_mid_line_cut_cannot_leave_a_setext_or_table_separator(self) -> None:
+        for marker, header in (("---", "Normal sentence"), ("===", "Normal sentence"),
+                               ("|---|---|", "a | b"), ("***", "Normal sentence")):
+            body = f"{header}\n{marker} " + "w" * 1490 + " tail"
+            text, truncated = self._p(body)
+            self.assertTrue(truncated, marker)
+            self.assertEqual(text, header, marker)
+
+    def test_complete_rule_line_kept_after_a_line_cut(self) -> None:
+        text, _ = self._p("x" * 800 + "\n---\n" + "word " * 400)
+        self.assertTrue(text.endswith("\n---"))
+
+    def test_noise_line_is_kept_when_it_is_the_only_content(self) -> None:
+        text, truncated = self._p("-" * 5 + " " + "-" * 2000)
+        self.assertTrue(truncated)
+        self.assertTrue(text.strip())
+
+    # --- truncated iff content dropped; blank-prefix fallback ---
+
+    def test_leading_whitespace_run_does_not_fake_truncation(self) -> None:
+        self.assertEqual(self._p("\t" * 1501 + "x"), ("x", False))
+        text, truncated = self._p(" " * 100 + "x" * 1450)
+        self.assertEqual((text, truncated), ("x" * 1450, False))
+        text, truncated = self._p(" " * 100 + "word " * 400)
+        self.assertTrue(truncated)
+        self.assertTrue(text.startswith(" " * 100 + "word"))  # indentation kept
+
+    def test_invariants_hold_for_many_shapes(self) -> None:
+        import random
+
+        rng = random.Random(1234)
+        pieces = ["word", " ", " ", "\n", "\r\n", "\t", "[", "]", "(", ")", "!", "-", "|",
+                  "=", "*", ":color[", "](http://e.org/", "@RoyAbdelnour", "\U0001F600",
+                  "‍", "x" * 40, "- [ ] ", "> ", "# "]
+        fence_pieces = pieces + ["```\n", "~~~\n", "```py\n", "\n```\n"]
+        for n in range(400):
+            source = fence_pieces if n % 2 else pieces
+            body = "".join(rng.choice(source) for _ in range(rng.randint(1, 1200)))
+            self._assert_invariants(body, f"random {n}")
+        for body in (
+            "[" + "word " * 400, "Range [0, 10) " + "word " * 400, "intro\n[" + "word " * 400,
+            "\t" * 1501 + "x", " " * 100 + "x" * 1450, ">" * 1400 + "```\n" + "code\n" * 100,
+            "Normal sentence\n--- " + "w" * 1490 + " tail", "- [ ]" + " word" * 400,
+        ):
+            self._assert_invariants(body)
+
+    # --- misc ---
+
+    def test_non_bmp_characters_around_the_cap(self) -> None:
+        emoji = "\U0001F600"
+        for offset in (-2, -1, 0, 1, 2):
+            body = ("a" * (self.CAP + offset)) + emoji * 10
+            text, _ = self._p(body)
+            self.assertLessEqual(len(text), self.CAP)
+            text.encode("utf-8")  # valid text, no lone surrogate
+        text, truncated = self._p(emoji * 5000)
+        self.assertTrue(truncated)
+        self.assertEqual(text, emoji * self.CAP)
+
+    def test_mention_token_at_a_whitespace_cut_is_not_split(self) -> None:
+        words = {"a", "@RoyAbdelnour", "and", "more", "words", "after"}
+        for pad in range(0, 24):
+            text, truncated = self._p(("b" * pad) + " " + ("a " * 745) + "@RoyAbdelnour and more words after")
+            if truncated:
+                last = text.split()[-1]
+                self.assertTrue(last in words or last.startswith("b"), last)
+
+    def test_pathological_inputs_finish_fast_bounded_and_non_empty(self) -> None:
+        import time
+
+        hostile = (
+            "`" * 6000,
+            "~" * 6000,
+            "[" * 6000,
+            ("[" * 2000) + "](" * 1000,
+            "[a](" * 1500,
+            ":color[" * 1000,
+            "```\n" * 2000,
+            "```" * 2000,
+            "> " * 3000,
+            "[a" * 3000,
+            "x" * 5000,
+            ("\n" * 4999) + "x",
+            (" " * 4999) + "x",
+            ">" * 1400 + "```\n" + "code\n" * 600,
+            "![" * 3000,
+            "-" * 5000,
+        )
+        for body in hostile:
+            start = time.perf_counter()
+            text, _ = self._p(body)
+            self.assertLess(time.perf_counter() - start, 0.1, body[:12])
+            self.assertLessEqual(len(text), self.MAX_OUT, body[:12])
+            if body.strip():
+                self.assertTrue(text.strip(), body[:12])
+
+    def test_content_excerpt_is_unchanged(self) -> None:
+        body = "# Title\n\n> quoted\n\n- one\n- two\n\n```\ncode\n```\n---\nend"
+        self.assertEqual(
+            thread_service.generate_preview_excerpt(body), "Title quoted one two code end"
+        )
+
+
+class CardPreviewEndpointTests(_ThreadFixture):
+    def test_list_carries_both_new_fields_and_excerpt_is_unchanged(self) -> None:
+        component = self._seed_thread_widget("card-preview-widget")
+        long_body = "# Head\n\n" + ("lorem ipsum dolor sit amet\n" * 200)
+        short = self._insert_thread(component.id, title="Short", content="# Hi\n\n- a")
+        longer = self._insert_thread(component.id, title="Long", content=long_body)
+        resp = self.client.get(
+            "/data/threads/component/card-preview-widget",
+            headers=self._member_auth("bob@example.com"),
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        by_id = {item["id"]: item for item in resp.json()["items"]}
+        self.assertEqual(by_id[short.id]["content_preview"], "# Hi\n\n- a")
+        self.assertFalse(by_id[short.id]["content_truncated"])
+        self.assertTrue(by_id[longer.id]["content_truncated"])
+        self.assertLessEqual(len(by_id[longer.id]["content_preview"]), 1500)
+        self.assertEqual(
+            by_id[longer.id]["content_excerpt"], thread_service.generate_preview_excerpt(long_body)
+        )
+        # The thread detail carries it too (the widget rebuilds a list row
+        # from it after an in-modal edit).
+        detail = self.client.get(
+            f"/data/threads/{longer.id}", headers=self._member_auth("bob@example.com")
+        )
+        self.assertEqual(detail.status_code, 200, detail.text)
+        self.assertEqual(
+            detail.json()["content_preview"], by_id[longer.id]["content_preview"]
+        )
+        self.assertTrue(detail.json()["content_truncated"])
+
+
 # ---------------------------------------------------------
 # GET/POST /notifications* (plan §4.1, §4.5, §7.2) — the read side + mark-
 # read, exercised through the real router.

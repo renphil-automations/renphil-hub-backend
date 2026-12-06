@@ -893,6 +893,203 @@ def generate_preview_excerpt(content: str) -> str:
     return excerpt + "…" if cut else excerpt
 
 
+# The widget list card's STRUCTURED preview (plan_thread_reactions_list_and_
+# card_body_2026-12-05 P1, R7): unlike `generate_preview_excerpt` above, block
+# syntax (headings, lists, quotes, fences, tables) is KEPT, so the card
+# renders it the way the modal does. Built from the PUBLISHED body only
+# (`thread.content`; staged edits live in thread_revisions and never reach
+# here, S8). S9: the input is sliced to CAP + 1 code points before any
+# pattern runs, and every pattern below is linear.
+CARD_PREVIEW_MAX_CHARS = 1500
+# A line-break cut that would keep less than this share of the cap is skipped
+# in favour of a whitespace cut: a short heading followed by one long
+# paragraph must not collapse to just the heading.
+_CARD_PREVIEW_MIN_LINE_KEEP = CARD_PREVIEW_MAX_CHARS // 2
+# A closing fence is appended only for an opener of at most this many marks
+# (it must be at least as long as the opener) and whose indent / blockquote
+# prefix is at most this long (the closer reuses the prefix), so the output
+# can never grow past `CARD_PREVIEW_MAX_OUTPUT_CHARS`. A longer opener simply
+# runs to the end of the preview.
+_CARD_PREVIEW_MAX_FENCE_LEN = 32
+_CARD_PREVIEW_MAX_FENCE_PREFIX = 8
+# The true maximum length of a preview: the cap, plus "\n", the closer's
+# prefix and the closer's marks.
+CARD_PREVIEW_MAX_OUTPUT_CHARS = (
+    CARD_PREVIEW_MAX_CHARS + 1 + _CARD_PREVIEW_MAX_FENCE_PREFIX + _CARD_PREVIEW_MAX_FENCE_LEN
+)
+# A half link is dropped only when it starts within this many code points of
+# the end of the kept text (a cut-through link is a short tail; a stray `[`
+# far above is ordinary text), and never when that would leave nothing. A cut
+# URL (`](https://...` with no whitespace) is dropped at any distance, because
+# a truncated URL is a different URL.
+_CARD_PREVIEW_HALF_LINK_MAX_TAIL = 200
+# A last line made only of these characters, left behind by a mid-line cut,
+# would render as a setext heading, rule or table separator that the author
+# never wrote.
+_CARD_PREVIEW_BLOCK_NOISE_CHARS = frozenset("-=*_|: \t")
+# Opener: optional indent / blockquote markers, then 3+ backticks or tildes.
+# `[ \t>]*` and the fence characters are disjoint, so there is no ambiguity
+# to backtrack over; it only ever runs on one line of the <= CAP + 1 slice.
+_CARD_FENCE_LINE_RE = re.compile(r"^([ \t>]*)(`{3,}|~{3,})([^\n]*)$")
+
+
+def _open_code_fence(text: str) -> tuple[str, int, str] | None:
+    """The `(mark, length, prefix)` of the fenced code block `text` ends
+    inside, or None. CommonMark: a closer uses the opener's character, is at
+    least as long, and carries nothing but whitespace after it; a backtick
+    opener's info string holds no backtick."""
+    fence: tuple[str, int, str] | None = None
+    for line in text.split("\n"):
+        m = _CARD_FENCE_LINE_RE.match(line.rstrip("\r"))
+        if m is None:
+            continue
+        prefix, marks, info = m.group(1), m.group(2), m.group(3)
+        if fence is None:
+            if marks[0] == "`" and "`" in info:
+                continue
+            fence = (marks[0], len(marks), prefix)
+        elif marks[0] == fence[0] and len(marks) >= fence[1] and not info.strip():
+            fence = None
+    return fence
+
+
+def _drop_trailing_half_link(text: str, hard_cut: bool) -> str:
+    """Drop a link (`[label](url`, `![alt](url`, `:color[label]{...`) cut
+    through by the preview cap, with everything after its `[`. Only the LAST
+    LINE is examined (a label cannot span lines in `_EXCERPT_INLINE_LINK_RE`),
+    after the last complete link on it, using that same regex.
+
+    A `[` is a half link when it has no `]`, or `](` / `]{` with no closing
+    `)` / `}`, or (only after a HARD cut, where the next character could have
+    been `(`) when its `]` is the last character. After a line or whitespace
+    cut a complete `[label]` (`arr[i]`, `[^1]`, `[click][1]`, `- [ ]`) is
+    ordinary text. The drop is skipped when it would remove more than
+    `_CARD_PREVIEW_HALF_LINK_MAX_TAIL` code points (a cut URL excepted) or
+    leave nothing. The caller never calls this inside an open code fence."""
+    line_start = text.rfind("\n") + 1
+    line = text[line_start:]
+    tail_start = 0
+    for match in _EXCERPT_INLINE_LINK_RE.finditer(line):
+        tail_start = match.end()
+    tail = line[tail_start:]
+    open_idx = tail.rfind("[")
+    if open_idx == -1:
+        return text
+    seg = tail[open_idx:]
+    close = seg.find("]")
+    url_cut = False
+    if close == -1:
+        half = True
+    elif close == len(seg) - 1:
+        half = hard_cut
+    else:
+        after = seg[close + 1]
+        rest = seg[close + 2:]
+        if after == "(":
+            half = ")" not in rest
+            url_cut = half and not any(ch.isspace() for ch in rest)
+        elif after == "{":
+            half = "}" not in rest
+        else:
+            half = False
+    if not half:
+        return text
+    idx = line_start + tail_start + open_idx
+    if idx > 0 and text[idx - 1] == "!":
+        idx -= 1
+    elif text[:idx].endswith(":color"):
+        idx -= len(":color")
+    if len(text) - idx > _CARD_PREVIEW_HALF_LINK_MAX_TAIL and not url_cut:
+        return text
+    kept = text[:idx].rstrip()
+    return kept if kept else text
+
+
+def generate_card_preview(content: str) -> tuple[str, bool]:
+    """Return `(preview, truncated)` for the widget list card.
+
+    `truncated` is True if and only if visible (non-whitespace) content was
+    dropped. The preview is at most `CARD_PREVIEW_MAX_OUTPUT_CHARS` code
+    points (the cap plus an optional closing fence) and is never empty for a
+    body with visible text.
+
+    Steps: (1) a body of at most `CARD_PREVIEW_MAX_CHARS` code points comes
+    back unchanged; (2) a longer body whose overflow is only whitespace comes
+    back right-trimmed, not truncated; (3) otherwise `_cut_card_preview`
+    keeps the first CAP code points, cut at the last line break (when that
+    keeps at least half the cap), else the last whitespace, else hard; if
+    that is blank (a body that opens with a long run of whitespace) the body
+    is stripped and returned whole when it fits, else cut again from its
+    first visible character; (4) when the last line is not inside a code
+    fence: after a whitespace or hard cut a last line made only of
+    `-=*_|: ` is dropped, and a trailing half link is dropped; (5) an open
+    code fence is closed.
+
+    Remaining imperfections: a cut inside a table can leave a partial last
+    row (never when the cut is at a line break); inline code or emphasis cut
+    mid-line can leave one unpaired marker on the last line, rendered
+    literally; a ZWJ emoji sequence or flag can be split. A cut at a line or
+    whitespace boundary never splits an `@Token`; a hard cut (one unbroken
+    run) can, only for a token that starts the body."""
+    raw = content or ""
+    cap = CARD_PREVIEW_MAX_CHARS
+    if len(raw) <= cap:
+        return raw, False
+    if not raw[cap:].strip():
+        return raw.rstrip(), False
+
+    kept, kind = _cut_card_preview(raw)
+    if not kept.strip():
+        stripped = raw.strip()
+        if len(stripped) <= cap:
+            return stripped, False
+        kept, kind = _cut_card_preview(raw.lstrip())
+
+    fence = _open_code_fence(kept)
+    if fence is None:
+        if kind != "line":
+            line_start = kept.rfind("\n") + 1
+            last_line = kept[line_start:]
+            if last_line and set(last_line) <= _CARD_PREVIEW_BLOCK_NOISE_CHARS:
+                shorter = kept[:line_start].rstrip()
+                if shorter:
+                    kept = shorter
+        return _drop_trailing_half_link(kept, kind == "hard"), True
+    char, length, prefix = fence
+    if length <= _CARD_PREVIEW_MAX_FENCE_LEN and len(prefix) <= _CARD_PREVIEW_MAX_FENCE_PREFIX:
+        kept = f"{kept}\n{prefix}{char * length}"
+    return kept, True
+
+
+def _cut_card_preview(raw: str) -> tuple[str, str]:
+    """The first-CAP-code-points cut of a body longer than the cap, as
+    `(kept, kind)`, `kind` being "line", "word" or "hard" (how the cut was
+    made). `kept` is right-trimmed and may be blank."""
+    cap = CARD_PREVIEW_MAX_CHARS
+    window = raw[: cap + 1]  # one extra code point: is the cap on a boundary?
+    head = window[:cap]
+    newline = head.rfind("\n")
+    kind = "word"
+    if window[cap] == "\n":
+        cut, kind = cap, "line"  # the cap lands exactly on a line break
+    elif newline >= _CARD_PREVIEW_MIN_LINE_KEEP:
+        cut, kind = newline, "line"
+    elif window[cap].isspace() or head[-1].isspace():
+        cut = cap  # mid-line, but on a word boundary
+    else:
+        cut = -1
+        for i in range(cap - 1, 0, -1):
+            if head[i].isspace():
+                cut = i
+                break
+        if cut == -1:
+            cut, kind = cap, "hard"  # one unbroken run
+    kept = head[:cut].rstrip()
+    if kind == "hard":
+        kept = kept.rstrip("‍")
+    return kept, kind
+
+
 def _notify_mentions(
     db: Session,
     resolved_mentions: list[dict[str, str]],
@@ -1419,12 +1616,26 @@ def _my_vote_for_comment(db: Session, comment_id: int, caller_email: str) -> int
 
 
 def _to_thread_summary(
-    thread: ThreadV2, my_vote: int, *, pending_revision_count: int = 0
+    thread: ThreadV2,
+    my_vote: int,
+    *,
+    with_card_preview: bool,
+    pending_revision_count: int = 0,
 ) -> ThreadSummary:
     """`pending_revision_count` is computed by the CALLER (it needs `user`
     and `access` for its scoping — `_can_see_thread_revisions` — which this
     serializer deliberately doesn't take); defaults to 0, the value every
-    caller that can't or needn't scope it (moderation rows, create) sends."""
+    caller that can't or needn't scope it (moderation rows, create) sends.
+    `with_card_preview` is required so every call site decides: the widget
+    list and the thread detail build the structured card preview; moderation
+    rows (Thread Review, History, decide responses) do not, so they do not
+    carry up to 1,500 extra characters per row (plan R6)."""
+    # P1 / S8: the structured card preview comes from the same published
+    # `thread.content` as `content_excerpt`, never from a pending revision.
+    if with_card_preview:
+        content_preview, content_truncated = generate_card_preview(thread.content)
+    else:
+        content_preview, content_truncated = "", False
     return ThreadSummary(
         id=thread.id,
         component_id=thread.component_id,
@@ -1447,6 +1658,8 @@ def _to_thread_summary(
         # excerpt. `thread.content` is already loaded on this row regardless
         # (ThreadV2 has no deferred columns), so this costs no extra query.
         content_excerpt=generate_preview_excerpt(thread.content),
+        content_preview=content_preview,
+        content_truncated=content_truncated,
         pending_revision_count=pending_revision_count,
         resubmission_count=thread.resubmission_count or 0,
         submitted_at=thread.submitted_at or thread.created_at,
@@ -1499,7 +1712,10 @@ def _to_thread_detail(
                 open_declined = _to_revision_summary(row)
     return ThreadDetail(
         **_to_thread_summary(
-            thread, my_vote, pending_revision_count=len(pending_revisions)
+            thread,
+            my_vote,
+            with_card_preview=True,
+            pending_revision_count=len(pending_revisions),
         ).model_dump(),
         content=thread.content,
         pending_revisions=pending_revisions,
@@ -2049,7 +2265,7 @@ def _to_moderation_rows(
         )
         items.append(
             ThreadModerationRow(
-                **_to_thread_summary(thread, my_vote=0).model_dump(),
+                **_to_thread_summary(thread, my_vote=0, with_card_preview=False).model_dump(),
                 component_link=component.link,
                 widget_title=widget_title,
                 location_label=location_label,
@@ -2066,7 +2282,7 @@ def _to_moderation_row(db: Session, thread: ThreadV2, component: ComponentV2) ->
         db, {component.id: component}
     )[component.id]
     return ThreadModerationRow(
-        **_to_thread_summary(thread, my_vote=0).model_dump(),
+        **_to_thread_summary(thread, my_vote=0, with_card_preview=False).model_dump(),
         component_link=component.link,
         widget_title=widget_title,
         location_label=location_label,
@@ -2169,7 +2385,10 @@ def list_threads_for_link(
     revision_counts = _pending_revision_counts(db, page, component, user, access=access)
     items = [
         _to_thread_summary(
-            t, my_votes.get(t.id, 0), pending_revision_count=revision_counts.get(t.id, 0)
+            t,
+            my_votes.get(t.id, 0),
+            with_card_preview=True,
+            pending_revision_count=revision_counts.get(t.id, 0),
         )
         for t in page
     ]

@@ -243,6 +243,16 @@ class ThreadSummary(BaseModel):
     # links like the modal does. Revisions and notifications still use the
     # plain-text `generate_notification_excerpt`.
     content_excerpt: str = ""
+    # plan_thread_reactions_list_and_card_body P1 — the widget card's
+    # STRUCTURED preview (block markdown kept) and whether visible text was
+    # dropped to make it. At most
+    # `thread_service.CARD_PREVIEW_MAX_OUTPUT_CHARS` (1,500 + a closing fence,
+    # 1,541) code points, built from the published body only. Filled on the
+    # widget list and on ThreadDetail; moderation rows (Thread Review,
+    # History, decide responses) leave them EMPTY ("" / False). The defaults
+    # keep older response builders valid.
+    content_preview: str = ""
+    content_truncated: bool = False
     # plan_thread_edit_versioning_2026-09-22.md §3/§4.4 — how many staged
     # edits this thread has awaiting review, SCOPED server-side: non-zero
     # only for the thread's author or an editor of its widget (or any
