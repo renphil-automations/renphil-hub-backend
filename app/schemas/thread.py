@@ -1032,6 +1032,37 @@ class VoteResponse(BaseModel):
     my_vote: Literal[1, -1, 0]
 
 
+class VoterEntry(BaseModel):
+    """One person on a post's or comment's likes/dislikes list
+    (plan_thread_reactions_list_and_card_body_2026-12-05.md L1, D2/S4).
+    Exactly these four fields: the service builds each entry field by field
+    from a column-limited `users` lookup, never from a whole `UserV2` row.
+
+    `name` is None when no `users` row matches the vote's email (the client
+    shows `email` instead); a soft-deleted person keeps their name but gets
+    no headshot (D3). `voted_at` is the vote row's `updated_at`, so switching
+    sides moves the person to the top of the other list (D1)."""
+
+    name: str | None
+    email: str
+    headshot_url: str | None
+    voted_at: datetime
+
+
+class VoterListResponse(BaseModel):
+    """One page of `GET /threads/{id}/voters` or
+    `GET /threads/comments/{id}/voters`: one side only (`value` 1 or -1),
+    newest vote first, at most `thread_service.VOTERS_PAGE_SIZE` items."""
+
+    items: list[VoterEntry] = Field(default_factory=list)
+    next_cursor: str | None = None
+    view_as: bool = Field(
+        default=False,
+        description="True when computed from the View As parameters (`view_as` pairs).",
+    )
+    view_as_from: str | None = Field(default=None, description="The `view_as_from` audit email, echoed back under View As; null when none was sent or without `view_as` pairs.")
+
+
 # ---------------------------------------------------------
 # Notifications (plan §3.4, §4.5, §7 — Phase 4)
 # ---------------------------------------------------------

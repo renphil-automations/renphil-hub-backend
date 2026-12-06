@@ -1,5 +1,8 @@
-"""FastAPI decorator for per-user write rate limiting
-(plan_thread_widget_2026-08-17.md §4.7 control 2).
+"""FastAPI decorator for per-user rate limiting
+(plan_thread_widget_2026-08-17.md §4.7 control 2). Built for the thread
+writes (thread / comment / vote); also guards reads such as the "voters"
+list (plan_thread_reactions_list_and_card_body_2026-12-05.md S5) and
+product analytics ingestion — see `RATE_LIMITS` for every bucket.
 
 Mirrors `helpers/cache.py`'s decorator shape — wraps an async router
 handler, applied directly to the function BELOW the `@router.post(...)`
@@ -40,8 +43,9 @@ logger = logging.getLogger(__name__)
 
 
 def rate_limited(action: str) -> Callable:
-    """Enforce the fixed-window write limit for `action` (one of
-    `RATE_LIMITS`' keys — "thread" / "comment" / "vote", plan §4.7) before
+    """Enforce the fixed-window limit for `action` (one of `RATE_LIMITS`'
+    keys — "thread" / "comment" / "vote", plan §4.7, plus the "voters" read
+    bucket) before
     the wrapped handler runs. Keys on the caller's own email, read from
     `kwargs["user"]` — every decorated handler takes
     `user: UserInfo = Depends(get_current_user)`, and FastAPI always calls a
@@ -59,10 +63,9 @@ def rate_limited(action: str) -> Callable:
                 if retry_after is not None:
                     raise HTTPException(
                         status.HTTP_429_TOO_MANY_REQUESTS,
-                        detail=(
-                            f"Too many {action} writes — try again in "
-                            f"{retry_after}s."
-                        ),
+                        # User-facing and shared by every bucket (writes and
+                        # reads alike): one neutral text, no em dash.
+                        detail=f"Too many requests. Try again in {retry_after}s.",
                         headers={"Retry-After": str(retry_after)},
                     )
             result = await func(*args, **kwargs)

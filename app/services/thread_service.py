@@ -151,6 +151,8 @@ from app.schemas.thread import (
     ThreadUpdateResult,
     ThreadWidgetCounts,
     VoteResponse,
+    VoterEntry,
+    VoterListResponse,
 )
 from app.services.access_visibility_service import (
     NodeRef,
@@ -167,6 +169,9 @@ logger = logging.getLogger(__name__)
 THREADS_PAGE_SIZE = 20
 COMMENTS_PAGE_SIZE = 50
 NOTIFICATIONS_PAGE_SIZE = 20
+# The likes/dislikes list (plan_thread_reactions_list_and_card_body_2026-12-05.md
+# S5): fixed, with no client-supplied limit.
+VOTERS_PAGE_SIZE = 50
 
 # Notification triggers. D6 (plan_thread_widget_2026-08-17.md) fixed the
 # first two as "the only two"; plan_thread_moderation_2026-09-18.md §3.2 +
@@ -5981,6 +5986,127 @@ def vote_on_comment(
         user=user,
         value=value,
     )
+
+
+# ---------------------------------------------------------
+# Who voted (plan_thread_reactions_list_and_card_body_2026-12-05.md L1).
+# Reading the list is gated exactly like reading the post: the same
+# resolve -> `_check_view_access` -> `_require_approved` chain as
+# `list_comments_for_thread`, run BEFORE any read of `thread_votes` (S1).
+# `access` is keyword-only with no default, so a caller cannot drop the gate
+# by forgetting the argument. One side per call (S3), a fixed page (S5), and
+# each entry is built field by field from a column-limited `users` query (S4).
+# Landmine 5: `rekey_email` does not rewrite `thread_votes.voter_email`, so
+# after an email change the old votes list under the old address.
+# ---------------------------------------------------------
+
+
+def list_voters_for_thread(
+    db: Session,
+    thread_id: int,
+    value: int,
+    cursor: str | None,
+    *,
+    access: ViewerAccess | None,
+) -> VoterListResponse:
+    thread, component = _require_thread_and_component(db, thread_id)
+    _check_view_access(component, access)
+    _require_approved(thread)
+    return _list_voters(db, ThreadVoteV2.thread_id == thread.id, value, cursor)
+
+
+def list_voters_for_comment(
+    db: Session,
+    comment_id: int,
+    value: int,
+    cursor: str | None,
+    *,
+    access: ViewerAccess | None,
+) -> VoterListResponse:
+    comment, thread, component = _require_comment_thread_and_component(db, comment_id)
+    _check_view_access(component, access)
+    _require_approved(thread)
+    return _list_voters(db, ThreadVoteV2.comment_id == comment.id, value, cursor)
+
+
+def _list_voters(db: Session, target_clause: Any, value: int, cursor: str | None) -> VoterListResponse:
+    """One page of one side's voters on one target, newest vote first.
+
+    Keyset on `(updated_at, id)` DESC with the shared cursor helpers (the
+    cursor carries `updated_at` in the slot the other lists use for
+    `created_at`). Callers have already run the gate chain."""
+    if value not in (1, -1):
+        # The router only lets 1 / -1 through; never mix sides (S3).
+        raise ValueError(f"vote side must be 1 or -1, got {value!r}")
+
+    query = db.query(ThreadVoteV2.id, ThreadVoteV2.voter_email, ThreadVoteV2.updated_at).filter(
+        target_clause, ThreadVoteV2.value == value
+    )
+    if cursor:
+        after_updated_at, after_id = _decode_cursor(cursor)
+        query = query.filter(
+            tuple_(ThreadVoteV2.updated_at, ThreadVoteV2.id) < (after_updated_at, after_id)
+        )
+    rows = (
+        query.order_by(ThreadVoteV2.updated_at.desc(), ThreadVoteV2.id.desc())
+        .limit(VOTERS_PAGE_SIZE + 1)
+        .all()
+    )
+    has_more = len(rows) > VOTERS_PAGE_SIZE
+    page = rows[:VOTERS_PAGE_SIZE]
+
+    people = _voter_people_by_email(db, {_norm_email(row.voter_email) for row in page})
+    items: list[VoterEntry] = []
+    for row in page:
+        email = _norm_email(row.voter_email)
+        person = people.get(email)
+        items.append(
+            VoterEntry(
+                name=(person.name or None) if person is not None else None,
+                email=email,
+                # D3: a soft-deleted person keeps their name, loses the headshot.
+                headshot_url=(
+                    (person.headshot or None)
+                    if person is not None and not person.is_deleted
+                    else None
+                ),
+                voted_at=row.updated_at,
+            )
+        )
+    next_cursor = _encode_cursor(page[-1].updated_at, page[-1].id) if has_more and page else None
+    return VoterListResponse(items=items, next_cursor=next_cursor)
+
+
+def _voter_people_by_email(db: Session, emails: set[str]) -> dict[str, Any]:
+    """normalized email -> a row holding ONLY `name`, `headshot`,
+    `is_deleted` (plus the two email columns used to key it). One query for
+    the whole page. Voters who lost access, or whose row is soft-deleted,
+    still resolve (D3): there is deliberately no access or `not_deleted()`
+    filter here. A work-email match wins over an alias match."""
+    emails = {email for email in emails if email}
+    if not emails:
+        return {}
+    rows = (
+        db.query(
+            UserV2.work_email,
+            UserV2.alias_email,
+            UserV2.name,
+            UserV2.headshot,
+            UserV2.is_deleted,
+        )
+        .filter(UserV2.matches_any_email(emails))
+        .all()
+    )
+    by_email: dict[str, Any] = {}
+    for row in rows:
+        alias = _norm_email(row.alias_email)
+        if alias in emails:
+            by_email[alias] = row
+    for row in rows:
+        work = _norm_email(row.work_email)
+        if work in emails:
+            by_email[work] = row
+    return by_email
 
 
 # ---------------------------------------------------------

@@ -401,6 +401,29 @@ class NonApprovedIsInert(_ModerationFixture):
             )
             self.assertEqual(resp.status_code, 404, resp.text)
 
+    def test_voters_404_on_pending_and_rejected_for_everyone_author_included(self) -> None:
+        """plan_thread_reactions_list_and_card_body_2026-12-05.md L1: both
+        voters routes, both sides, run `_require_approved` like the vote
+        routes. The author, a plain view grantee and a Hub Admin all get
+        404."""
+        widget, pending, rejected = self._pending_and_rejected("inert-voters")
+        # Real grants, so the 404 comes from `_require_approved`, not the gate.
+        self._grant(email="alice@example.com", node=("component", widget.id), level="view")
+        self._grant(email="viewer@example.com", node=("component", widget.id), level="view")
+        callers = {
+            "author": self._auth("alice@example.com"),
+            "viewer": self._auth("viewer@example.com"),
+            "admin": self._member_auth("admin@example.com"),
+        }
+        for thread in (pending, rejected):
+            comment = self._seed_comment_on(thread)
+            for path in (f"/data/threads/{thread.id}/voters", f"/data/threads/comments/{comment.id}/voters"):
+                for who, headers in callers.items():
+                    for value in (1, -1):
+                        with self.subTest(status=thread.status, path=path, who=who, value=value):
+                            resp = self.client.get(path, params={"value": value}, headers=headers)
+                            self.assertEqual(resp.status_code, 404, resp.text)
+
     def test_update_comment_404_on_pending_and_rejected(self) -> None:
         _widget, pending, rejected = self._pending_and_rejected("inert-update-comment")
         for thread in (pending, rejected):

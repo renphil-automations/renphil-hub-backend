@@ -78,9 +78,10 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response, status
+from pydantic import BeforeValidator
 from sqlalchemy.orm import Session
 
 from app.db_v2.database import get_db_v2
@@ -135,6 +136,7 @@ from app.schemas.thread import (
     UnreadCountResponse,
     VoteRequest,
     VoteResponse,
+    VoterListResponse,
 )
 from app.services import thread_service, view_as_service
 from app.services.access_visibility_service import ViewerAccess, granted_single_node
@@ -155,6 +157,55 @@ THREAD_VIEW_AS_RESPONSES = {
     },
     403: {"description": "Caller does not satisfy the widget's access control, or View As refused"},
 }
+
+
+_VOTER_SIDE_TEXT = {"1": 1, "-1": -1}
+
+
+def _query_int(value: object) -> object:
+    """A query string arrives as text, and pydantic's `Literal[1, -1]` does
+    not coerce "1" to 1. Map ONLY the exact strings "1" and "-1"; any other
+    text ("+1", " 1", "01", non-ASCII digits...) is passed through unchanged
+    so the `Literal` check refuses it with a 422."""
+    if isinstance(value, str):
+        return _VOTER_SIDE_TEXT.get(value, value)
+    return value
+
+
+# `?value=1` (likes) or `?value=-1` (dislikes): required, nothing else
+# (plan_thread_reactions_list_and_card_body_2026-12-05.md S3).
+VoterSide = Annotated[
+    Literal[1, -1],
+    BeforeValidator(_query_int),
+    Query(description="Which side to list: 1 = likes, -1 = dislikes."),
+]
+
+VOTERS_RESPONSES = {
+    **THREAD_VIEW_AS_RESPONSES,
+    403: {
+        "description": "Caller does not satisfy the widget's access control, View As refused, "
+        "or `anonymous` View As (the list is never shown there)"
+    },
+    404: {"description": "Not found, or the thread is not approved"},
+    429: {"description": "Too many requests; see `Retry-After`"},
+}
+
+
+async def refuse_anonymous_voters(anonymous: bool = Depends(get_view_as_anonymous)) -> None:
+    """Anonymous View As never shows names (plan S2 / owner decision R3).
+
+    A dependency, declared on the voters routes AFTER `user` (so a missing
+    or bad token is still a 401) and BEFORE `view_as_access`: FastAPI solves
+    a route's dependencies in declaration order and stops at the first
+    exception, so the anonymous path never runs the View As / access
+    resolution. Pinned by `VoterListTests.test_anonymous_refusal_skips_access_resolution`.
+    Pure check, no IO, so `async def` blocks nothing."""
+    if anonymous:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "The reactions list is not available in anonymous view.",
+        )
+
 
 def _thread_subject(user: UserInfo, anonymous: bool) -> UserInfo | None:
     """Whose authorship, votes and authored edits the thread read endpoints
@@ -1203,6 +1254,36 @@ async def vote_on_thread(
     )
 
 
+@router.get(
+    "/threads/{thread_id}/voters",
+    response_model=VoterListResponse,
+    summary="Who liked (value=1) or disliked (value=-1) a thread, newest first",
+    responses=VOTERS_RESPONSES,
+)
+@rate_limited("voters")
+async def list_thread_voters(
+    response: Response,
+    value: VoterSide,
+    thread_id: int = Path(...),
+    cursor: str | None = Query(default=None, description="Opaque next-page cursor."),
+    anonymous: bool = Depends(get_view_as_anonymous),
+    db: Session = Depends(get_db_v2),
+    user: UserInfo = Depends(get_current_user),
+    _anonymous_refused: None = Depends(refuse_anonymous_voters),
+    view_as_access: ViewAsAccess = Depends(get_view_as_access),
+):
+    """Same dependencies and the same gate as `list_comments` (plan S1);
+    refused under `anonymous` View As (S2) by `refuse_anonymous_voters`,
+    before `view_as_access` resolves. Fixed page size, no `limit`."""
+    result = await asyncio.to_thread(
+        thread_service.list_voters_for_thread, db, thread_id, value, cursor, access=view_as_access.access
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return result.model_copy(
+        update={"view_as": view_as_access.view_as, "view_as_from": view_as_access.view_as_from}
+    )
+
+
 # ---------------------------------------------------------
 # Comments
 # ---------------------------------------------------------
@@ -1313,6 +1394,35 @@ async def vote_on_comment(
 ):
     return await asyncio.to_thread(
         thread_service.vote_on_comment, db, comment_id, user, payload.value, access=access
+    )
+
+
+@router.get(
+    "/threads/comments/{comment_id}/voters",
+    response_model=VoterListResponse,
+    summary="Who liked (value=1) or disliked (value=-1) a comment, newest first",
+    responses=VOTERS_RESPONSES,
+)
+@rate_limited("voters")
+async def list_comment_voters(
+    response: Response,
+    value: VoterSide,
+    comment_id: int = Path(...),
+    cursor: str | None = Query(default=None, description="Opaque next-page cursor."),
+    anonymous: bool = Depends(get_view_as_anonymous),
+    db: Session = Depends(get_db_v2),
+    user: UserInfo = Depends(get_current_user),
+    _anonymous_refused: None = Depends(refuse_anonymous_voters),
+    view_as_access: ViewAsAccess = Depends(get_view_as_access),
+):
+    """The comment twin of `list_thread_voters`: the comment's thread and
+    widget are gated exactly as for the thread itself."""
+    result = await asyncio.to_thread(
+        thread_service.list_voters_for_comment, db, comment_id, value, cursor, access=view_as_access.access
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return result.model_copy(
+        update={"view_as": view_as_access.view_as, "view_as_from": view_as_access.view_as_from}
     )
 
 
