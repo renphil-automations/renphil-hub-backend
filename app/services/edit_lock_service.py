@@ -1257,8 +1257,9 @@ def is_edit_locked(db: Session, node: LockNode) -> bool:
     chain (structure-only, see this module's docstring).
 
     For server-side writers that must not rewrite something an editor has
-    open (plan_airtable_field_ids_2026-11-26.md §4.5, lock rule: the field-
-    ID sync job and background reads skip such a component). Reads only:
+    open (plan_airtable_field_ids_2026-11-26.md §4.5, lock rule: the cache
+    refresh hook, the conversion scripts and background reads skip such a
+    component). Reads only:
     never acquires, renews or breaks a lock."""
     chain = [node] + ancestors(db, node)
     for _node, row in _node_rows(db, chain):
