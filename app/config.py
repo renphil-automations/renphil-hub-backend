@@ -572,8 +572,8 @@ class Settings(BaseSettings):
     # AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS, which is how long "there after
     # all" is remembered: a deletion rarely reverses, and forgetting it
     # every minute meant a widget went back to a wrong number (a Metric sum
-    # of 0) whenever the next schema read failed. Longer than the field-ID
-    # job's hourly run, so each run's fresh list renews it. It ends early as
+    # of 0) whenever the next schema read failed. Longer than the cache
+    # refresh hook's hourly pass, so each pass's fresh list renews it. It ends early as
     # soon as any field list has the field again (restored from Airtable's
     # trash) or an editor removes the reference.
     AIRTABLE_DELETED_FIELD_MEMORY_SECONDS: int = 21_600   # 6h

@@ -13,7 +13,7 @@ service token.
 
 Who calls it: a `sync_field_ids` run whose `SyncResult.reindex_needed` is
 True, from a trigger that has no browser receipt (the background read, FI-3;
-the job endpoint, FI-5). The config save doesn't: its own `upsert` receipt
+the cache refresh hook and the conversion scripts, FI-5). The config save doesn't: its own `upsert` receipt
 already reaches the Agent. A pure conversion (names to IDs, same labels)
 needs no re-index once FI-3 makes the snapshot report current names.
 
