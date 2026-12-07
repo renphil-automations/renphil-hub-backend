@@ -65,6 +65,7 @@ from app.db_v2.models.task_flow import (
 )
 from app.db_v2.models.user import UserV2
 from app.services.access_visibility_service import NodeVerdict, ViewerAccess, users_granted_on_node
+from app.services.task_flow_knowledge_sync import mark_flow_deleted, mark_flows
 from app.services.task_flow_graph import (
     Edge,
     bridge_edges_on_removal,
@@ -614,8 +615,10 @@ def _apply_flow_edges(
 
 
 def touch_flows_of_blueprint(db: Session, blueprint_id: int, *, caller_id: int, now: datetime) -> None:
-    for flow in flows_of_blueprint(db, blueprint_id):
+    flows = flows_of_blueprint(db, blueprint_id)
+    for flow in flows:
         _touch(flow, caller_id, now)
+    mark_flows(db, [f.id for f in flows], "blueprint_change_applied")
 
 
 def propagate_task_fields(
@@ -633,6 +636,7 @@ def propagate_task_fields(
             flow_ids.add(task.flow_id)
     for flow in db.query(TaskFlowV2).filter(TaskFlowV2.id.in_(flow_ids)).all() if flow_ids else []:
         _touch(flow, caller_id, now)
+    mark_flows(db, sorted(flow_ids), "blueprint_change_applied")
 
 
 def propagate_edge_changes(
@@ -652,6 +656,7 @@ def propagate_edge_changes(
         _apply_flow_edges(db, list(mapping.values()), mapped(add), mapped(remove))
         _touch(flow, caller_id, now)
     refresh_enabled(db, [f.id for f in flows])
+    mark_flows(db, [f.id for f in flows], "blueprint_change_applied")
 
 
 def propagate_new_blueprint_task(
@@ -688,6 +693,7 @@ def propagate_new_blueprint_task(
     for flow in flows:
         _touch(flow, caller_id, now)
         recompute_flow_status(db, flow, caller_id=caller_id, now=now)
+    mark_flows(db, [f.id for f in flows], "blueprint_change_applied")
 
 
 def propagate_blueprint_task_removal(
@@ -715,6 +721,7 @@ def propagate_blueprint_task_removal(
             refresh_enabled(db, [flow.id])
             _touch(flow, caller_id, now)
             recompute_flow_status(db, flow, caller_id=caller_id, now=now)
+            mark_flows(db, [flow.id], "blueprint_change_applied")
 
 
 # ---------------------------------------------------------
@@ -1018,6 +1025,7 @@ def create_flows(
         tasks_by_flow = flow_tasks(db, [f.id for f in flows])
         for flow in flows:
             notifier.tasks_created(flow, tasks_by_flow[flow.id])
+        mark_flows(db, [f.id for f in flows], "created")
         db.commit()
     except Exception:
         db.rollback()
@@ -1102,10 +1110,13 @@ def update_flow(
     notifier = FlowNotifier(db, caller_id)
     try:
         changed = False
+        # The first change made names the knowledge-update event.
+        triggers: list[str] = []
         if new_mode != flow.mode:
             flow.mode = new_mode
             notifier.mode_changed(flow)
             changed = True
+            triggers.append("mode_changed")
         if added or removed or reassign_all:
             assignees_by_task = task_assignees(db, [t.id for t in tasks])
             for task in tasks:
@@ -1128,6 +1139,7 @@ def update_flow(
                     )
             _set_flow_assignees(db, flow.id, current_assignees, wanted)
             changed = True
+            triggers.append("assignees_changed")
         if new_hold != flow.is_on_hold:
             flow.is_on_hold = new_hold
             for task in tasks:
@@ -1135,9 +1147,11 @@ def update_flow(
                 _touch(task, caller_id, now)
             notifier.flow_hold_changed(flow, tasks)
             changed = True
+            triggers.append("hold_changed")
         if changed:
             _touch(flow, caller_id, now)
-        recompute_flow_status(db, flow, caller_id=caller_id, now=now)
+        if recompute_flow_status(db, flow, caller_id=caller_id, now=now) or changed:
+            mark_flows(db, [flow.id], (triggers or ["task_status_changed"])[0])
 
         if replica_users:
             blueprint_tasks = blueprint_tasks_of(db, flow.flow_blueprint_id)
@@ -1164,6 +1178,7 @@ def update_flow(
             tasks_by_flow = flow_tasks(db, [f.id for f in new_flows])
             for new_flow in new_flows:
                 notifier.tasks_created(new_flow, tasks_by_flow[new_flow.id])
+            mark_flows(db, [f.id for f in new_flows], "created")
         db.commit()
     except Exception:
         db.rollback()
@@ -1176,6 +1191,7 @@ def _notify_flows_deleted(db: Session, flows: list[TaskFlowV2], caller_id: int) 
     tasks_by_flow = flow_tasks(db, [f.id for f in flows])
     for flow in flows:
         notifier.flow_deleted(flow, tasks_by_flow[flow.id])
+        mark_flow_deleted(db, flow)
 
 
 def delete_flow(
@@ -1310,6 +1326,7 @@ def update_flow_task(
     notifier = FlowNotifier(db, caller_id)
     try:
         notifier.snapshot_enabled([flow.id])
+        triggers: list[str] = []
         if _set_task_assignees(db, task, current_assignees, wanted):
             _touch(task, caller_id, now)
             notifier.task_assignees_changed(
@@ -1318,11 +1335,13 @@ def update_flow_task(
                 [uid for uid in wanted if uid not in current_assignees],
                 [uid for uid in current_assignees if uid not in wanted],
             )
+            triggers.append("task_assignees_changed")
         if new_flow_assignees:
             _set_flow_assignees(
                 db, flow.id, current_flow_assignees, [*current_flow_assignees, *new_flow_assignees]
             )
             _touch(flow, caller_id, now)
+            triggers.append("task_assignees_changed")
         if new_status != task.status:
             previous_status = task.status
             task.status = new_status
@@ -1331,7 +1350,10 @@ def update_flow_task(
             refresh_enabled(db, [flow.id])
             notifier.task_status_changed(task, flow, wanted, previous_status)
             notifier.enablement_changed()
-        recompute_flow_status(db, flow, caller_id=caller_id, now=now)
+            # A status change names the event even when assignees changed too.
+            triggers.insert(0, "task_status_changed")
+        if recompute_flow_status(db, flow, caller_id=caller_id, now=now) or triggers:
+            mark_flows(db, [flow.id], (triggers or ["task_status_changed"])[0])
         db.commit()
     except Exception:
         db.rollback()

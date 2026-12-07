@@ -6,6 +6,7 @@ import hashlib
 import json
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.db_v2.database import get_db_v2
@@ -15,6 +16,7 @@ from app.models.auth import UserInfo
 from app.services.access_visibility_service import list_visible_nodes, resolve_viewer_access
 from app.services.agent_identity import AgentIdentity, require_agent_identity
 from app.services.rbac_graph_service import RbacClosures, held_assignments
+from app.services.task_flow_knowledge_documents import authorized_document_ids
 from app.services.user_db_service import find_user_by_email
 
 
@@ -39,6 +41,17 @@ def _authorization_fingerprint(
         sort_keys=True,
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _is_payload_granted(node: dict) -> bool:
+    """True when the person may read this node's CONTENT, not just see its shell.
+
+    `list_visible_nodes` emits `view`, `edit`, `revealed` and `edit_seed` for every visible node; it
+    never emits a `granted` key. `revealed` means "viewable but not granted" (the node opens as an
+    empty shell), so the payload is granted exactly when the node is viewable and not merely revealed.
+    Reading a `granted` key here returned nothing for every non-admin, so the Agent saw no content for them.
+    """
+    return bool(node.get("view")) and not node.get("revealed")
 
 
 def _signed_in_hub_user(db: Session, email: str):
@@ -109,7 +122,7 @@ def _build_live_acl_response(
                 {
                     f"{node['node_kind']}:{node['node_id']}"
                     for node in list_visible_nodes(viewer_access.visibility)
-                    if node.get("granted")
+                    if _is_payload_granted(node)
                 }
             )
 
@@ -172,3 +185,34 @@ def get_verified_granted_nodes(
     runs it in its worker pool instead of on the event loop.
     """
     return _build_verified_live_acl_response(identity, db)
+
+
+class TaskFlowDocumentAccessRequest(BaseModel):
+    document_ids: list[str] = Field(..., max_length=200)
+
+
+@router.post("/task-flow-documents", include_in_schema=False)
+def authorize_task_flow_documents(
+    body: TaskFlowDocumentAccessRequest,
+    identity: AgentIdentity = Depends(require_agent_identity),
+    db: Session = Depends(get_db_v2),
+) -> dict[str, object]:
+    """Which Task Flow / flow blueprint documents this user may see now.
+
+    The Agent calls this for every retrieved flow or blueprint chunk before
+    it reaches an answer, so ownership, assignment, component grants and
+    deletions take effect immediately, whatever the vectors still say.
+    Everything is resolved from Postgres; the signed role snapshot is not
+    used. Unknown, malformed or forbidden ids are simply not returned.
+    """
+    hub_user = _signed_in_hub_user(db, identity.email)
+    closures = RbacClosures(db)
+    current = CurrentHubUser(
+        info=UserInfo(email=identity.email, name=hub_user.name or "Hub user", roles=[]),
+        hub_user_id=hub_user.id,
+        email=identity.email,
+    )
+    admin = is_hub_admin(db, current, closures=closures)
+    access = resolve_viewer_access(db, hub_user.id, is_admin=admin, closures=closures)
+    allowed = authorized_document_ids(db, body.document_ids, hub_user_id=hub_user.id, access=access)
+    return {"email": identity.email, "allowed_document_ids": allowed}

@@ -42,6 +42,7 @@ from app.routers import (
     resource_grants,
     super_blocknote_v2,
     tabs_v2,
+    task_flow_knowledge,
     task_flows,
     task_manager,
     threads,
@@ -137,6 +138,7 @@ def create_app() -> FastAPI:
     app.include_router(flow_blueprints.router, prefix=api_prefix)
     app.include_router(categories.router, prefix=api_prefix)
     app.include_router(task_flows.router, prefix=api_prefix)
+    app.include_router(task_flow_knowledge.router, prefix=api_prefix)
     app.include_router(view_as.router, prefix=api_prefix)
 
     # ── Health check ───────────────────────────────────────────────────
