@@ -579,6 +579,10 @@ class Settings(BaseSettings):
     AGENT_API_URL: str | None = None
     AGENT_SYNC_TOKEN: str | None = None
     AGENT_MODELS_TIMEOUT_SECONDS: float = Field(default=45.0, ge=1.0, le=120.0)
+    # Send flow blueprint / Task Flow changes to the Agent as they commit
+    # (app/services/task_flow_knowledge_sync.py). Off: only the Agent's
+    # periodic reconciliation updates them.
+    TASK_FLOW_KNOWLEDGE_SYNC_ENABLED: bool = True
 
     # ══════════════════════════════════════════════════════════════════
     # Tab / SBN-node locking (plan_access_control_algorithm_2026-08-27.md §6.6)

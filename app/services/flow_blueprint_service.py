@@ -88,6 +88,7 @@ from app.services.task_flow_service import (
     users_by_id,
     utc_now,
 )
+from app.services.task_flow_knowledge_sync import mark_blueprint_deleted, mark_blueprints, mark_flow_deleted
 from app.services.task_flow_notification_service import (
     NOTIFICATION_TYPE_FLOW_BLUEPRINT_DELETED,
     NOTIFICATION_TYPE_FLOW_BLUEPRINT_TASK_ADDED,
@@ -373,6 +374,8 @@ def _version_to_edit(
         return blueprint, {}
     version, ids = _new_version(db, blueprint, caller_id=caller_id, now=now)
     FlowNotifier(db, caller_id).version_created(version, blueprint)
+    # Marked first, so the new version's event is named after its creation.
+    mark_blueprints(db, [version.id], "version_created", with_flows=False)
     return version, ids
 
 
@@ -543,6 +546,7 @@ def create_blueprint(
             for category_id in ids_of_task:
                 db.add(TaskCategoryV2(task_id=task.id, category_id=category_id))
         _add_edges(db, {(ids[t], ids[p]) for t, p in key_edges})
+        mark_blueprints(db, [blueprint.id], "created", with_flows=False)
         db.commit()
     except Exception:
         db.rollback()
@@ -618,6 +622,11 @@ def update_blueprint(
                 caller_id=caller_id,
                 now=now,
             )
+        if changes or added or removed:
+            trigger = "updated" if changes else "categories_changed"
+        else:
+            trigger = "settings_changed"
+        mark_blueprints(db, [blueprint.id], trigger)
         db.commit()
     except Exception:
         db.rollback()
@@ -643,6 +652,23 @@ def delete_blueprint(db: Session, blueprint_id: int, *, caller_id: int, is_admin
         for flow in flows:
             # The flow owners hear of it through the blueprint notification.
             notifier.flow_deleted(flow, tasks_by_flow[flow.id], notify_owner=False)
+            mark_flow_deleted(db, flow, "blueprint_deleted")
+        mark_blueprint_deleted(db, blueprint)
+        # Versions copied from this one, or rooted at it, change their links.
+        root_id = blueprint.root_blueprint_id or blueprint.id
+        relatives = [
+            row[0]
+            for row in db.query(FlowBlueprintV2.id)
+            .filter(
+                or_(
+                    FlowBlueprintV2.based_on_blueprint_id == blueprint.id,
+                    FlowBlueprintV2.root_blueprint_id == root_id,
+                ),
+                FlowBlueprintV2.id != blueprint.id,
+            )
+            .all()
+        ]
+        mark_blueprints(db, relatives, "updated")
         instance_ids = (
             [row[0] for row in db.query(TaskV2.id).filter(TaskV2.blueprint_task_id.in_(task_ids)).all()]
             if task_ids
@@ -759,6 +785,7 @@ def create_blueprint_task(
         neighbours.pop(task.id, None)
         _notify_edited(notifier, blueprint, neighbours)
         notifier.enablement_changed()
+        mark_blueprints(db, [blueprint.id], "task_added")
         db.commit()
     except Exception:
         db.rollback()
@@ -855,6 +882,7 @@ def update_blueprint_task(
             edited[task.id] = [*own, *edited.get(task.id, [])]
         _notify_edited(notifier, blueprint, edited)
         notifier.enablement_changed()
+        mark_blueprints(db, [blueprint.id], "task_updated")
         db.commit()
     except Exception:
         db.rollback()
@@ -909,6 +937,7 @@ def delete_blueprint_task(
         _notify_edited(notifier, blueprint, neighbours)
         notifier.enablement_changed()
         deleted = {"deleted_id": task.id, "flow_blueprint_id": blueprint.id, "created_version": blueprint is not source}
+        mark_blueprints(db, [blueprint.id], "task_removed")
         db.commit()
     except Exception:
         db.rollback()
