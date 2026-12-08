@@ -1391,6 +1391,7 @@ class ProductAnalyticsApiTests(unittest.TestCase):
             "/finance/q3-board-pack/jane-doe-salary/sub": "/:nav_tab/:tab/:tab/:tab",
             "/dashboard/jane-doe-performance-review/us": "/dashboard/:tab/:tab",
             "/admin/bot-management": "/admin/bot-management",
+            "/flow-blueprints": "/flow-blueprints",
             "/admin/access-control/root-access": "/admin/access-control/root-access",
             "/admin/jane-doe": "/admin/:segment",
             "/threads/management": "/threads/management",
