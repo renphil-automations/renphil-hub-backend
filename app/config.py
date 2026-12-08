@@ -4,8 +4,34 @@ Uses pydantic-settings so every value is validated at startup.
 """
 
 from functools import lru_cache
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_ORDINALS = (
+    "first", "second", "third", "fourth", "fifth",
+    "sixth", "seventh", "eighth", "ninth", "tenth",
+)
+
+
+def parse_fernet_key_list(raw: str | None) -> list[str]:
+    """Split a comma-separated key list: strip each entry, drop empty ones.
+
+    `None`, `""` and whitespace-only all mean "no key"
+    (plan_airtable_pat_encryption_2026-12-08.md §4.1, owner 2026-12-08).
+    """
+    if not raw:
+        return []
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def _is_fernet_key(key: str) -> bool:
+    from cryptography.fernet import Fernet
+
+    try:
+        Fernet(key.encode("utf-8"))
+    except Exception:
+        return False
+    return True
 
 
 class Settings(BaseSettings):
@@ -13,6 +39,10 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        # A validation error must never repeat the input: for this class the
+        # input is every setting, secrets and the PAT encryption keys
+        # included, and the boot error goes to the deploy log.
+        hide_input_in_errors=True,
     )
 
     # ── App ────────────────────────────────────────────────────────────
@@ -534,6 +564,45 @@ class Settings(BaseSettings):
     # `fieldNames` record. 0 re-reads on every pass (for a live test only:
     # one schema call per base per pass).
     AIRTABLE_FIELD_LIST_MAX_AGE_SECONDS: int = 3600
+
+    # ── Airtable widget token encryption (plan_airtable_pat_encryption_2026-12-08.md) ──
+    # Comma-separated Fernet keys (`Fernet.generate_key()`), one set per
+    # environment (D1). The first key encrypts new widget tokens, every key
+    # decrypts (D2: add a new key first to rotate). Empty or unset = no key:
+    # new tokens are stored in clear, allowed only while
+    # AIRTABLE_PAT_ALLOW_CLEAR is on. A malformed entry fails the boot.
+    # Read through `app.helpers.secret_box` at call time, never captured at
+    # import. Never log this value.
+    AIRTABLE_PAT_ENCRYPTION_KEYS: str | None = None
+    # While on, a widget token stored in clear is read as is and, with no key
+    # set, new tokens are stored in clear (D5). Turned off per environment
+    # after its migration; off requires a key (the boot fails without one).
+    AIRTABLE_PAT_ALLOW_CLEAR: bool = True
+
+    @property
+    def airtable_pat_encryption_keys(self) -> list[str]:
+        """Parsed AIRTABLE_PAT_ENCRYPTION_KEYS: stripped, empty entries dropped."""
+        return parse_fernet_key_list(self.AIRTABLE_PAT_ENCRYPTION_KEYS)
+
+    @model_validator(mode="after")
+    def _check_airtable_pat_encryption(self) -> "Settings":
+        # Messages name the setting and the entry's position, never the
+        # value or any part of it.
+        keys = self.airtable_pat_encryption_keys
+        for index, key in enumerate(keys):
+            if not _is_fernet_key(key):
+                position = _ORDINALS[index] if index < len(_ORDINALS) else f"number {index + 1}"
+                raise ValueError(
+                    f"AIRTABLE_PAT_ENCRYPTION_KEYS: the {position} key is not a valid "
+                    "Fernet key (expected 32 url-safe base64-encoded bytes, as made by "
+                    "Fernet.generate_key())"
+                )
+        if not keys and not self.AIRTABLE_PAT_ALLOW_CLEAR:
+            raise ValueError(
+                "AIRTABLE_PAT_ENCRYPTION_KEYS is required once clear tokens are no longer "
+                "allowed (AIRTABLE_PAT_ALLOW_CLEAR=false)"
+            )
+        return self
 
     # ── Airtable widget lock-contention retry (no-live-fallback callers) ──
     # Metric/Chart widgets have no live fallback: a base-lock loss to a
