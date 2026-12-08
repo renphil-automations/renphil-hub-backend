@@ -95,6 +95,13 @@ from app.services.gridstack_service import (  # noqa: E402
 )
 from app.services.nav_tab_service import create_nav_tab_v2, get_nav_tab_by_document_id  # noqa: E402
 
+# plan_airtable_pat_encryption_2026-12-08.md (P2): this module runs with an
+# encryption key; `ConfigRouteNoKeyTests` re-runs ConfigRouteTests with no key and the flag on
+# (today's behaviour, tokens in clear).
+from tests import _pat_keys as pat_keys  # noqa: E402
+
+setUpModule, tearDownModule = pat_keys.module_key_fixtures()
+
 URL = "https://airtable.com/appFAKE00000000AA/tblFAKE00000000BB/viwFAKE00000000CC"
 NOW = datetime(2026, 11, 30, tzinfo=timezone.utc)
 CONVERSION_ON = {"AIRTABLE_FIELD_ID_CONVERSION": "true"}
@@ -886,8 +893,12 @@ class ConfigRouteTests(_CanvasFixture):
         self._put({"pat": "patNEW.token"})
         self.assertEqual(self.reader.await_args.kwargs["fresh"], True)
         self.assertEqual(self.reader.await_args.kwargs["api_key"], "patNEW.token")
+        pat_keys.assert_stored_token(self, self._stored()["pat"], "patNEW.token")
+        stored = self._stored()["pat"]
         self._put({"pat": "patNEW.token"})  # the same token again
         self.assertEqual(self.reader.await_args.kwargs["fresh"], False)
+        self.assertEqual(self.reader.await_args.kwargs["api_key"], "patNEW.token")
+        self.assertEqual(self._stored()["pat"], stored, "the same token keeps the stored bytes")
 
     def test_only_a_changed_token_is_read_past_a_recent_failure(self) -> None:
         self._put({"personalizeEnabled": True})  # no record yet: fresh
@@ -1015,6 +1026,10 @@ class ConfigRouteTests(_CanvasFixture):
         self.assertEqual(airtable_table_of(URL), ("appFAKE00000000AA", "tblFAKE00000000BB"))
         for bad in (None, "", "https://airtable.com/appFAKE00000000AA", 5):
             self.assertIsNone(airtable_table_of(bad))
+
+
+class ConfigRouteNoKeyTests(pat_keys.NoKeyMixin, ConfigRouteTests):
+    """ConfigRouteTests with no key and the flag on: tokens stored in clear."""
 
 
 # ══════════════════════════════════════════════════════════════════════

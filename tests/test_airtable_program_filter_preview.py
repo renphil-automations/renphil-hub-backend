@@ -69,6 +69,13 @@ from app.services import airtable_row_filter as arf  # noqa: E402
 from app.services.airtable_service import AirtableService  # noqa: E402
 from app.services.gridstack_service import _raw_component_data  # noqa: E402
 
+# plan_airtable_pat_encryption_2026-12-08.md (P2): this module runs with an
+# encryption key; `SchemaPermissionPutNoKeyTests` re-runs SchemaPermissionPutTests with no key and the flag on
+# (today's behaviour, tokens in clear).
+from tests import _pat_keys as pat_keys  # noqa: E402
+
+setUpModule, tearDownModule = pat_keys.module_key_fixtures()
+
 from datetime import datetime, timezone  # noqa: E402
 
 NOW = datetime(2026, 11, 26, tzinfo=timezone.utc)
@@ -736,7 +743,7 @@ class SchemaPermissionPutTests(_ScopedFixture):
         resp, calls = self._put({"pat": "new-pat-with"})
         self.assertEqual(resp.status_code, 200, resp.text)
         self.assertEqual(calls, [("new-pat-with", "appFAKE00000000AA")])
-        self.assertEqual(self._stored()["pat"], "new-pat-with")
+        pat_keys.assert_stored_token(self, self._stored()["pat"], "new-pat-with")
 
     def test_turning_on_without_any_token_is_400_with_its_own_message(self) -> None:
         before = self._stored()
@@ -853,3 +860,7 @@ class SchemaPermissionPutTests(_ScopedFixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SchemaPermissionPutNoKeyTests(pat_keys.NoKeyMixin, SchemaPermissionPutTests):
+    """SchemaPermissionPutTests with no key and the flag on: tokens in clear."""
