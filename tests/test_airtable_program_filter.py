@@ -82,6 +82,13 @@ from app.services.program_access_service import program_access_for_user  # noqa:
 from app.services.rbac_graph_service import RbacClosures  # noqa: E402
 from tests._real_admin import seed_real_admin  # noqa: E402
 
+# plan_airtable_pat_encryption_2026-12-08.md (P2): this module runs with an
+# encryption key; `ProgramFilterConfigNoKeyTests` re-runs ProgramFilterConfigTests with no key and the flag on
+# (today's behaviour, tokens in clear).
+from tests import _pat_keys as pat_keys  # noqa: E402
+
+setUpModule, tearDownModule = pat_keys.module_key_fixtures()
+
 FAKE_URL = "https://airtable.com/appFAKE00000000AA/tblFAKE00000000BB/viwFAKE00000000CC"
 NOW = datetime(2026, 11, 26, tzinfo=timezone.utc)
 
@@ -930,6 +937,10 @@ class ProgramFilterConfigTests(unittest.TestCase):
         self.assertIs(stored["programFilterEnabled"], True)
         self.assertEqual(stored["programFilterColumn"], "Program")
         self.assertEqual(stored["viewConfig"], {"sort": "asc"})
+
+
+class ProgramFilterConfigNoKeyTests(pat_keys.NoKeyMixin, ProgramFilterConfigTests):
+    """ProgramFilterConfigTests with no key and the flag on: tokens in clear."""
 
 
 if __name__ == "__main__":

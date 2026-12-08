@@ -47,6 +47,7 @@ from app.services.content_link_registry import mark_component_links_deleted, syn
 from app.services.task_flow_service import assert_no_linked_flows
 from app.services.task_manager_service import assert_no_linked_tasks
 from app.helpers import airtable_field_ids as field_ids
+from app.helpers import secret_box
 
 
 # ---------------------------------------------------------
@@ -138,6 +139,13 @@ AIRTABLE_LIKE_WIDGET_TYPES = (
 # visibility, names the data source, or holds a secret without adding it
 # here too: omitting one silently reopens the bypass this list exists to
 # close. Background: AI Docs/plan_airtable_personalize_backend_enforcement.md
+#
+# The stored `pat` may be CIPHERTEXT (`enc:v1:<kid>:...`,
+# plan_airtable_pat_encryption_2026-12-08.md): read it only through
+# `_airtable_pat_view` / `_airtable_config_view` or `secret_box`, never as
+# `data["pat"]`. The paths that copy it through untouched (this list's
+# canvas save, `update_component_content`, `sync_field_ids`) are right to
+# copy the stored bytes as they are: re-encrypting would change them.
 AIRTABLE_PROTECTED_DATA_FIELDS = (
     "pat",
     "patUpdatedAt",
@@ -164,6 +172,30 @@ PROGRAM_FILTER_FIELD_REQUIRED_MESSAGE = (
     "Select a field for the program filter, or turn it off. "
     "This component's Airtable settings were not saved."
 )
+
+# plan_airtable_pat_encryption_2026-12-08.md §4.2: a token arriving in a
+# request must be the clear token from Airtable. An `enc:` value stored in
+# clear would read as ciphertext later, and sent onward it would reach
+# Airtable as a token. User-facing (the config PUT's 400 and the caller-token
+# previews), so no em dashes, and never the value itself.
+ENCRYPTED_TOKEN_INPUT_MESSAGE = (
+    "This is not an Airtable token (it starts with \"enc:\"). Paste the token "
+    "from Airtable. This component's Airtable settings were not saved."
+)
+
+
+def reject_encrypted_token_input(pat: Any) -> None:
+    """`ValueError(ENCRYPTED_TOKEN_INPUT_MESSAGE)` for an incoming token
+    that starts with `enc:` (after strip). Routers turn it into a 400."""
+    if secret_box.is_encrypted(pat):
+        raise ValueError(ENCRYPTED_TOKEN_INPUT_MESSAGE)
+
+
+def _pat_log_context(component: ComponentV2) -> str:
+    """The label `secret_box` logs an unreadable token under (D4: once per
+    component per process)."""
+    return f"component {component.id}"
+
 
 # Keys the SERVER derives on every read and must never store. `hasPat` stands
 # in for the stripped `pat` so the UI can render "configured" without ever
@@ -527,6 +559,12 @@ def _raw_component_data(
     preloaded_page_content: dict[int, Any] | None = None,
 ) -> dict[str, Any]:
     """The component's `data` blob EXACTLY as stored, secrets included.
+
+    An Airtable widget's `pat` in it may be CIPHERTEXT
+    (plan_airtable_pat_encryption_2026-12-08.md): read the token only
+    through `_airtable_pat_view` / `_airtable_config_view` or `secret_box`,
+    never as `raw["pat"]`; a caller that writes the blob back copies the
+    stored value as it is.
 
     Server-internal only. Every client-facing path must go through
     `_resolve_component_data` below, which strips what viewers must not see.
@@ -1249,13 +1287,24 @@ def get_airtable_component_config(db: Session, link: str) -> dict[str, Any] | No
 
 
 def _airtable_config_view(
-    component: ComponentV2, raw: dict[str, Any]
+    component: ComponentV2,
+    raw: dict[str, Any],
+    *,
+    pat_read: secret_box.SecretRead | None = None,
 ) -> dict[str, Any]:
     """Pure derivation half of `get_airtable_component_config` — no DB access.
 
-    Reports ON the secret (`hasPat`/`patHint`) but never returns it.
+    Reports ON the secret (`hasPat`/`patHint`/`patUnreadable`) but never
+    returns it. The stored value may be ciphertext
+    (plan_airtable_pat_encryption_2026-12-08.md §4.3): `patHint` comes from
+    the decrypted token. A value that can't be read (D4, D8) still counts as
+    stored (`hasPat`), with `patUnreadable` and no hint, so the editor sees
+    why the widget reads as "no token" and enters it again. `pat_read`: the
+    caller's own `secret_box.read_secret` of this blob (the bundle reads
+    once for both views).
     """
-    pat = raw.get("pat")
+    if pat_read is None:
+        pat_read = secret_box.read_secret(raw.get("pat"), context=_pat_log_context(component))
     return {
         "link": component.link,
         "sourceUrl": raw.get("sourceUrl") or "",
@@ -1265,8 +1314,9 @@ def _airtable_config_view(
         # read exactly as they did.
         "programFilterEnabled": bool(raw.get("programFilterEnabled")),
         "programFilterColumn": raw.get("programFilterColumn") or None,
-        "hasPat": bool(isinstance(pat, str) and pat.strip()),
-        "patHint": _pat_hint(pat),
+        "hasPat": pat_read.status != secret_box.ABSENT,
+        "patHint": _pat_hint(pat_read.value) if pat_read.value else None,
+        "patUnreadable": pat_read.status == secret_box.UNREADABLE,
         "patUpdatedAt": raw.get("patUpdatedAt"),
         "access_control": component.access_control,
         # plan_airtable_field_ids_2026-11-26.md §5, recommendation h: field ID
@@ -1277,10 +1327,23 @@ def _airtable_config_view(
     }
 
 
-def _airtable_pat_view(raw: dict[str, Any]) -> str | None:
+def _airtable_pat_view(
+    raw: dict[str, Any],
+    *,
+    context: str,
+    pat_read: secret_box.SecretRead | None = None,
+) -> str | None:
     """Pure derivation half of `get_airtable_pat_for_component` — no DB access.
-    Returns the stored token in clear, or None when unset/blank."""
-    pat = raw.get("pat")
+    Returns the token in clear, or None when unset/blank or unreadable.
+
+    The stored value may be ciphertext (plan_airtable_pat_encryption_2026-12-08.md
+    §4.3): decrypted here, so every caller (the accessor, `bundle.pat`, every
+    router use) gets the clear token. An unreadable value is None, "no
+    token" (D4), logged once per `context` by `secret_box`, never raised.
+    `context` is required: `_pat_log_context(component)`."""
+    if pat_read is None:
+        pat_read = secret_box.read_secret(raw.get("pat"), context=context)
+    pat = pat_read.value
     return pat.strip() if isinstance(pat, str) and pat.strip() else None
 
 
@@ -1311,7 +1374,9 @@ def get_airtable_pat_for_component(db: Session, link: str) -> str | None:
     component = _airtable_component_by_link(db, link)
     if component is None:
         return None
-    return _airtable_pat_view(_raw_component_data(db, component))
+    return _airtable_pat_view(
+        _raw_component_data(db, component), context=_pat_log_context(component)
+    )
 
 
 @dataclass(frozen=True)
@@ -1352,7 +1417,8 @@ class AirtableComponentBundle:
 
     #: Non-secret configuration — same shape as `get_airtable_component_config`.
     config: dict[str, Any]
-    #: The stored PAT in clear, or None. Must never leave the server.
+    #: The token in clear (decrypted), or None when unset or unreadable.
+    #: Must never leave the server.
     pat: str | None
     #: Client-safe data blob, PAT stripped — same as `get_airtable_component_data`.
     data: dict[str, Any]
@@ -1399,10 +1465,13 @@ def get_airtable_component_bundle(
     # RAW, and it stays here: every field below is a DERIVED view of this
     # blob, and the blob itself is never put on the bundle (L12).
     raw = _raw_component_data(db, component)
+    # One read of the stored token (one settings read, one decryption, at
+    # most one log line) for both views.
+    pat_read = secret_box.read_secret(raw.get("pat"), context=_pat_log_context(component))
 
     return AirtableComponentBundle(
-        config=_airtable_config_view(component, raw),
-        pat=_airtable_pat_view(raw),
+        config=_airtable_config_view(component, raw, pat_read=pat_read),
+        pat=_airtable_pat_view(raw, context=_pat_log_context(component), pat_read=pat_read),
         data=_sanitised_component_data(component, raw),
         widget_type=component.type,
         component_id=component.id,
@@ -1463,6 +1532,16 @@ def update_airtable_component_config(
     canvas save's own token already covers, not a standalone per-widget
     editor with no session of its own.
 
+    Token encryption (plan_airtable_pat_encryption_2026-12-08.md §4.2): an
+    incoming token starting with `enc:` is a `ValueError` (400), nothing
+    written. The incoming token is compared with the DECRYPTED stored one;
+    only a token that changes is encrypted (`secret_box.encrypt_secret`, in
+    clear while no key is configured), so a resend leaves the stored bytes,
+    `patUpdatedAt`, `fieldNames` and the persistence signature alone. A
+    stored value that can't be read counts as different from any token, so
+    re-entering it replaces it. A legacy clear value is never re-encrypted
+    here (the migration script does that).
+
     `pat` has three-way semantics, because "leave it alone" and "clear it"
     must be distinguishable in a write-only field:
       * omitted, or an empty/whitespace string → preserve the stored token
@@ -1493,10 +1572,22 @@ def update_airtable_component_config(
     _require_live_session(db, session, ("component", component.id))
 
     try:
+        if pat is not _UNSET:
+            reject_encrypted_token_input(pat)
+
         # RAW: this reads the blob in order to write it back. Reading the
         # sanitised view would drop the stored `pat` from `data` and so
         # delete the token whenever any OTHER field is updated.
         data = dict(_raw_component_data(db, component))
+
+        # The stored token in clear, read once (it may be ciphertext). None
+        # when nothing is stored or it can't be read: then any incoming
+        # token is a change. Only read when this call sends `pat`.
+        stored_clear = (
+            secret_box.decrypt_secret(data.get("pat"), context=_pat_log_context(component))
+            if pat is not _UNSET
+            else None
+        )
 
         # D9, checked BEFORE any field is applied or written.
         if program_filter_enabled is not _UNSET or program_filter_column is not _UNSET:
@@ -1563,7 +1654,7 @@ def update_airtable_component_config(
         # widget holding IDs keeps it: it can't go back to names, and these
         # are its last known labels (§4.3).
         token_replaced = pat is not _UNSET and (
-            pat is None or (str(pat).strip() and str(pat).strip() != data.get("pat"))
+            pat is None or (str(pat).strip() and str(pat).strip() != stored_clear)
         )
         if token_replaced and not field_ids.holds_field_ids(data):
             data.pop(field_ids.FIELD_NAMES_KEY, None)
@@ -1580,8 +1671,14 @@ def update_airtable_component_config(
                 # timestamp on every save would turn "when was this token last
                 # rotated" into "when was this widget last saved" — destroying
                 # the one signal that makes a write-only PAT auditable.
-                if new_pat != data.get("pat"):
-                    data["pat"] = new_pat
+                #
+                # Compared with the DECRYPTED stored token, and encrypted
+                # only here, on a change: Fernet output differs on every
+                # call, so re-encrypting an unchanged token would change the
+                # stored bytes and with them the persistence signature
+                # (an Agent re-index on every save).
+                if new_pat != stored_clear:
+                    data["pat"] = secret_box.encrypt_secret(new_pat)
                     data["patUpdatedAt"] = _utc_now().isoformat()
 
         if access_control is not _UNSET:

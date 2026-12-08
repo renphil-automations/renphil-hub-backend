@@ -187,6 +187,7 @@ from app.services.program_access_service import (
 )
 from app.services.gemini_service import GeminiService
 from app.services.gridstack_service import (
+    ENCRYPTED_TOKEN_INPUT_MESSAGE,
     AirtableComponentBundle,
     _require_live_session,
     airtable_table_of,
@@ -195,8 +196,10 @@ from app.services.gridstack_service import (
     get_airtable_component_config,
     get_airtable_pat_for_component,
     list_airtable_component_links,
+    reject_encrypted_token_input,
     update_airtable_component_config,
 )
+from app.helpers import secret_box
 from app.services.airtable_field_id_sync import SyncTrigger, sync_field_ids
 from app.services.airtable_field_resolution import (
     ReadResolution,
@@ -448,6 +451,7 @@ async def get_airtable_preview(
     _user: UserInfo = Depends(get_current_user),
     airtable_service: AirtableService = Depends(get_airtable_service),
 ):
+    _reject_encrypted_caller_token(x_airtable_pat)
     # Deliberately logs WHO called, so a surviving consumer can be identified
     # and migrated rather than merely counted. No token or formula is logged.
     logger.warning(
@@ -458,6 +462,18 @@ async def get_airtable_preview(
     return await airtable_service.preview_from_url(
         url, fields=fields, formula=formula, api_key=x_airtable_pat
     )
+
+
+def _reject_encrypted_caller_token(token: str | None) -> None:
+    """A token the CALLER supplies (header or body) that starts with `enc:`
+    is a 400 before any Airtable call (plan_airtable_pat_encryption_2026-12-08.md
+    §4.2, owner 2026-12-08). Without this it would reach the AirtableService
+    tripwire and answer 500. The message never holds the value."""
+    if secret_box.is_encrypted(token):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=ENCRYPTED_TOKEN_INPUT_MESSAGE,
+        )
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -545,6 +561,12 @@ def update_airtable_component_config_endpoint(
         updates["access_control"] = body.access_control
 
     try:
+        # plan_airtable_pat_encryption_2026-12-08.md §4.2: an `enc:` token is
+        # a 400 BEFORE the schema check below, which would otherwise send it
+        # to Airtable (the service raises the same ValueError, for callers
+        # other than this route).
+        if "pat" in provided:
+            reject_encrypted_token_input(body.pat)
         # plan_lock_propagation_2026-09-08.md §5.3 — this endpoint had NO
         # require_edit gate at all before this plan (called inside the Save
         # wave, handleSave step 4, but never itself checked); "add both
@@ -1547,6 +1569,7 @@ async def preview_airtable_component_chart(
     # comments there. Deliberately not extracted into a shared helper for
     # this first duplication (two call sites); a third would earn one.
     body_pat = (body.pat or "").strip()
+    _reject_encrypted_caller_token(body_pat)
     # Program filter settings come from the BODY here (the unsaved panel
     # state, plan_airtable_program_filter_2026-11-25.md PF-3), the viewer's
     # access from the caller, exactly as the email filter uses the caller's
@@ -3605,6 +3628,7 @@ async def preview_airtable_component(
     user = current.info
 
     body_pat = (body.pat or "").strip()
+    _reject_encrypted_caller_token(body_pat)
     # Program filter settings come from the BODY here (the unsaved panel
     # state, plan_airtable_program_filter_2026-11-25.md PF-3), the viewer's
     # access from the caller, exactly as the email filter uses the caller's

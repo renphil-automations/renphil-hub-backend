@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import hashlib
+import inspect
 import json
 import logging
 import random
@@ -29,6 +30,7 @@ from fastapi import HTTPException, status as _http_status
 
 from app.config import Settings, get_settings
 from app.helpers import airtable_formulas as af
+from app.helpers import secret_box
 from app.helpers import airtable_ordering as ao
 from app.helpers import airtable_field_ids as fi
 from app.helpers.airtable_field_ids import FieldList
@@ -507,6 +509,61 @@ def _relabel_result(result: Any, id_read: Any) -> Any:
     return result.model_copy(update=update)
 
 
+class EncryptedTokenError(RuntimeError):
+    """An `enc:` value reached `AirtableService` as a token
+    (plan_airtable_pat_encryption_2026-12-08.md §4.4). A bug: some path read
+    the stored `pat` raw instead of through `_airtable_pat_view` /
+    `secret_box`. Raised instead of sending ciphertext to Airtable, which
+    would answer 401 and look like a revoked token. The message never holds
+    the value."""
+
+
+def _require_clear_token(api_key: Any) -> None:
+    if secret_box.is_encrypted(api_key):
+        raise EncryptedTokenError(
+            "An encrypted Airtable token reached AirtableService. Decrypt the stored "
+            "token first (_airtable_pat_view or secret_box.decrypt_secret)."
+        )
+
+
+def _clear_token_only(method: Any) -> Any:
+    """Tripwire on a public method that takes `api_key` (owner,
+    2026-12-08): checked before the method runs, so a cache hit that never
+    builds an `Api` is covered too. Keyword or positional."""
+    signature = inspect.signature(method)
+
+    def _check(args: tuple, kwargs: dict) -> None:
+        try:
+            bound = signature.bind_partial(*args, **kwargs)
+        except TypeError:
+            return  # the call itself raises its own TypeError
+        _require_clear_token(bound.arguments.get("api_key"))
+
+    if inspect.iscoroutinefunction(method):
+        @functools.wraps(method)
+        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            _check(args, kwargs)
+            return await method(*args, **kwargs)
+
+        return async_wrapper
+
+    @functools.wraps(method)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        _check(args, kwargs)
+        return method(*args, **kwargs)
+
+    return wrapper
+
+
+def _widget_api(api_key: str, **kwargs: Any) -> Api:
+    """The `Api` for a widget token: the ONLY place one is built (a test
+    holds every other `Api(` construction to `__init__`'s env key), so no
+    path can send ciphertext to Airtable."""
+    _require_clear_token(api_key)
+    token = (api_key or "").strip()
+    return Api(token, **kwargs)
+
+
 def _relabelled(method: Any) -> Any:
     """For a read by field ID (`id_read=` given): the response relabelled
     with current names once the method returns, so every computation inside
@@ -575,6 +632,7 @@ class AirtableService:
 
     _WIDGET_PAGE_SIZE = 100
 
+    @_clear_token_only
     @_relabelled
     async def fetch_widget_rows(
         self,
@@ -752,7 +810,7 @@ class AirtableService:
         # `table.all()` / `.iterate()` both swallow the response's `offset`,
         # so neither can hand back a next-page cursor. Drop to the raw
         # request, which returns `records` and `offset` together.
-        api = Api(api_key.strip(), retry_strategy=_WIDGET_RETRY_STRATEGY)
+        api = _widget_api(api_key, retry_strategy=_WIDGET_RETRY_STRATEGY)
         table = api.table(base_id, table_id)
 
         def _page(opts: dict[str, Any]) -> Any:
@@ -1032,7 +1090,7 @@ class AirtableService:
             if isinstance(cached, dict) and "missing" in cached:
                 return bool(cached["missing"])
         base_id, table_id, _view_id = self._parse_airtable_share_url(url)
-        api = Api(api_key.strip(), retry_strategy=_WIDGET_RETRY_STRATEGY)
+        api = _widget_api(api_key, retry_strategy=_WIDGET_RETRY_STRATEGY)
         table = api.table(base_id, table_id)
         result = await asyncio.to_thread(_probe_field_missing, api, table, column)
         if result is None:
@@ -1372,7 +1430,7 @@ class AirtableService:
             # while the filter is on (`program_cache_column`).
             fetch_fields = fetch_fields + [program_filter_column]
 
-        api = Api(api_key.strip(), retry_strategy=_WIDGET_RETRY_STRATEGY)
+        api = _widget_api(api_key, retry_strategy=_WIDGET_RETRY_STRATEGY)
         table = api.table(base_id, table_id)
 
         # Second, base-scoped lock (finding #6,
@@ -1485,6 +1543,7 @@ class AirtableService:
     # suppress row caching entirely.
     _SCHEMA_NEGATIVE_CACHE_SUFFIX = ":schema_negative"
 
+    @_clear_token_only
     async def fetch_table_field_hints(
         self, *, base_id: str, table_id: str, api_key: str
     ) -> dict[str, str]:
@@ -1565,6 +1624,7 @@ class AirtableService:
                 ttl_seconds=int(hold_seconds),
             )
 
+    @_clear_token_only
     async def field_list_held(self, *, base_id: str, table_id: str, api_key: str) -> bool:
         """Is this token held off this table's schema read (GF-2 G2.5: the
         hook's age check was refused, or the table was not in the base, within
@@ -1589,12 +1649,14 @@ class AirtableService:
     def _token_fingerprint(api_key: str | None) -> str | None:
         """A short one-way fingerprint of a token, only to tell "the same
         token" from "another token" in the schema negative marker. Never the
-        token itself."""
+        token itself. Refuses ciphertext (tripwire)."""
+        _require_clear_token(api_key)
         token = (api_key or "").strip()
         if not token:
             return None
         return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
 
+    @_clear_token_only
     async def fetch_table_field_hints_with_status(
         self, *, base_id: str, table_id: str, api_key: str
     ) -> tuple[dict[str, str], list[str], bool, list[str] | None]:
@@ -1638,6 +1700,7 @@ class AirtableService:
     # doesn't reach). Anything else is "couldn't check".
     _SCHEMA_DENIED_STATUSES = frozenset({401, 403, 404})
 
+    @_clear_token_only
     def check_schema_permission(self, *, url: str, api_key: str | None) -> bool | None:
         """Can `api_key` read the schema of the table in `url`? D10 of
         plan_airtable_program_filter_2026-11-25.md (§4.1): the config PUT
@@ -1661,7 +1724,7 @@ class AirtableService:
         except Exception:
             return None
         try:
-            api = Api(token, retry_strategy=_WIDGET_RETRY_STRATEGY)
+            api = _widget_api(token, retry_strategy=_WIDGET_RETRY_STRATEGY)
             api.base(base_id).schema().table(table_id)
         except HTTPError as exc:
             status_code = getattr(getattr(exc, "response", None), "status_code", None)
@@ -1740,6 +1803,7 @@ class AirtableService:
         ]
         return hints, field_names, True, program_fields
 
+    @_clear_token_only
     async def preview_schema(
         self, *, base_id: str, table_id: str, api_key: str
     ) -> tuple[tuple[dict[str, str], list[str], bool, list[str] | None], FieldList | None, str]:
@@ -1871,7 +1935,7 @@ class AirtableService:
             )
         )
         try:
-            api = Api(api_key.strip(), retry_strategy=_WIDGET_RETRY_STRATEGY)
+            api = _widget_api(api_key, retry_strategy=_WIDGET_RETRY_STRATEGY)
             if not siblings:
                 table_schema = await asyncio.to_thread(
                     lambda: api.base(base_id).schema().table(table_id)
@@ -1972,6 +2036,7 @@ class AirtableService:
             if also_lists is not None:
                 also_lists[other] = FieldList.from_schema_fields(fields, read_at=read_at)
 
+    @_clear_token_only
     async def field_list_needs_refresh(
         self, *, base_id: str, table_id: str, api_key: str, max_age_seconds: float
     ) -> bool:
@@ -2010,6 +2075,7 @@ class AirtableService:
             return None
         return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
+    @_clear_token_only
     async def get_field_list(
         self, *, base_id: str, table_id: str, api_key: str
     ) -> tuple[FieldList | None, str]:
@@ -2069,6 +2135,7 @@ class AirtableService:
         marker = await cache.get(f"{cache_key}{self._SCHEMA_NEGATIVE_CACHE_SUFFIX}")
         return marker is not None and not self._marker_is_a_refusal(marker)
 
+    @_clear_token_only
     async def read_field_list_for_sync(
         self,
         *,
@@ -2127,6 +2194,7 @@ class AirtableService:
             and bool(marker.get("token"))
         )
 
+    @_clear_token_only
     async def refresh_field_list(
         self,
         *,
@@ -2168,6 +2236,7 @@ class AirtableService:
             return None, status
         return FieldList.from_schema_fields(table_schema.fields, read_at=read_at), "ok"
 
+    @_clear_token_only
     async def refresh_field_list_unless_failed(
         self, *, base_id: str, table_id: str, api_key: str
     ) -> FieldList | None:
@@ -2570,6 +2639,7 @@ class AirtableService:
             fingerprint["fieldIds"] = True
         return fingerprint
 
+    @_clear_token_only
     @_relabelled
     async def fetch_widget_rows_cached(
         self,
@@ -2784,6 +2854,7 @@ class AirtableService:
             field_types=field_types,
         )
 
+    @_clear_token_only
     @_relabelled
     async def fetch_widget_index_rows(
         self,
@@ -2829,7 +2900,7 @@ class AirtableService:
             )
 
         fetch_fields = list(selected_columns) if selected_columns else None
-        api = Api(api_key.strip(), retry_strategy=_WIDGET_RETRY_STRATEGY)
+        api = _widget_api(api_key, retry_strategy=_WIDGET_RETRY_STRATEGY)
         table = api.table(base_id, table_id)
         rows, seen_fields, oversized = await self._walk_full_table(
             api=api,
@@ -2884,6 +2955,7 @@ class AirtableService:
         )
 
 
+    @_clear_token_only
     @_relabelled
     async def fetch_widget_full_rows_cached(
         self,
@@ -3282,6 +3354,7 @@ class AirtableService:
             return distinct
         return distinct + (1 if None in keys else 0)
 
+    @_clear_token_only
     async def fetch_widget_metric_cached(
         self,
         *,
@@ -3692,6 +3765,7 @@ class AirtableService:
             partial=partial,
         )
 
+    @_clear_token_only
     @_relabelled
     async def fetch_widget_chart_cached(
         self,
@@ -3842,6 +3916,7 @@ class AirtableService:
             count_ignore_empty=count_ignore_empty,
         )
 
+    @_clear_token_only
     @_relabelled
     async def fetch_widget_drilldown_cached(
         self,
@@ -4063,6 +4138,7 @@ class AirtableService:
             personalize_blocked=False,
         )
 
+    @_clear_token_only
     async def warm_widget_cache(
         self,
         *,
@@ -4317,6 +4393,7 @@ class AirtableService:
             written = written.replace(tzinfo=timezone.utc)
         return (datetime.now(timezone.utc) - written).total_seconds()
 
+    @_clear_token_only
     @_relabelled
     async def preview_widget_config(
         self,
@@ -4411,7 +4488,7 @@ class AirtableService:
         if id_read is not None:
             base_options["use_field_ids"] = True
 
-        api = Api(api_key.strip())
+        api = _widget_api(api_key)
         table = api.table(base_id, table_id)
 
         async def run(
@@ -4652,6 +4729,7 @@ class AirtableService:
             program_filter_unmatched_count=unmatched_count,
         )
 
+    @_clear_token_only
     @_relabelled
     async def preview_widget_chart(
         self,
@@ -4805,7 +4883,7 @@ class AirtableService:
         if id_read is not None:
             base_options["use_field_ids"] = True
 
-        api = Api(api_key.strip())
+        api = _widget_api(api_key)
         table = api.table(base_id, table_id)
 
         async def run(
@@ -4929,6 +5007,7 @@ class AirtableService:
             count_ignore_empty=count_ignore_empty,
         )
 
+    @_clear_token_only
     async def preview_from_url(
         self,
         url: str,
@@ -4956,7 +5035,7 @@ class AirtableService:
 
         base_id, table_id, view_id = self._parse_airtable_share_url(url)
 
-        api = Api(api_key.strip())
+        api = _widget_api(api_key)
         table = api.table(base_id, table_id)
         kwargs: dict[str, Any] = {"max_records": self._PREVIEW_MAX_RECORDS}
         if view_id:

@@ -33,6 +33,7 @@ Settings-backed API: `encrypt_secret`, `decrypt_secret`, `read_secret`
 
 Explicit-key API, for scripts that resolve the keys once (P3):
 `encrypt_with_keys`, `decrypt_with_keys` (raises `SecretUnreadable`),
+`read_with_keys` (P2: `read_secret` with explicit keys and no log),
 `key_id`, `stored_key_id`, `parse_keys`, `generate_throwaway_key`.
 
 Nothing here ever logs, returns in an error or puts in an exception message
@@ -89,6 +90,7 @@ __all__ = [
     "key_id",
     "parse_keys",
     "read_secret",
+    "read_with_keys",
     "reset_log_state",
     "stored_key_id",
 ]
@@ -228,6 +230,22 @@ def decrypt_with_keys(stored: str, keys: Sequence[str]) -> str:
     if kid in {key_id(k) for k in keys}:
         raise SecretUnreadable(REASON_CORRUPT, kid)
     raise SecretUnreadable(REASON_UNKNOWN_KEY, kid)
+
+
+def read_with_keys(
+    stored: str | None, keys: Sequence[str], *, allow_clear: bool
+) -> SecretRead:
+    """`read_secret` with explicit keys and flag, and NO log: for scripts
+    that resolve the settings once per run and report each row themselves.
+    Same three states and the same rules (§4.1); never raises."""
+    if not isinstance(stored, str) or not stored.strip():
+        return SecretRead(ABSENT, None)
+    if not stored.strip().startswith(ENCRYPTED_PREFIX):
+        return SecretRead(READABLE, stored) if allow_clear else SecretRead(UNREADABLE, None)
+    try:
+        return SecretRead(READABLE, decrypt_with_keys(stored, keys))
+    except SecretUnreadable:
+        return SecretRead(UNREADABLE, None)
 
 
 # ── settings-backed API ────────────────────────────────────────────────────

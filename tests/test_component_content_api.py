@@ -82,6 +82,13 @@ from app.db_v2.models.resource_grant import NODE_COLUMNS, ResourceGrantV2  # noq
 from app.db_v2.models.tab import TabV2  # noqa: E402
 from app.main import create_app  # noqa: E402
 from tests._real_admin import seed_real_admin  # noqa: E402
+
+# plan_airtable_pat_encryption_2026-12-08.md (P2): this module runs with an
+# encryption key; `TestAirtableProtectionNoKey` re-runs TestAirtableProtection with no key and the flag on
+# (today's behaviour, tokens in clear).
+from tests import _pat_keys as pat_keys  # noqa: E402
+
+setUpModule, tearDownModule = pat_keys.module_key_fixtures()
 from app.services.gridstack_service import (  # noqa: E402
     AIRTABLE_PROTECTED_DATA_FIELDS,
     RESTRICTED_WIDGET_TYPE,
@@ -748,6 +755,10 @@ class TestAirtableProtection(ComponentContentFixture):
         returned = r.json()["data"]["data"]
         self.assertNotIn("pat", returned)
         self.assertIs(returned["hasPat"], True)
+
+class TestAirtableProtectionNoKey(pat_keys.NoKeyMixin, TestAirtableProtection):
+    """TestAirtableProtection with no key and the flag on."""
+
 
 
 class TestWriteEnforcementIsNowLive(ComponentContentFixture):

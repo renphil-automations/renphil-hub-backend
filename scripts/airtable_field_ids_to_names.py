@@ -207,6 +207,13 @@ def _stored_lines(content: dict[str, Any]) -> tuple[bool, list[str]]:
     return bool(reverted or unknown), lines
 
 
+def _stored_token(content: dict[str, Any]) -> str:
+    """The stored `pat` as stored (clear or ciphertext), stripped. Only for
+    "did it change" comparisons; never sent to Airtable, never printed."""
+    pat = content.get("pat")
+    return pat.strip() if isinstance(pat, str) else ""
+
+
 def _write(db: Any, widget: Widget, names: _Names) -> tuple[str, list[str]]:
     """One widget, written: the same conditional write as `sync_field_ids`
     (applies only if the row is still what was read), one retry."""
@@ -218,11 +225,14 @@ def _write(db: Any, widget: Widget, names: _Names) -> tuple[str, list[str]]:
         content = row.content if row is not None else None
         if not isinstance(content, dict):
             return FAILED, ["  the stored data is not readable"]
-        pat = content.get("pat")
+        # The STORED values, raw with raw (either may be ciphertext,
+        # plan_airtable_pat_encryption_2026-12-08.md §4.6): the bytes change
+        # exactly when the token does, since a token is encrypted only when
+        # it changes. Never the decrypted `widget.token` against a raw value.
         if (
             airtable_table_of(content.get("sourceUrl"))
             != airtable_table_of(widget.content.get("sourceUrl"))
-            or (pat.strip() if isinstance(pat, str) else "") != widget.token
+            or _stored_token(content) != _stored_token(widget.content)
         ):
             # The names were checked against another table or token.
             return LOCKED, ["  its table or token changed while the script ran: not written, run again"]

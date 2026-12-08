@@ -199,6 +199,8 @@ async def _one(
     if table is None:
         return FAILED, ["  no Airtable table in its source URL"]
     if not widget.token:
+        if widget.token_unreadable:
+            return FAILED, ["  the saved token can't be read here (encrypted with a key not configured)"]
         return FAILED, ["  no token saved"]
     if is_edit_locked(db, ("component", widget.id)):
         return LOCKED, ["  an editor holds the edit lock: left for the cache refresh hook"]

@@ -95,6 +95,13 @@ from app.services.gridstack_service import (  # noqa: E402
 )
 from app.services.nav_tab_service import create_nav_tab_v2, get_nav_tab_by_document_id  # noqa: E402
 
+# plan_airtable_pat_encryption_2026-12-08.md (P2): this module runs with an
+# encryption key; `AirtableCacheHttpNoKeyTests` re-runs AirtableCacheHttpTests with no key and the flag on
+# (today's behaviour, tokens in clear).
+from tests import _pat_keys as pat_keys  # noqa: E402
+
+setUpModule, tearDownModule = pat_keys.module_key_fixtures()
+
 FAKE_URL = "https://airtable.com/appFAKE00000000AA/tblFAKE00000000BB/viwFAKE00000000CC"
 
 
@@ -2196,6 +2203,10 @@ class AirtableCacheHttpTests(_AirtableCacheFixture):
             any("rows" in v for v in fake_cache.store.values() if isinstance(v, dict)),
             "oversized must never be cached as real data",
         )
+
+class AirtableCacheHttpNoKeyTests(pat_keys.NoKeyMixin, AirtableCacheHttpTests):
+    """AirtableCacheHttpTests with no key and the flag on."""
+
 
 
 class PerWidgetRefreshTests(_AirtableCacheFixture):

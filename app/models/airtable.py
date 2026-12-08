@@ -650,6 +650,15 @@ class AirtableComponentConfigResponse(BaseModel):
             "when no PAT is stored."
         ),
     )
+    patUnreadable: bool = Field(
+        default=False,
+        description=(
+            "True when a token is stored (hasPat) but the server can't read it, "
+            "e.g. it was encrypted with a key this server doesn't have "
+            "(plan_airtable_pat_encryption_2026-12-08.md D8). patHint is then "
+            "null and the widget reads as having no token until it is entered again."
+        ),
+    )
     patUpdatedAt: str | None = Field(
         default=None,
         description="ISO-8601 timestamp of the last PAT change, if any.",

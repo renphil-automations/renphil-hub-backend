@@ -38,6 +38,7 @@ from app.db_v2.models.tab import TabV2  # noqa: F401  (FK resolution)
 from app.db_v2.models.gridstack import GridstackV2  # noqa: F401
 from app.db_v2.models.component import ComponentV2
 from app.db_v2.models.page_content import PageContentV2  # noqa: F401
+from app.helpers import secret_box
 from app.helpers.airtable_field_ids import FieldList
 from app.services.gridstack_service import (
     AIRTABLE_LIKE_WIDGET_TYPES,
@@ -170,30 +171,42 @@ class Widget:
     # No `page_content_id`: the data is still in `props`. `sync_field_ids`
     # can't write these (outcome `failed`); the scripts report them.
     legacy: bool
-    # The stored data as read, secrets included: never printed.
+    # The stored data as read, secrets included: never printed. Its `pat`
+    # may be ciphertext (plan_airtable_pat_encryption_2026-12-08.md): use
+    # `token`, never `content["pat"]`, for the token.
     content: dict[str, Any]
-
-    @property
-    def token(self) -> str:
-        pat = self.content.get("pat")
-        return pat.strip() if isinstance(pat, str) else ""
+    # The token in clear (decrypted by `load_widgets`), "" when none is
+    # stored or it can't be read. Never printed.
+    token: str = ""
+    # A token is stored but can't be read (another environment's key, no
+    # key, corrupt): reported instead of "no token saved".
+    token_unreadable: bool = False
 
 
 def load_widgets(db: Any, link: str | None = None) -> list[Widget]:
-    """Every Airtable widget (or only `link`), oldest first."""
+    """Every Airtable widget (or only `link`), oldest first, with its token
+    decrypted. The keys are resolved ONCE for the run (`get_settings()` is
+    not cached), not per row; nothing is logged per row."""
+    settings = get_settings()
+    keys = settings.airtable_pat_encryption_keys
+    allow_clear = settings.AIRTABLE_PAT_ALLOW_CLEAR
     query = db.query(ComponentV2).filter(ComponentV2.type.in_(AIRTABLE_LIKE_WIDGET_TYPES))
     if link is not None:
         query = query.filter(ComponentV2.link == link.strip())
     out: list[Widget] = []
     for component in query.order_by(ComponentV2.id.asc()).all():
         raw = _raw_component_data(db, component)
+        content = dict(raw) if isinstance(raw, dict) else {}
+        read = secret_box.read_with_keys(content.get("pat"), keys, allow_clear=allow_clear)
         out.append(
             Widget(
                 id=component.id,
                 link=component.link or "",
                 type=component.type,
                 legacy=component.page_content_id is None,
-                content=dict(raw) if isinstance(raw, dict) else {},
+                content=content,
+                token=read.value.strip() if read.value else "",
+                token_unreadable=read.status == secret_box.UNREADABLE,
             )
         )
     return out

@@ -622,5 +622,39 @@ class ExplicitKeyTests(_Base):
         self.assertEqual(sb.stored_key_id(sb.encrypt_with_keys(TOKEN, [k])), sb.key_id(k))
 
 
+class ReadWithKeysTests(_Base):
+    """P2: `read_with_keys`, the scripts' one-call read with explicit keys
+    and flag, never a settings read, never a log line (the scripts report)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = mock.patch.object(sb, "get_settings", side_effect=AssertionError("settings read"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_states_without_settings_or_logs(self) -> None:
+        k1, k2 = self.key(), self.key()
+        stored = sb.encrypt_with_keys(TOKEN, [k1])
+        self.remember(stored)
+        cases = [
+            (None, [k1], True, sb.SecretRead(sb.ABSENT, None)),
+            ("  ", [k1], False, sb.SecretRead(sb.ABSENT, None)),
+            (TOKEN, [], True, sb.SecretRead(sb.READABLE, TOKEN)),
+            (TOKEN, [k1], False, sb.SecretRead(sb.UNREADABLE, None)),
+            (stored, [k2, k1], False, sb.SecretRead(sb.READABLE, TOKEN)),
+            (stored, [k2], True, sb.SecretRead(sb.UNREADABLE, None)),
+            (stored, [], True, sb.SecretRead(sb.UNREADABLE, None)),
+            ("enc:v1:", [k1], True, sb.SecretRead(sb.UNREADABLE, None)),
+            (stored[:-6], [k1], True, sb.SecretRead(sb.UNREADABLE, None)),
+        ]
+        logger = logging.getLogger(LOGGER_NAME)
+        with mock.patch.object(logger, "error") as error, mock.patch.object(logger, "warning") as warning:
+            for value, keys, allow_clear, expected in cases:
+                with self.subTest(value=(value or "")[:10], allow_clear=allow_clear):
+                    self.assertEqual(sb.read_with_keys(value, keys, allow_clear=allow_clear), expected)
+        error.assert_not_called()
+        warning.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
