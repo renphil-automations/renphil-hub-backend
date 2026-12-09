@@ -4,6 +4,7 @@ import logging
 import os
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
@@ -1391,6 +1392,64 @@ class ThreadReadViewAsTests(_ThreadsFixture):
         response = self.client.get(f"/data/threads/{self.thread.id}/comments", params={"view_as": "bogus"})
         self.assertEqual(response.status_code, 400, response.text)
         self.assertEqual(response.json()["detail"]["code"], "view_as_invalid_pairs")
+
+    # -- voters (plan_thread_reactions_list_and_card_body_2026-12-05.md L1) --
+
+    def _voters(self, path, params, status=200):
+        """The voters routes are `@rate_limited("voters")`: patch the
+        limiter so no test here reaches a real Upstash counter."""
+        allow = mock.AsyncMock(return_value=None)
+        limiter = mock.Mock(check=allow, consume=mock.AsyncMock(return_value=None))
+        with mock.patch("app.helpers.rate_limit.get_rate_limit_service", return_value=limiter):
+            response = self.client.get(path, params=params)
+        self.assertEqual(response.status_code, status, response.text)
+        return response.json()
+
+    def _voter_paths(self, thread):
+        comment = self.db.query(ThreadCommentV2).filter(ThreadCommentV2.thread_id == thread.id).first()
+        paths = [f"/data/threads/{thread.id}/voters"]
+        if comment is not None:
+            paths.append(f"/data/threads/comments/{comment.id}/voters")
+        return paths
+
+    def test_voters_follow_the_pairs_and_echo_view_as(self) -> None:
+        thread_path, comment_path = self._voter_paths(self.thread)
+        params = {"view_as": "member:progA", "view_as_from": "dave@renphil.org"}
+        likes = self._voters(thread_path, {**params, "value": 1})
+        self.assertEqual([i["email"] for i in likes["items"]], ["dave@renphil.org"])
+        self.assertEqual((likes["view_as"], likes["view_as_from"]), (True, "dave@renphil.org"))
+        dislikes = self._voters(comment_path, {**params, "value": -1})
+        self.assertEqual([i["email"] for i in dislikes["items"]], ["dave@renphil.org"])
+        plain = self._voters(thread_path, {"value": -1})
+        self.assertEqual([i["email"] for i in plain["items"]], ["alice@renphil.org"])
+        self.assertEqual((plain["view_as"], plain["view_as_from"]), (False, None))
+
+    def test_voters_refused_for_pairs_without_the_grant(self) -> None:
+        self.db.add(
+            ThreadVoteV2(
+                thread_id=self.private_thread.id, voter_email="someone@renphil.org", value=1,
+                created_at=NOW, updated_at=NOW,
+            )
+        )
+        self.db.commit()
+        params = {"view_as": "member:progA", "view_as_from": "dave@renphil.org"}
+        # P is shared directly with Dave only: closed to the caller, with or without pairs.
+        (private_path,) = self._voter_paths(self.private_thread)
+        self._voters(private_path, {"value": 1}, status=403)
+        self._voters(private_path, {**params, "value": 1}, status=403)
+        for path in self._voter_paths(self.thread):
+            with self.subTest(path=path):
+                body = self._voters(
+                    path, {"view_as": "public:hub", "view_as_from": "frank@renphil.org", "value": 1}, status=403
+                )
+                self.assertNotIn("dave@renphil.org", str(body))
+
+    def test_voters_refused_under_anonymous_with_or_without_pairs(self) -> None:
+        for path in self._voter_paths(self.thread):
+            for params in ({"anonymous": "true"}, {"view_as": "member:progA", "anonymous": "true"}):
+                with self.subTest(path=path, params=params):
+                    body = self._voters(path, {**params, "value": 1}, status=403)
+                    self.assertNotIn("renphil.org", str(body))
 
 
 class AnonymousViewAsTests(_ViewAsAssignments):

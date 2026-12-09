@@ -257,6 +257,14 @@ async def get_current_hub_user(
     Normalizes emails with `.strip().lower()`, the same rule every other
     email comparison in this codebase applies.
     """
+    return get_current_hub_user_sync(user, db)
+
+
+def get_current_hub_user_sync(user: UserInfo, db: Session) -> CurrentHubUser:
+    """The body of `get_current_hub_user` above as a plain function (same
+    logic, same exceptions), so a route can run it inside its own
+    `asyncio.to_thread` call: the thread voters routes,
+    `routers/threads.py`'s `_list_voters_sync`."""
     email = (user.email or "").strip().lower()
 
     try:
@@ -505,6 +513,12 @@ async def get_viewer_access(
     against, the same reason ``require_hub_admin`` was widened to it in the
     hub-admin-resolver session.
     """
+    return get_viewer_access_sync(current, db)
+
+
+def get_viewer_access_sync(current: CurrentHubUser, db: Session) -> ViewerAccess:
+    """The body of `get_viewer_access` above as a plain function (same
+    logic), for `get_view_as_access_sync` below."""
     closures = RbacClosures(db)
     admin = is_hub_admin(db, current, closures=closures)
     return resolve_viewer_access(db, current.hub_user_id, is_admin=admin, closures=closures)
@@ -622,6 +636,19 @@ async def get_view_as_selection(
     tree use ``get_view_as_access`` below; endpoints that only need the
     adopted pairs (the assignment endpoints) depend on this directly.
     """
+    return get_view_as_selection_sync(view_as, view_as_from, anonymous, current, db)
+
+
+def get_view_as_selection_sync(
+    view_as: list[str] | None,
+    view_as_from: str | None,
+    anonymous: bool,
+    current: CurrentHubUser,
+    db: Session,
+) -> view_as_service.ViewAsSelection | None:
+    """The body of `get_view_as_selection` above as a plain function (same
+    logic, same logging, same 400/403), for `resolve_view_as_access_sync`
+    below."""
     values = view_as_service.normalize_pair_values(view_as)
     from_email = view_as_service.normalize_email(view_as_from)
     if not values:
@@ -647,9 +674,21 @@ async def get_view_as_access(
     Content shared DIRECTLY with a person counts only for the caller, and
     only without ``anonymous`` — with or without View As pairs. A Hub Admin
     keeps full access under ``anonymous`` (direct shares add nothing to it)."""
+    return get_view_as_access_sync(selection, anonymous, current, db)
+
+
+def get_view_as_access_sync(
+    selection: view_as_service.ViewAsSelection | None,
+    anonymous: bool,
+    current: CurrentHubUser,
+    db: Session,
+) -> ViewAsAccess:
+    """The body of `get_view_as_access` above as a plain function (same
+    logic). The one line that awaited `get_viewer_access` now calls its
+    body, `get_viewer_access_sync`, directly."""
     if selection is None:
         if not anonymous:
-            return ViewAsAccess(access=await get_viewer_access(current=current, db=db), view_as=False)
+            return ViewAsAccess(access=get_viewer_access_sync(current, db), view_as=False)
         closures = RbacClosures(db)
         if is_hub_admin(db, current, closures=closures):
             access = resolve_viewer_access(db, current.hub_user_id, is_admin=True, closures=closures)
@@ -660,6 +699,54 @@ async def get_view_as_access(
     direct_grants_user_id = None if anonymous else current.hub_user_id
     access = view_as_service.resolve_view_as_access(db, selection.targets, user_id=direct_grants_user_id)
     return ViewAsAccess(access=access, view_as=True, view_as_from=selection.view_as_from)
+
+
+# ── View As off the event loop (thread voters routes only) ──────────────
+#
+# The dependencies above are `async def` running synchronous queries, so
+# FastAPI runs them on the event loop. A route that must not stall the loop
+# takes the raw View As parameters from `get_view_as_query` (no IO) and calls
+# `resolve_view_as_access_sync` inside its own `asyncio.to_thread`. Every
+# other route keeps the dependencies above, unchanged.
+
+
+@dataclass
+class ViewAsQuery:
+    """The raw View As query parameters, unverified."""
+
+    view_as: list[str] | None
+    view_as_from: str | None
+
+
+async def get_view_as_query(
+    view_as: list[str] | None = Query(
+        default=None,
+        description=(
+            "View As: a `role_key:scope_key` pair (`roles.key`:`scopes.key`) to adopt. "
+            "Repeat the parameter to adopt several pairs, e.g. "
+            "`?view_as=program_lead:program_a&view_as=program_member:program_b`."
+        ),
+    ),
+    view_as_from: str | None = Query(default=None, description=VIEW_AS_FROM_DESCRIPTION),
+) -> ViewAsQuery:
+    """The same two query parameters as `get_view_as_selection` (names,
+    types, defaults, descriptions), read without any verification or IO."""
+    return ViewAsQuery(view_as=view_as, view_as_from=view_as_from)
+
+
+def resolve_view_as_access_sync(
+    user: UserInfo,
+    db: Session,
+    query: ViewAsQuery,
+    anonymous: bool,
+) -> ViewAsAccess:
+    """What `Depends(get_view_as_access)` resolves, as one plain call: the
+    dependency chain's own order (`get_current_hub_user`, then
+    `get_view_as_selection`, then `get_view_as_access`), through the same
+    bodies, so the same exceptions in the same order."""
+    current = get_current_hub_user_sync(user, db)
+    selection = get_view_as_selection_sync(query.view_as, query.view_as_from, anonymous, current, db)
+    return get_view_as_access_sync(selection, anonymous, current, db)
 
 
 # ── Lock propagation (plan_lock_propagation_2026-09-08.md §4.3) ──────────
