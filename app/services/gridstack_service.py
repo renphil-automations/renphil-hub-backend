@@ -1673,8 +1673,8 @@ def update_airtable_component_config(
                 # the one signal that makes a write-only PAT auditable.
                 #
                 # Compared with the DECRYPTED stored token, and encrypted
-                # only here, on a change: Fernet output differs on every
-                # call, so re-encrypting an unchanged token would change the
+                # only here, on a change: the ciphertext differs on every
+                # call (a random nonce), so re-encrypting an unchanged token would change the
                 # stored bytes and with them the persistence signature
                 # (an Agent re-index on every save).
                 if new_pat != stored_clear:

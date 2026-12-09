@@ -6,7 +6,8 @@ through the config endpoint is stored as `enc:v1:<kid>:...` and every read
 path has to decrypt. One class per module also runs with no key and the flag
 on (`NoKeyMixin`): today's behaviour, tokens stored in clear.
 
-Keys come from `Fernet.generate_key()` in this process. Never print one,
+Keys come from `secret_box.generate_throwaway_key()` (32 random bytes,
+AES-256) in this process. Never print one,
 never write one to a file. States are forced through the environment
 (`mock.patch.dict(os.environ, ...)`), which wins over the developer `.env`:
 `""` means "no key", `"true"` / `"false"` the flag.
@@ -19,18 +20,16 @@ import unittest
 from typing import Any
 from unittest import mock
 
-from cryptography.fernet import Fernet
-
 from app.helpers import secret_box
 
 KEYS_VAR = "AIRTABLE_PAT_ENCRYPTION_KEYS"
 FLAG_VAR = "AIRTABLE_PAT_ALLOW_CLEAR"
 
 #: The key of this test process. Never print it.
-TEST_KEY = Fernet.generate_key().decode("ascii")
+TEST_KEY = secret_box.generate_throwaway_key()
 #: A second key, for "wrong key" cases: values encrypted with it can't be
 #: read while only TEST_KEY is configured.
-OTHER_KEY = Fernet.generate_key().decode("ascii")
+OTHER_KEY = secret_box.generate_throwaway_key()
 
 
 def key_env(keys: str = TEST_KEY, allow_clear: bool = True) -> dict[str, str]:
@@ -132,7 +131,7 @@ def secrets_of(*values: str) -> list[str]:
             out.append(secret)
             out += [secret[i:i + 8] for i in range(0, max(len(secret) - 7, 1), 4)]
         elif value.startswith("enc:"):
-            # The Fernet token, and slices of it.
+            # The ciphertext, and slices of it.
             token = value.rsplit(":", 1)[-1]
             out += [token[i:i + 16] for i in range(0, max(len(token) - 15, 1), 8)]
     return [s for s in out if s]
