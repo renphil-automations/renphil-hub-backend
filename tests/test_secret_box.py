@@ -5,7 +5,8 @@ Every cell of the plan's §4.1 behaviour table, the stored format (D6, D9),
 the "unreadable" rule (D4), key rotation (D2), the settings validation and
 the "never log a secret" rule each have a test here.
 
-Keys are made with `Fernet.generate_key()` inside the tests and never
+Keys are made with `secret_box.generate_throwaway_key()` (AES-256) inside
+the tests and never
 printed. The helper reads the settings at call time, so each test forces
 the state it needs through `os.environ` (environment variables win over the
 developer's `.env`): `""` for "no key", `"true"` / `"false"` for the flag.
@@ -18,7 +19,6 @@ import os
 import unittest
 from unittest import mock
 
-from cryptography.fernet import Fernet
 from pydantic import ValidationError
 
 os.environ.setdefault(
@@ -32,7 +32,7 @@ os.environ.setdefault(
 os.environ.setdefault("JWT_SECRET_KEY", "test-secret-key-for-secret-box-tests-only")
 os.environ.setdefault("JWT_ALGORITHM", "HS256")
 
-from app.config import Settings, parse_fernet_key_list  # noqa: E402
+from app.config import Settings, decode_encryption_key, parse_encryption_key_list  # noqa: E402
 from app.helpers import secret_box as sb  # noqa: E402
 
 LOGGER_NAME = "app.helpers.secret_box"
@@ -45,7 +45,7 @@ OTHER_TOKEN = "patTESTID0002.othersecret9876543210fedcba"
 
 
 def _new_key() -> str:
-    return Fernet.generate_key().decode("ascii")
+    return sb.generate_throwaway_key()
 
 
 def _env(keys: str | None, allow_clear: bool | None = True) -> mock._patch:
@@ -223,7 +223,7 @@ class BehaviourTableTests(_Base):
         with _env(k, allow_clear=allow_clear):
             stored = self.encrypt()
             head, token = stored.rsplit(":", 1)
-            # Flip a character in the middle of the Fernet token.
+            # Flip a character in the middle of the ciphertext.
             mid = len(token) // 2
             flipped = token[:mid] + ("A" if token[mid] != "A" else "B") + token[mid + 1 :]
             damaged = f"{head}:{flipped}"
@@ -308,7 +308,7 @@ class MalformedTests(_Base):
 
     def test_unknown_version(self) -> None:
         k = self.key()
-        token = Fernet(k.encode()).encrypt(TOKEN.encode()).decode()
+        token = sb.encrypt_with_keys(TOKEN, [k]).rsplit(":", 1)[-1]
         self.remember(token)
         msgs = self._check_unreadable(f"enc:v2:{sb.key_id(k)}:{token}")
         self.assertIn("unsupported", msgs[0])
@@ -354,13 +354,19 @@ class KidTests(_Base):
         self.assertIsNone(sb.stored_key_id("enc:v2:abcd1234:x"))
         self.assertIsNone(sb.stored_key_id("enc:v1:NOTHEX!!:x"))
 
-    def test_decryption_does_not_depend_on_kid(self) -> None:
-        k = self.key()
+    def test_every_key_is_tried_but_the_kid_is_bound(self) -> None:
+        # Every configured key is tried, in any order (rotation); the kid is
+        # not used to pick one. But the prefix is the AES-GCM associated
+        # data (owner, 2026-12-09): a relabelled value is unreadable.
+        k, other = self.key(), self.key()
         with _env(k):
             stored = self.encrypt()
+        with _env(f"{other},{k}"):
+            self.assertEqual(sb.decrypt_secret(stored, context="c"), TOKEN)
             relabelled = "enc:v1:00000000:" + stored.rsplit(":", 1)[-1]
             self.remember(relabelled)
-            self.assertEqual(sb.decrypt_secret(relabelled, context="c"), TOKEN)
+            with self.assertLogs(LOGGER_NAME, level="ERROR"):
+                self.assertIsNone(sb.decrypt_secret(relabelled, context="c2"))
 
     def test_unknown_kid_log_names_the_kid(self) -> None:
         old, new = self.key(), self.key()
@@ -407,14 +413,14 @@ class RotationTests(_Base):
 class KeyParsingTests(_Base):
     def test_parse(self) -> None:
         a, b = self.key(), self.key()
-        self.assertEqual(parse_fernet_key_list(f" {a} , {b} "), [a, b])
-        self.assertEqual(parse_fernet_key_list(f"{a},{b},"), [a, b])
-        self.assertEqual(parse_fernet_key_list(f",{a},,{b}, ,"), [a, b])
-        self.assertEqual(parse_fernet_key_list(""), [])
-        self.assertEqual(parse_fernet_key_list("   "), [])
-        self.assertEqual(parse_fernet_key_list(" , ,"), [])
-        self.assertEqual(parse_fernet_key_list(None), [])
-        self.assertIs(sb.parse_keys, parse_fernet_key_list)
+        self.assertEqual(parse_encryption_key_list(f" {a} , {b} "), [a, b])
+        self.assertEqual(parse_encryption_key_list(f"{a},{b},"), [a, b])
+        self.assertEqual(parse_encryption_key_list(f",{a},,{b}, ,"), [a, b])
+        self.assertEqual(parse_encryption_key_list(""), [])
+        self.assertEqual(parse_encryption_key_list("   "), [])
+        self.assertEqual(parse_encryption_key_list(" , ,"), [])
+        self.assertEqual(parse_encryption_key_list(None), [])
+        self.assertIs(sb.parse_keys, parse_encryption_key_list)
 
     def test_settings_property_and_round_trip_with_spaces(self) -> None:
         a, b = self.key(), self.key()
@@ -654,6 +660,102 @@ class ReadWithKeysTests(_Base):
                     self.assertEqual(sb.read_with_keys(value, keys, allow_clear=allow_clear), expected)
         error.assert_not_called()
         warning.assert_not_called()
+
+
+# ── the cipher: AES-256-GCM (D2, owner 2026-12-09) ─────────────────────────
+
+
+class AesGcmTests(_Base):
+    """The stored value is AES-256-GCM: url-safe base64 of nonce (12) ||
+    ciphertext || tag (16), the `enc:v1:<kid>:` prefix as associated data.
+    Checked against `cryptography`'s AESGCM directly, not through the
+    helper, so a change of algorithm, key size, layout or associated data
+    fails here."""
+
+    def _blob(self, stored: str) -> bytes:
+        import base64
+
+        token = stored.rsplit(":", 1)[-1]
+        return base64.urlsafe_b64decode(token)
+
+    def test_the_value_is_aes_256_gcm_with_the_prefix_as_associated_data(self) -> None:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        k = self.key()
+        stored = sb.encrypt_with_keys(TOKEN, [k])
+        self.remember(stored, stored.rsplit(":", 1)[-1])
+        blob = self._blob(stored)
+        self.assertEqual(len(blob), 12 + len(TOKEN.encode()) + 16)
+        key_bytes = decode_encryption_key(k)
+        self.assertEqual(len(key_bytes), 32, "AES-256")
+        prefix = f"enc:v1:{sb.key_id(k)}:"
+        self.assertTrue(stored.startswith(prefix))
+        clear = AESGCM(key_bytes).decrypt(blob[:12], blob[12:], prefix.encode("ascii"))
+        self.assertEqual(clear.decode(), TOKEN)
+
+    def test_a_value_moved_under_another_kid_is_unreadable(self) -> None:
+        k1, k2 = self.key(), self.key()
+        stored = sb.encrypt_with_keys(TOKEN, [k1])
+        moved = stored.replace(f":{sb.key_id(k1)}:", f":{sb.key_id(k2)}:", 1)
+        self.remember(stored, moved)
+        # Both keys configured: only the associated data can refuse it.
+        with self.assertRaises(sb.SecretUnreadable) as ctx:
+            sb.decrypt_with_keys(moved, [k1, k2])
+        self.assertEqual(ctx.exception.reason, sb.REASON_CORRUPT)
+        self.assertEqual(sb.decrypt_with_keys(stored, [k2, k1]), TOKEN)
+
+    def test_every_value_gets_a_fresh_nonce(self) -> None:
+        k = self.key()
+        nonces = {self._blob(sb.encrypt_with_keys(TOKEN, [k]))[:12] for _ in range(20)}
+        self.assertEqual(len(nonces), 20)
+
+    def test_a_fernet_value_is_unreadable(self) -> None:
+        # The format used before 2026-12-09 (never stored on a real DB):
+        # under the same prefix it fails like any damaged value.
+        from cryptography.fernet import Fernet
+
+        k = self.key()
+        fernet = Fernet(k.encode()).encrypt(TOKEN.encode()).decode()
+        stored = f"enc:v1:{sb.key_id(k)}:{fernet}"
+        self.remember(fernet, stored)
+        with self.assertRaises(sb.SecretUnreadable) as ctx:
+            sb.decrypt_with_keys(stored, [k])
+        self.assertEqual(ctx.exception.reason, sb.REASON_CORRUPT)
+
+    def test_short_or_non_base64_values_are_corrupt_not_errors(self) -> None:
+        k = self.key()
+        kid = sb.key_id(k)
+        for token in ("QUJD", "!!!!", "a", "A" * 40):
+            with self.subTest(token=token[:6]):
+                with self.assertRaises(sb.SecretUnreadable) as ctx:
+                    sb.decrypt_with_keys(f"enc:v1:{kid}:{token}", [k])
+                self.assertEqual(ctx.exception.reason, sb.REASON_CORRUPT)
+
+    def test_key_format(self) -> None:
+        import base64
+
+        k = sb.generate_throwaway_key()
+        self.remember(k)
+        self.assertEqual(len(k), 44)
+        self.assertTrue(k.endswith("="))
+        self.assertEqual(len(decode_encryption_key(f"  {k} ")), 32)
+        bad_keys = {
+            "AES-128 size": base64.urlsafe_b64encode(b"k" * 16).decode(),
+            "AES-192 size": base64.urlsafe_b64encode(b"k" * 24).decode(),
+            "no padding": k[:-1],
+            "standard alphabet": base64.b64encode(b"\xfb" * 32).decode(),
+            "33 bytes": base64.urlsafe_b64encode(b"k" * 33).decode(),
+        }
+        for name, bad in bad_keys.items():
+            with self.subTest(name):
+                self.remember(bad)
+                with self.assertRaises(ValueError) as ctx:
+                    decode_encryption_key(bad)
+                self.assertNotIn(bad, str(ctx.exception))
+                with _env(bad), self.assertRaises(ValidationError) as settings_ctx:
+                    Settings()
+                self.assertNotIn(bad, str(settings_ctx.exception))
+                self.assertIn("AES-256", str(settings_ctx.exception))
 
 
 if __name__ == "__main__":

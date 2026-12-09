@@ -1,22 +1,32 @@
 """Encrypt Airtable widget tokens at rest (plan_airtable_pat_encryption_2026-12-08.md).
 
 A stored token is either clear text (widgets saved before encryption, or
-saved while no key is configured) or `enc:v1:<kid>:<fernet token>` (D6, D9).
+saved while no key is configured) or `enc:v1:<kid>:<ciphertext>` (D6, D9).
 The two are told apart by the `enc:` prefix alone, never by guessing: any
 value starting with `enc:` is ciphertext, and one this module can't parse is
 unreadable, never clear text.
 
+Cipher (D2, changed by the owner 2026-12-09 from Fernet, before any real
+value was encrypted): **AES-256-GCM** (`cryptography`'s `AESGCM`).
+`<ciphertext>` is url-safe base64 of `nonce (12 random bytes) || encrypted
+token || GCM tag (16 bytes)`. The value's prefix `enc:v1:<kid>:` is the
+associated data: a value moved under another `kid` (or another version)
+fails authentication, like any other tampering. A fresh nonce per call, so
+the same token never encrypts to the same value twice.
+
+* A key is 32 random bytes, written as 44 characters of url-safe base64
+  (`generate_throwaway_key()`; the same format `Fernet.generate_key()` makes).
 * `kid` is the first 8 hex characters of the sha256 of the key that
   encrypted the value. It is a label for logs and reports (`--verify`'s
   per-key counts); decryption never depends on it: every configured key is
-  tried (`MultiFernet`, D2).
+  tried (D2, rotation).
 * "Unreadable" (D4) means: the caller gets `None`, an error is logged once
   per context per process, nothing raises.
 
 Settings (`app/config.py`): `AIRTABLE_PAT_ENCRYPTION_KEYS` (comma-separated
-Fernet keys, the first encrypts, all decrypt) and `AIRTABLE_PAT_ALLOW_CLEAR`
+keys, the first encrypts, all decrypt) and `AIRTABLE_PAT_ALLOW_CLEAR`
 (D5). They are read at call time through `get_settings()`, never at import,
-and no key or `MultiFernet` is cached here.
+and no key is cached here.
 
 Behaviour (§4.1):
 
@@ -42,23 +52,31 @@ a token, a ciphertext or a key.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import logging
+import os
 import re
 import threading
 from collections.abc import Sequence
 from typing import Literal, NamedTuple
 
-from cryptography.fernet import Fernet, InvalidToken, MultiFernet
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from app.config import get_settings
-from app.config import parse_fernet_key_list as parse_keys
+from app.config import decode_encryption_key, get_settings
+from app.config import parse_encryption_key_list as parse_keys
 
 logger = logging.getLogger(__name__)
 
 ENCRYPTED_PREFIX = "enc:"
 FORMAT_VERSION = "v1"
 _KID_RE = re.compile(r"^[0-9a-f]{8}$")
+
+# AES-256-GCM layout of the part after the prefix (url-safe base64).
+NONCE_BYTES = 12
+TAG_BYTES = 16
 
 # `read_secret` states.
 ABSENT: Literal["absent"] = "absent"
@@ -161,10 +179,10 @@ def is_encrypted(stored: str | None) -> bool:
 
 
 def _parse(stored: str) -> tuple[str, str]:
-    """`(kid, fernet token)` of an `enc:` value, or `SecretUnreadable`."""
+    """`(kid, ciphertext)` of an `enc:` value, or `SecretUnreadable`."""
     parts = stored.split(":")
-    # enc, version, kid, token. A Fernet token is url-safe base64 and never
-    # contains ':'.
+    # enc, version, kid, ciphertext. The ciphertext is url-safe base64 and
+    # never contains ':'.
     if len(parts) < 2 or not parts[1]:
         raise SecretUnreadable(REASON_MALFORMED)
     if parts[1] != FORMAT_VERSION:
@@ -187,24 +205,54 @@ def stored_key_id(stored: str | None) -> str | None:
 
 
 def generate_throwaway_key() -> str:
-    """A fresh Fernet key, e.g. for a migration dry run. Never print it."""
-    return Fernet.generate_key().decode("ascii")
+    """A fresh AES-256 key (32 random bytes, url-safe base64), e.g. for a
+    migration dry run. Never print it."""
+    return base64.urlsafe_b64encode(os.urandom(32)).decode("ascii")
 
 
 # ── explicit-key API ───────────────────────────────────────────────────────
 
 
-def _multi(keys: Sequence[str]) -> MultiFernet:
-    return MultiFernet([Fernet(k.strip().encode("utf-8")) for k in keys])
+def _aad(kid: str) -> bytes:
+    """The associated data: the value's own prefix, `enc:v1:<kid>:`."""
+    return f"{ENCRYPTED_PREFIX}{FORMAT_VERSION}:{kid}:".encode("ascii")
+
+
+def _cipher(key: str) -> AESGCM:
+    # `decode_encryption_key` raises ValueError (no value in the message)
+    # for anything but 32 bytes, so this is always AES-256.
+    return AESGCM(decode_encryption_key(key))
 
 
 def encrypt_with_keys(clear: str, keys: Sequence[str]) -> str:
-    """`enc:v1:<kid>:<token>` with the first key. `ValueError` with no key."""
+    """`enc:v1:<kid>:<ciphertext>` with the first key (AES-256-GCM, random
+    nonce, the prefix as associated data). `ValueError` with no key."""
     keys = [k for k in keys if k and k.strip()]
     if not keys:
         raise ValueError("no encryption key given")
-    token = _multi(keys).encrypt(clear.encode("utf-8")).decode("ascii")
-    return f"{ENCRYPTED_PREFIX}{FORMAT_VERSION}:{key_id(keys[0])}:{token}"
+    kid = key_id(keys[0])
+    nonce = os.urandom(NONCE_BYTES)
+    sealed = _cipher(keys[0]).encrypt(nonce, clear.encode("utf-8"), _aad(kid))
+    token = base64.urlsafe_b64encode(nonce + sealed).decode("ascii")
+    return f"{ENCRYPTED_PREFIX}{FORMAT_VERSION}:{kid}:{token}"
+
+
+def _open(token: str, kid: str, keys: Sequence[str]) -> str | None:
+    """The clear value, trying every key in order; None when none opens it
+    (wrong key, damaged, truncated or not base64)."""
+    try:
+        blob = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
+    except (binascii.Error, ValueError):
+        return None
+    if len(blob) < NONCE_BYTES + TAG_BYTES:
+        return None
+    nonce, sealed = blob[:NONCE_BYTES], blob[NONCE_BYTES:]
+    for key in keys:
+        try:
+            return _cipher(key).decrypt(nonce, sealed, _aad(kid)).decode("utf-8")
+        except (InvalidTag, ValueError, UnicodeError):
+            continue
+    return None
 
 
 def decrypt_with_keys(stored: str, keys: Sequence[str]) -> str:
@@ -223,10 +271,10 @@ def decrypt_with_keys(stored: str, keys: Sequence[str]) -> str:
     keys = [k for k in keys if k and k.strip()]
     if not keys:
         raise SecretUnreadable(REASON_NO_KEY, kid)
-    try:
-        return _multi(keys).decrypt(token.encode("utf-8")).decode("utf-8")
-    except (InvalidToken, ValueError, TypeError, UnicodeError):
-        pass  # handled below, outside the except so nothing is chained
+    clear = _open(token, kid, keys)
+    if clear is not None:
+        return clear
+    # Raised here, outside any except, so nothing is chained.
     if kid in {key_id(k) for k in keys}:
         raise SecretUnreadable(REASON_CORRUPT, kid)
     raise SecretUnreadable(REASON_UNKNOWN_KEY, kid)

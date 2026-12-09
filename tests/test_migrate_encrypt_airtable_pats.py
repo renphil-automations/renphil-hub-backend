@@ -37,7 +37,6 @@ import unittest
 import uuid
 from unittest import mock
 
-from cryptography.fernet import Fernet
 from sqlalchemy import create_engine, text, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.compiler import compiles
@@ -640,7 +639,7 @@ class DecryptTests(_Fixture):
 
 class RotateTests(_Fixture):
     def test_rotate_moves_every_value_to_the_first_key(self) -> None:
-        old, new = keys.TEST_KEY, Fernet.generate_key().decode("ascii")
+        old, new = keys.TEST_KEY, secret_box.generate_throwaway_key()
         self.run_script(COMMIT)  # everything on OLD
         self.ids["on_new"] = self._widget("on-new", data(pat=keys.encrypt_for_test(T_OTHER_KEY, new)))
         on_new_before = self.row_bytes("on_new")
@@ -665,7 +664,7 @@ class RotateTests(_Fixture):
         other_cipher = keys.encrypt_for_test(T_OTHER_KEY, keys.OTHER_KEY)
         self.ids["other_key"] = self._widget("other-key", data(pat=other_cipher))
         before = self.row_bytes("other_key")
-        new = Fernet.generate_key().decode("ascii")
+        new = secret_box.generate_throwaway_key()
         code, out = self.run_script(ROTATE, env=keys.key_env(f"{new},{keys.TEST_KEY}"))
         self.assertEqual(code, 1)
         self.assertEqual(self.row_bytes("other_key"), before)
@@ -773,7 +772,7 @@ class _Capture(logging.Handler):
 
 class LeakTests(_Fixture):
     def test_no_mode_prints_or_logs_a_secret(self) -> None:
-        new = Fernet.generate_key().decode("ascii")
+        new = secret_box.generate_throwaway_key()
         self._widget("other-key", data(pat=keys.encrypt_for_test(T_OTHER_KEY, keys.OTHER_KEY)))
         self._widget("number", data(pat=12345))
         capture = _Capture()
