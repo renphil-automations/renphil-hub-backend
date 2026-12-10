@@ -48,7 +48,10 @@ The sync record (`entity = 'user'`) keeps `latest_airtable` (resolutions
 apply from it, C4), `hub_id`, and as `base` the agreed value of every HR
 field (hr_fields' canonical form). A missing key = not agreed yet = a first
 link (M2: a conflict if they differ). `managed_assignment_id` is set only for
-a sync-given default pair (A5).
+a sync-given default pair (A5). Two more keys live in `base`: `default`
+(the sync gave the default pair once) and, for a person the sync created,
+`default_check` ("pending" until the end-of-run check of default_check.py,
+then "done"; MW7).
 
 Preview computes everything and writes only log rows; would-be users live
 in the step's in-memory index and are handed to the Program Roles step in
@@ -111,6 +114,15 @@ IDENTITY_FIELDS = ("name", "work_email", "alias_email")
 HELD_PEOPLE = "users_held"  # Users Record IDs held (or skipped, M7) this run
 DELETED_PEOPLE = "users_deleted_in_hub"  # the M7 subset of HELD_PEOPLE
 VIRTUAL_USERS = "virtual_users"  # preview: Record ID → the would-be HubUser
+# Preview: Record IDs this step would give the default pair (a remembered
+# "Assign default"), so the end-of-run check never logs a second one.
+DEFAULTED_PEOPLE = "users_defaulted"
+
+# MW7 (default_check.py): a person the sync creates is marked in their sync
+# record's `base`; the end-of-run check turns the mark to "done".
+DEFAULT_CHECK = "default_check"
+DEFAULT_CHECK_PENDING = "pending"
+DEFAULT_CHECK_DONE = "done"
 
 LogFn = Callable[..., Any]
 
@@ -702,6 +714,11 @@ class UserWriter:
             base, written = self.merge(rid, hu, fields, plan, answers or {})
             if m.outcome == "linked" and not written:
                 self.counts["unchanged"] += 1
+        if m.outcome == "create":
+            # MW7: checked at the end of the run (default_check.py), once
+            # the person's Program Roles have been applied. Here, not in
+            # `create`: an empty created base falls back to the identity.
+            base[DEFAULT_CHECK] = DEFAULT_CHECK_PENDING
         managed: Any = self._KEEP
         if want_default:
             managed = self.ensure_default(rid, hu)
@@ -773,6 +790,7 @@ class _UsersStep:
         self.counts = self.writer.counts
         self.held: set[str] = set()
         self.deleted_in_hub: set[str] = set()
+        self.defaulted: set[str] = set()  # preview only (DEFAULTED_PEOPLE)
         self.warned_no_r2 = False
         self._program_roles()
 
@@ -913,6 +931,8 @@ class _UsersStep:
         except (IntegrityError, RbacGraphError) as exc:
             self.refused(exc, rid, name)
             return
+        if want_default and self.ctx.dry_run:
+            self.defaulted.add(rid)
         self.commit()
 
     def raise_field_items(
@@ -1003,6 +1023,7 @@ class _UsersStep:
         ctx.state[DELETED_PEOPLE] = set(self.deleted_in_hub)
         if ctx.dry_run:
             ctx.state[VIRTUAL_USERS] = {hu.record_id: replace(hu) for hu in self.writer.index.users if hu.virtual and hu.record_id}
+            ctx.state[DEFAULTED_PEOPLE] = set(self.defaulted)
         out = dict(self.counts)
         out.update(self.book.finish())
         self.commit()

@@ -545,7 +545,11 @@ class TestFullRun(SyncFixture):
         self.tables[T_PROGRAMS]["records"].append({"id": "recAPIp9", "fields": {"Name": "Studio", "Record ID": P_MISSING}})
         run = self.run_sync()
         self.assertEqual(self.items("missing_program"), [])
-        self.assertEqual(self.assignments(self.uid(6)), {(self.member_role, self.studio, "airtable_sync")})  # linked by name
+        # Fay holds the default since her first run (MW7: created with every pair held); it is kept.
+        self.assertEqual(
+            self.assignments(self.uid(6)),
+            {(self.member_role, self.studio, "airtable_sync"), (self.user_role, self.hub_scope, "airtable_sync")},
+        )  # linked by name
         self.assertEqual(self.pr(run)["items_closed"], 1)
 
     def test_duplicate_pair_holds_only_that_pair(self) -> None:
@@ -576,7 +580,9 @@ class TestFullRun(SyncFixture):
             run = self.run_sync()
         self.assertEqual(self.pr(run)["errors"], 1)
         self.assertEqual(self.pr(run)["created"], 5)
-        self.assertEqual(self.assignments(self.uid(2)), set())
+        # Bo was created and his only pair refused: he holds nothing, so the
+        # end-of-run check gives him the default (MW7, MW16).
+        self.assertEqual(self.assignments(self.uid(2)), {(self.user_role, self.hub_scope, "airtable_sync")})
         self.assertIsNone(self.record(key(2, P1)))
         self.assertEqual(self.pr_logs(run, "assignment_error"), [key(2, P1)])
 
@@ -603,7 +609,11 @@ class TestMapping(SyncFixture):
         self.db.commit()
         self.run_sync(("program_roles",))
         self.assertEqual(self.items("unmapped_designation"), [])
-        self.assertEqual(self.assignments(self.uid(8)), {(self.fellow_role, self.sid(P1), "airtable_sync")})
+        # Hal holds the default since his first run (MW7: created with every pair held); it is kept.
+        self.assertEqual(
+            self.assignments(self.uid(8)),
+            {(self.fellow_role, self.sid(P1), "airtable_sync"), (self.user_role, self.hub_scope, "airtable_sync")},
+        )
 
     def test_deleted_role_is_unmapped(self) -> None:
         self.db.add(AirtableDesignationMappingV2(designation="Wizard", action="role", role_id=self.fellow_role, updated_at=_now()))

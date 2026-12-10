@@ -83,7 +83,9 @@ UPDATED_COUNTS = (
     "renamed",  # clusters / programs
     "edges_added",  # programs
     "fields_updated",  # users (one per field)
-    "defaults_assigned",  # users (no_program_roles → Assign default)
+    # users: no_program_roles → Assign default; program_roles: the end-of-run
+    # default check for people the sync created (default_check.py, MW7)
+    "defaults_assigned",
     "replaced",  # program roles
     "adopted",  # program roles
     "removed",  # program roles (a remembered Remove)

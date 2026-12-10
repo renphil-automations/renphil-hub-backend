@@ -90,6 +90,8 @@ PAIR_KINDS = (
     "duplicate_program_role",
     "missing_program",
 )
+# ctx.state key (preview): employee Record IDs given at least one pair.
+PAIRED_PEOPLE = "program_roles_paired"
 
 LogFn = Callable[..., Any]
 
@@ -183,6 +185,9 @@ class PairWriter:
         self.dry_run = dry_run
         self.run_id = run_id
         self.counts: Counter[str] = Counter()
+        # Employee Record IDs given (created, adopted or replaced) at least
+        # one pair: a preview hands them to the default check (MW7).
+        self.given: set[str] = set()
         self.roles = {i: n for i, n in db.query(RoleV2.id, RoleV2.name)}
         self.scope_names = {i: n for i, n in db.query(ScopeV2.id, ScopeV2.name)}
         self.load_records()
@@ -278,6 +283,7 @@ class PairWriter:
         held = self._held(user_id, t)
         if held is not None and held is replaced:  # the old row already is the target
             replaced = None
+        self.given.add(split_key(key)[0])
         new = self.describe_target(t)
         if held is not None:
             old_source = held.source
@@ -727,6 +733,10 @@ class _ProgramRolesStep:
         self.detect_removed(set(pairs))
         if not self.ctx.dry_run and (self.counts["replaced"] or self.counts["removed"]):
             self.ctx.state[ACCESS_REMOVED] = True  # the runner sweeps the locks once
+        if self.ctx.dry_run:
+            # The people this preview would give at least one pair: its
+            # default check can't read their (would-be) assignments (MW7).
+            self.ctx.state[PAIRED_PEOPLE] = set(self.writer.given)
         out = dict(self.counts)
         out.update(self.book.finish())
         self.commit()

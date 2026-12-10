@@ -59,6 +59,7 @@ from app.services.airtable_sync.airtable_reader import (
     Snapshot,
     SyncConfig,
 )
+from app.services.airtable_sync.default_check import TRIGGER_STEP, default_check
 from app.services.airtable_sync.lock_sweep import ACCESS_REMOVED, release_unauthorized_locks
 from app.services.airtable_sync.notifications import SyncNotifier
 from app.services.airtable_sync.settings_service import AirtableSyncError
@@ -487,6 +488,14 @@ class SyncRunner:
                 summary["steps"][step] = self.step_functions[step](ctx) or {}
                 ctx.commit()
             summary.pop("current_step", None)
+            if TRIGGER_STEP in started.steps:
+                # MW7: people the sync created who hold nothing once their
+                # Program Roles are applied get the default pair. Counted
+                # with the Program Roles step (owner, 2026-12-10).
+                counts = summary["steps"].setdefault(TRIGGER_STEP, {})
+                for k, n in default_check(ctx).items():
+                    counts[k] = counts.get(k, 0) + n
+                summary["steps"][TRIGGER_STEP] = dict(sorted(counts.items()))
             if ctx.state.get(ACCESS_REMOVED) and not started.dry_run:
                 # Once per run: whoever lost edit() keeps no lock (lock_sweep.py).
                 summary["locks_released"] = release_unauthorized_locks(db)

@@ -465,7 +465,11 @@ class TestMatching(SyncFixture):
         self.assertEqual(self.assignments(fay.id), set())  # add_default_assignment NOT called
         created = self.logs(run, "user_created")
         self.assertEqual({l.airtable_record_id for l in created}, {"recU6", "recU12"})
-        self.assertEqual(self.record("recU6").base, {"name": "Fay", "work_email": "fay@renphil.org", "alias_email": None})
+        # MW7: a person the sync creates is marked for the end-of-run default check.
+        self.assertEqual(
+            self.record("recU6").base,
+            {"name": "Fay", "work_email": "fay@renphil.org", "alias_email": None, "default_check": "pending"},
+        )
         # The Hal Two record's padded, upper-case email was normalized.
         self.assertEqual(self.item("duplicate_work_email", "recU9").payload["work_email"], "hal@renphil.org")
 
