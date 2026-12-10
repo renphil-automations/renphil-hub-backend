@@ -66,8 +66,11 @@ class FormulaFieldErrorResponseTests(_AirtableAccessControlFixture):
                 extra_data={"filters": filters, "groupField": "Name", "aggregation": "count"},
             ),
         ]
+        # Edit, not view: two of the six requests are editor previews (link
+        # shape), which need edit since PF-1
+        # (plan_airtable_program_filter_2026-11-25.md §4.8).
         for widget in widgets:
-            self._grant(email=GRANTED, node=("component", widget.id))
+            self._grant(email=GRANTED, node=("component", widget.id), level="edit")
 
     def _six_requests(self):
         headers = {**self._auth(GRANTED), "Origin": self._origin()}

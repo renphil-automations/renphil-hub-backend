@@ -3,9 +3,53 @@ Centralised application settings loaded from environment variables.
 Uses pydantic-settings so every value is validated at startup.
 """
 
+import base64
+import re
 from functools import lru_cache
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_ORDINALS = (
+    "first", "second", "third", "fourth", "fifth",
+    "sixth", "seventh", "eighth", "ninth", "tenth",
+)
+
+
+def parse_encryption_key_list(raw: str | None) -> list[str]:
+    """Split a comma-separated key list: strip each entry, drop empty ones.
+
+    `None`, `""` and whitespace-only all mean "no key"
+    (plan_airtable_pat_encryption_2026-12-08.md §4.1, owner 2026-12-08).
+    """
+    if not raw:
+        return []
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+# An AES-256 key as configured: 32 bytes in url-safe base64, padded (44
+# characters, the last one "="). Strict on purpose: the standard alphabet's
+# "+" and "/", missing padding or stray characters are refused, not repaired.
+_ENCRYPTION_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{43}=$")
+
+
+def decode_encryption_key(key: str) -> bytes:
+    """The 32 raw bytes of an AES-256 key (stripped first), or `ValueError`.
+    The message never contains the key."""
+    key = key.strip()
+    if not _ENCRYPTION_KEY_RE.match(key):
+        raise ValueError("not a 32-byte url-safe base64 key")
+    raw = base64.urlsafe_b64decode(key)
+    if len(raw) != 32:  # pragma: no cover - 43 chars + "=" is always 32 bytes
+        raise ValueError("not a 32-byte url-safe base64 key")
+    return raw
+
+
+def _is_encryption_key(key: str) -> bool:
+    try:
+        decode_encryption_key(key)
+    except ValueError:
+        return False
+    return True
 
 
 class Settings(BaseSettings):
@@ -13,6 +57,10 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        # A validation error must never repeat the input: for this class the
+        # input is every setting, secrets and the PAT encryption keys
+        # included, and the boot error goes to the deploy log.
+        hide_input_in_errors=True,
     )
 
     # ── App ────────────────────────────────────────────────────────────
@@ -509,6 +557,72 @@ class Settings(BaseSettings):
     # sharing one marker between both paths.
     AIRTABLE_CACHE_REFRESH_NEGATIVE_TTL_SECONDS: int = 900
 
+    # ── Airtable field IDs (plan_airtable_field_ids_2026-11-26.md F15) ──
+    # While on, the server converts a widget's saved field NAMES to field
+    # IDs (`sync_field_ids`) and the canvas save translates names from old
+    # tabs to any ID `fieldNames` knows. OFF by default and kept off until
+    # the frontend that understands IDs is deployed (§6, deploy order): the
+    # old frontend would show `fldXXX`. Off, nothing is converted, but
+    # `fieldNames` is still kept current. Turning it off again stops new
+    # conversions; it does not turn IDs back into names (F16: the reverse
+    # script, FI-5). Read where used, never captured at import.
+    AIRTABLE_FIELD_ID_CONVERSION: bool = False
+    # The field-ID hook in POST /data/airtable/cache/refresh (FI-5,
+    # design_airtable_field_ids_fi5_refresh_hook_2026-12-01.md §3): after
+    # each widget's cache warm, keep its `fieldNames` current and, while
+    # AIRTABLE_FIELD_ID_CONVERSION is on, convert it (the hook follows that
+    # flag like every other trigger). Off: the refresh behaves exactly as
+    # before FI-5; reads and config saves keep their own triggers. Read
+    # where used, never captured at import.
+    AIRTABLE_FIELD_ID_SYNC_ON_REFRESH: bool = True
+    # The hook re-reads a widget's cached field list live (its own token)
+    # once the list is older than this, so a renamed field's new name shows
+    # within about this long plus one refresh pass, whatever
+    # AIRTABLE_SCHEMA_CACHE_TTL_SECONDS is. Only for a widget with a
+    # `fieldNames` record. 0 re-reads on every pass (for a live test only:
+    # one schema call per base per pass).
+    AIRTABLE_FIELD_LIST_MAX_AGE_SECONDS: int = 3600
+
+    # ── Airtable widget token encryption (plan_airtable_pat_encryption_2026-12-08.md) ──
+    # Comma-separated AES-256 keys (32 random bytes, url-safe base64: 44
+    # characters ending in "="), one set per environment (D1). The cipher is
+    # AES-256-GCM (D2, see app/helpers/secret_box.py). The first key encrypts new widget tokens, every key
+    # decrypts (D2: add a new key first to rotate). Empty or unset = no key:
+    # new tokens are stored in clear, allowed only while
+    # AIRTABLE_PAT_ALLOW_CLEAR is on. A malformed entry fails the boot.
+    # Read through `app.helpers.secret_box` at call time, never captured at
+    # import. Never log this value.
+    AIRTABLE_PAT_ENCRYPTION_KEYS: str | None = None
+    # While on, a widget token stored in clear is read as is and, with no key
+    # set, new tokens are stored in clear (D5). Turned off per environment
+    # after its migration; off requires a key (the boot fails without one).
+    AIRTABLE_PAT_ALLOW_CLEAR: bool = True
+
+    @property
+    def airtable_pat_encryption_keys(self) -> list[str]:
+        """Parsed AIRTABLE_PAT_ENCRYPTION_KEYS: stripped, empty entries dropped."""
+        return parse_encryption_key_list(self.AIRTABLE_PAT_ENCRYPTION_KEYS)
+
+    @model_validator(mode="after")
+    def _check_airtable_pat_encryption(self) -> "Settings":
+        # Messages name the setting and the entry's position, never the
+        # value or any part of it.
+        keys = self.airtable_pat_encryption_keys
+        for index, key in enumerate(keys):
+            if not _is_encryption_key(key):
+                position = _ORDINALS[index] if index < len(_ORDINALS) else f"number {index + 1}"
+                raise ValueError(
+                    f"AIRTABLE_PAT_ENCRYPTION_KEYS: the {position} key is not a valid "
+                    "AES-256 key (expected 32 random bytes in url-safe base64: 44 "
+                    "characters ending in \"=\")"
+                )
+        if not keys and not self.AIRTABLE_PAT_ALLOW_CLEAR:
+            raise ValueError(
+                "AIRTABLE_PAT_ENCRYPTION_KEYS is required once clear tokens are no longer "
+                "allowed (AIRTABLE_PAT_ALLOW_CLEAR=false)"
+            )
+        return self
+
     # ── Airtable widget lock-contention retry (no-live-fallback callers) ──
     # Metric/Chart widgets have no live fallback: a base-lock loss to a
     # sibling widget on the same base used to return `available=false` on the
@@ -540,6 +654,17 @@ class Settings(BaseSettings):
     # Schema churns far less than rows, so it gets its own, much longer TTL
     # rather than riding the row cache's 30-minute one.
     AIRTABLE_SCHEMA_CACHE_TTL_SECONDS: int = 21_600   # 6h
+
+    # How long a widget remembers that a field it names was confirmed
+    # DELETED in Airtable (plan_airtable_field_ids §4.4). Much longer than
+    # AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS, which is how long "there after
+    # all" is remembered: a deletion rarely reverses, and forgetting it
+    # every minute meant a widget went back to a wrong number (a Metric sum
+    # of 0) whenever the next schema read failed. Longer than the cache
+    # refresh hook's hourly pass, so each pass's fresh list renews it. It ends early as
+    # soon as any field list has the field again (restored from Airtable's
+    # trash) or an editor removes the reference.
+    AIRTABLE_DELETED_FIELD_MEMORY_SECONDS: int = 21_600   # 6h
 
     # Hard cap on rows shipped in ONE /rows/full response, checked AFTER
     # personalization and projection (§2.4). Past it the endpoint reports

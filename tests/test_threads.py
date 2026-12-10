@@ -30,6 +30,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -68,7 +69,7 @@ from app.db_v2.models.gridstack import GridstackV2  # noqa: E402
 from app.db_v2.models.hub import HubV2  # noqa: E402
 from app.db_v2.models.notification import NotificationV2  # noqa: E402
 from app.db_v2.models.resource_grant import NODE_COLUMNS, ResourceGrantV2  # noqa: E402
-from app.db_v2.models.role import RoleV2  # noqa: E402
+from app.db_v2.models.role import RoleEdgeV2, RoleV2  # noqa: E402
 from app.db_v2.models.role_assignment import RoleAssignmentV2  # noqa: E402
 from app.db_v2.models.scope import ScopeV2  # noqa: E402
 from app.db_v2.models.tab import TabV2  # noqa: E402
@@ -1051,6 +1052,882 @@ class VoteTests(_ThreadFixture):
 
 
 # ---------------------------------------------------------
+# Who voted (plan_thread_reactions_list_and_card_body_2026-12-05.md L1).
+# The gate itself (ungranted / granted / admin / revealed sibling) is pinned
+# in `ThreadAccessControlTests` and `RevealedTabDoesNotGrantThreadContentTests`
+# below, pending/rejected in test_thread_moderation.py's `NonApprovedIsInert`,
+# View As pairs in test_view_as.py's `ThreadReadViewAsTests` (`test_voters_*`).
+# ---------------------------------------------------------
+
+
+VOTER_ENTRY_KEYS = {"name", "email", "headshot_url", "voted_at"}
+VOTER_LIST_KEYS = {"items", "next_cursor", "view_as", "view_as_from"}
+
+
+class _VoterFixture(_ThreadFixture):
+    """Setup and helpers shared by the voters test classes."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.component = self._seed_thread_widget("voters-widget")
+        self.thread = self._insert_thread(self.component.id, author_email="alice@example.com")
+        self.comment = ThreadCommentV2(
+            thread_id=self.thread.id,
+            content="a comment",
+            author_email="alice@example.com",
+            mentions=[],
+            up_count=0,
+            down_count=0,
+            created_at=thread_service._utc_now(),
+        )
+        self.db.add(self.comment)
+        self.db.commit()
+        self.db.refresh(self.comment)
+        self.viewer = self._member_auth("viewer@example.com")
+        self.base = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+
+    def _vote(
+        self,
+        email: str,
+        value: int,
+        *,
+        minutes: int = 0,
+        thread_id: int | None = None,
+        comment_id: int | None = None,
+    ) -> ThreadVoteV2:
+        if thread_id is None and comment_id is None:
+            thread_id = self.thread.id
+        at = self.base + timedelta(minutes=minutes)
+        row = ThreadVoteV2(
+            thread_id=thread_id,
+            comment_id=comment_id,
+            voter_email=email,
+            value=value,
+            created_at=at,
+            updated_at=at,
+        )
+        self.db.add(row)
+        self.db.commit()
+        self.db.refresh(row)
+        return row
+
+    def _thread_voters(self, value, *, headers=None, **params):
+        return self.client.get(
+            f"/data/threads/{self.thread.id}/voters",
+            params={"value": value, **params},
+            headers=headers or self.viewer,
+        )
+
+    def _comment_voters(self, value, *, headers=None, **params):
+        return self.client.get(
+            f"/data/threads/comments/{self.comment.id}/voters",
+            params={"value": value, **params},
+            headers=headers or self.viewer,
+        )
+
+    @staticmethod
+    def _naive(value) -> datetime:
+        parsed = datetime.fromisoformat(value) if isinstance(value, str) else value
+        return parsed.replace(tzinfo=None)
+
+
+class VoterListTests(_VoterFixture):
+    def test_one_side_newest_first_with_exactly_the_allowed_keys(self) -> None:
+        """S4: the response and each entry carry exactly the allowed keys,
+        and nothing else from the voter's `users` row leaks into the body."""
+        self.db.add(
+            UserV2(
+                name="Bob Builder",
+                work_email="bob@example.com",
+                headshot="https://img.example.com/bob.png",
+                personal_email="bob.private@home.example",
+                home_address="12 Secret Lane",
+                bio="private bio text",
+                position="Secret Position",
+                dob=date(1990, 1, 2),
+                has_signed_in=True,
+            )
+        )
+        self.db.commit()
+        self._vote("bob@example.com", 1, minutes=1)
+        self._vote("carol@example.com", 1, minutes=2)
+        self._vote("dave@example.com", -1, minutes=3)
+
+        resp = self._thread_voters(1)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.headers.get("cache-control"), "no-store")
+        body = resp.json()
+        self.assertEqual(set(body), VOTER_LIST_KEYS)
+        for item in body["items"]:
+            self.assertEqual(set(item), VOTER_ENTRY_KEYS)
+        self.assertEqual([i["email"] for i in body["items"]], ["carol@example.com", "bob@example.com"])
+        self.assertIsNone(body["next_cursor"])
+        self.assertEqual((body["view_as"], body["view_as_from"]), (False, None))
+        bob = body["items"][1]
+        self.assertEqual(
+            (bob["name"], bob["headshot_url"]), ("Bob Builder", "https://img.example.com/bob.png")
+        )
+        for secret in ("bob.private@home.example", "12 Secret Lane", "private bio text", "Secret Position", "1990"):
+            self.assertNotIn(secret, resp.text)
+
+        dislikes = self._thread_voters(-1)
+        self.assertEqual(dislikes.status_code, 200, dislikes.text)
+        self.assertEqual([i["email"] for i in dislikes.json()["items"]], ["dave@example.com"])
+
+    def test_sides_never_mix_clear_removes_and_switch_moves_with_updated_at(self) -> None:
+        """S3 and D1, through the real vote endpoint."""
+        bob = self._member_auth("bob@example.com")
+        carol = self._member_auth("carol@example.com")
+        for headers in (bob, carol):
+            resp = self.client.put(f"/data/threads/{self.thread.id}/vote", json={"value": 1}, headers=headers)
+            self.assertEqual(resp.status_code, 200, resp.text)
+
+        self.assertEqual(
+            {i["email"] for i in self._thread_voters(1).json()["items"]},
+            {"bob@example.com", "carol@example.com"},
+        )
+        self.assertEqual(self._thread_voters(-1).json()["items"], [])
+
+        switch = self.client.put(f"/data/threads/{self.thread.id}/vote", json={"value": -1}, headers=bob)
+        self.assertEqual(switch.status_code, 200, switch.text)
+        likes = self._thread_voters(1).json()["items"]
+        dislikes = self._thread_voters(-1).json()["items"]
+        self.assertEqual([i["email"] for i in likes], ["carol@example.com"])
+        self.assertEqual([i["email"] for i in dislikes], ["bob@example.com"])
+        row = (
+            self.db.query(ThreadVoteV2)
+            .filter(ThreadVoteV2.thread_id == self.thread.id, ThreadVoteV2.voter_email == "bob@example.com")
+            .one()
+        )
+        self.assertEqual(self._naive(dislikes[0]["voted_at"]), self._naive(row.updated_at))
+
+        clear = self.client.put(f"/data/threads/{self.thread.id}/vote", json={"value": 0}, headers=carol)
+        self.assertEqual(clear.status_code, 200, clear.text)
+        self.assertEqual(self._thread_voters(1).json()["items"], [])
+        self.assertEqual([i["email"] for i in self._thread_voters(-1).json()["items"]], ["bob@example.com"])
+
+    def test_voted_at_is_updated_at_not_created_at(self) -> None:
+        row = self._vote("bob@example.com", 1)
+        row.created_at = self.base - timedelta(days=3)
+        row.updated_at = self.base + timedelta(hours=1)
+        self.db.commit()
+        item = self._thread_voters(1).json()["items"][0]
+        self.assertEqual(self._naive(item["voted_at"]), self._naive(self.base + timedelta(hours=1)))
+
+    def test_pagination_across_51_rows_with_tied_timestamps(self) -> None:
+        rows = [self._vote(f"voter{i:02d}@example.com", 1, minutes=i // 3) for i in range(51)]
+        expected = [
+            r.voter_email
+            for r in sorted(rows, key=lambda r: (self._naive(r.updated_at), r.id), reverse=True)
+        ]
+
+        first = self._thread_voters(1)
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(len(first.json()["items"]), thread_service.VOTERS_PAGE_SIZE)
+        cursor = first.json()["next_cursor"]
+        self.assertIsNotNone(cursor)
+
+        second = self._thread_voters(1, cursor=cursor)
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertEqual(len(second.json()["items"]), 1)
+        self.assertIsNone(second.json()["next_cursor"])
+
+        seen = [i["email"] for i in first.json()["items"]] + [i["email"] for i in second.json()["items"]]
+        self.assertEqual(seen, expected)
+        self.assertEqual(len(set(seen)), 51)
+
+    def test_no_limit_parameter_is_honoured(self) -> None:
+        for i in range(3):
+            self._vote(f"v{i}@example.com", 1, minutes=i)
+        resp = self._thread_voters(1, limit=1)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(len(resp.json()["items"]), 3)
+
+    def test_bad_cursor_is_400_on_both_routes(self) -> None:
+        self._vote("bob@example.com", 1)
+        self._vote("bob@example.com", 1, thread_id=None, comment_id=self.comment.id)
+        for get in (self._thread_voters, self._comment_voters):
+            with self.subTest(route=get.__name__):
+                resp = get(1, cursor="not-a-real-cursor")
+                self.assertEqual(resp.status_code, 400, resp.text)
+
+    def test_ungranted_caller_gets_403_before_the_cursor_is_read(self) -> None:
+        """S1: the gate runs first, so a bad cursor from an outsider is a
+        403, never a 400 that would show the request got past the gate."""
+        outsider = self._auth("outsider@example.com", roles=["Hub Member"])
+        for get in (self._thread_voters, self._comment_voters):
+            with self.subTest(route=get.__name__):
+                resp = get(1, headers=outsider, cursor="not-a-real-cursor")
+                self.assertEqual(resp.status_code, 403, resp.text)
+
+    def test_value_must_be_exactly_1_or_minus_1(self) -> None:
+        for get in (self._thread_voters, self._comment_voters):
+            for bad in ("0", "2", "abc", "1.0", ""):
+                with self.subTest(route=get.__name__, value=bad):
+                    self.assertEqual(get(bad).status_code, 422)
+        missing = self.client.get(f"/data/threads/{self.thread.id}/voters", headers=self.viewer)
+        self.assertEqual(missing.status_code, 422)
+        missing = self.client.get(f"/data/threads/comments/{self.comment.id}/voters", headers=self.viewer)
+        self.assertEqual(missing.status_code, 422)
+
+    def test_voter_without_a_users_row_and_soft_deleted_voter(self) -> None:
+        """D3: no `users` row -> name null; soft-deleted -> name, no
+        headshot; an alias email resolves to its row."""
+        self.db.add_all(
+            [
+                UserV2(
+                    name="Gone Person",
+                    work_email="gone@example.com",
+                    headshot="https://img.example.com/gone.png",
+                    is_deleted=True,
+                ),
+                UserV2(
+                    name="Live Person",
+                    work_email="live@example.com",
+                    headshot="https://img.example.com/live.png",
+                ),
+                UserV2(name="Alias Person", work_email="work@example.com", alias_email="alias@example.com"),
+            ]
+        )
+        self.db.commit()
+        self._vote("ghost@example.com", 1, minutes=4)
+        self._vote("gone@example.com", 1, minutes=3)
+        self._vote("live@example.com", 1, minutes=2)
+        self._vote("alias@example.com", 1, minutes=1)
+
+        items = self._thread_voters(1).json()["items"]
+        self.assertEqual(
+            [(i["email"], i["name"], i["headshot_url"]) for i in items],
+            [
+                ("ghost@example.com", None, None),
+                ("gone@example.com", "Gone Person", None),
+                ("live@example.com", "Live Person", "https://img.example.com/live.png"),
+                ("alias@example.com", "Alias Person", None),
+            ],
+        )
+
+    def test_comment_and_thread_lists_are_separate(self) -> None:
+        self._vote("thread-fan@example.com", 1)
+        self._vote("comment-fan@example.com", 1, thread_id=None, comment_id=self.comment.id)
+        self._vote("comment-critic@example.com", -1, thread_id=None, comment_id=self.comment.id)
+
+        comment_likes = self._comment_voters(1)
+        self.assertEqual(comment_likes.status_code, 200, comment_likes.text)
+        self.assertEqual(comment_likes.headers.get("cache-control"), "no-store")
+        self.assertEqual(set(comment_likes.json()), VOTER_LIST_KEYS)
+        self.assertEqual([i["email"] for i in comment_likes.json()["items"]], ["comment-fan@example.com"])
+        self.assertEqual(
+            [i["email"] for i in self._comment_voters(-1).json()["items"]], ["comment-critic@example.com"]
+        )
+        self.assertEqual([i["email"] for i in self._thread_voters(1).json()["items"]], ["thread-fan@example.com"])
+
+    def test_missing_thread_or_comment_is_404(self) -> None:
+        resp = self.client.get("/data/threads/999999/voters", params={"value": 1}, headers=self.viewer)
+        self.assertEqual(resp.status_code, 404, resp.text)
+        resp = self.client.get("/data/threads/comments/999999/voters", params={"value": 1}, headers=self.viewer)
+        self.assertEqual(resp.status_code, 404, resp.text)
+
+    def test_anonymous_view_as_is_403_and_shows_no_names(self) -> None:
+        """S2, even for a Hub Admin (who keeps full access under anonymous
+        on every other read)."""
+        self._vote("bob@example.com", 1)
+        self._vote("bob@example.com", 1, thread_id=None, comment_id=self.comment.id)
+        for get in (self._thread_voters, self._comment_voters):
+            with self.subTest(route=get.__name__):
+                resp = get(1, anonymous="true")
+                self.assertEqual(resp.status_code, 403, resp.text)
+                self.assertNotIn("bob@example.com", resp.text)
+                self.assertEqual(get(1, anonymous="false").status_code, 200)
+        # Same 403, same body, whether or not the target exists.
+        expected = self._thread_voters(1, anonymous="true").json()
+        for path in ("/data/threads/999999/voters", "/data/threads/comments/999999/voters"):
+            with self.subTest(path=path):
+                resp = self.client.get(path, params={"value": 1, "anonymous": "true"}, headers=self.viewer)
+                self.assertEqual(resp.status_code, 403, resp.text)
+                self.assertEqual(resp.json(), expected)
+        self.assertEqual(expected, {"detail": "The reactions list is not available in anonymous view."})
+
+    def test_anonymous_refusal_skips_access_resolution(self) -> None:
+        """Review fix 2: `refuse_anonymous_voters` is declared before
+        `view_as_access`, and FastAPI stops at the first raising dependency,
+        so the anonymous path never builds closures, checks Hub Admin or
+        resolves View As pairs. Spies wrap the real functions; the
+        non-anonymous control proves the spies sit on the real path."""
+        from app import dependencies
+
+        spies = {
+            "RbacClosures": mock.patch.object(dependencies, "RbacClosures", wraps=dependencies.RbacClosures),
+            "is_hub_admin": mock.patch.object(dependencies, "is_hub_admin", wraps=dependencies.is_hub_admin),
+            "resolve_view_as_selection": mock.patch.object(
+                dependencies.view_as_service,
+                "resolve_view_as_selection",
+                wraps=dependencies.view_as_service.resolve_view_as_selection,
+            ),
+            "resolve_access_without_direct_grants": mock.patch.object(
+                dependencies.view_as_service,
+                "resolve_access_without_direct_grants",
+                wraps=dependencies.view_as_service.resolve_access_without_direct_grants,
+            ),
+        }
+        started = {name: patcher.start() for name, patcher in spies.items()}
+        for patcher in spies.values():
+            self.addCleanup(patcher.stop)
+
+        anonymous_cases = [
+            (self._thread_voters, {"anonymous": "true"}),
+            (self._comment_voters, {"anonymous": "true"}),
+            # Pairs this fixture cannot verify: resolving them would be a
+            # 400/403 with a View As code, not the anonymous refusal.
+            (self._thread_voters, {"anonymous": "true", "view_as": "nope:nowhere"}),
+        ]
+        for get, params in anonymous_cases:
+            with self.subTest(route=get.__name__, params=params):
+                resp = get(1, **params)
+                self.assertEqual(resp.status_code, 403, resp.text)
+                self.assertEqual(resp.json()["detail"], "The reactions list is not available in anonymous view.")
+        for name, spy in started.items():
+            self.assertEqual(spy.call_count, 0, f"{name} ran on the anonymous path")
+
+        control = self._thread_voters(1)
+        self.assertEqual(control.status_code, 200, control.text)
+        self.assertGreater(started["RbacClosures"].call_count, 0)
+        self.assertGreater(started["is_hub_admin"].call_count, 0)
+
+    def test_value_accepts_only_the_exact_strings_1_and_minus_1(self) -> None:
+        """Review fix 1: no whitespace, sign, padding or non-ASCII digits."""
+        refused = ["+1", " 1", "1 ", "01", "-01", "\t1\n", "１", "١", "−1", "1e0", "true"]
+        for get in (self._thread_voters, self._comment_voters):
+            for bad in refused:
+                with self.subTest(route=get.__name__, value=bad):
+                    self.assertEqual(get(bad).status_code, 422)
+            for good in ("1", "-1"):
+                with self.subTest(route=get.__name__, value=good):
+                    self.assertEqual(get(good).status_code, 200)
+
+    def test_repeated_value_param_is_last_wins(self) -> None:
+        """Pinned behaviour: a scalar FastAPI query param takes the LAST
+        occurrence, and only that one is validated."""
+        self._vote("fan@example.com", 1, minutes=1)
+        self._vote("critic@example.com", -1, minutes=2)
+        path = f"/data/threads/{self.thread.id}/voters"
+
+        def get(pairs):
+            return self.client.get(path, params=pairs, headers=self.viewer)
+
+        likes_then_dislikes = get([("value", "1"), ("value", "-1")])
+        self.assertEqual(likes_then_dislikes.status_code, 200, likes_then_dislikes.text)
+        self.assertEqual([i["email"] for i in likes_then_dislikes.json()["items"]], ["critic@example.com"])
+        bad_then_good = get([("value", "abc"), ("value", "1")])
+        self.assertEqual(bad_then_good.status_code, 200, bad_then_good.text)
+        self.assertEqual([i["email"] for i in bad_then_good.json()["items"]], ["fan@example.com"])
+        self.assertEqual(get([("value", "1"), ("value", "abc")]).status_code, 422)
+
+    def test_users_lookup_selects_only_the_allowed_columns(self) -> None:
+        """Review fix 4 (S4 at the query level): the one `users` read that
+        resolves the page's voters (the `IN (...)` lookup over
+        work_email/alias_email) selects exactly these five columns."""
+        self.db.add(UserV2(name="Bob", work_email="bob@example.com"))
+        self.db.commit()
+        self._vote("bob@example.com", 1, minutes=1)
+        self._vote("ghost@example.com", 1, minutes=2)
+        self._vote("bob@example.com", 1, thread_id=None, comment_id=self.comment.id)
+        self._member_auth("viewer@example.com")  # seed before capturing
+
+        for get in (self._thread_voters, self._comment_voters):
+            with self.subTest(route=get.__name__):
+                statements: list[str] = []
+
+                def _capture(_conn, _cursor, statement, _params, _context, _executemany):
+                    statements.append(statement)
+
+                event.listen(self.engine, "before_cursor_execute", _capture)
+                try:
+                    resp = get(1)
+                finally:
+                    event.remove(self.engine, "before_cursor_execute", _capture)
+                self.assertEqual(resp.status_code, 200, resp.text)
+
+                lookups = [
+                    s for s in statements
+                    if re.search(r"\bFROM users\b", s) and re.search(r"lower\(users\.alias_email\) IN \(", s)
+                ]
+                self.assertEqual(len(lookups), 1, statements)
+                select_list = re.search(r"SELECT\s+(.*?)\s+FROM users\b", lookups[0], re.S).group(1)
+                self.assertEqual(
+                    set(re.findall(r"users\.(\w+)", select_list)),
+                    {"work_email", "alias_email", "name", "headshot", "is_deleted"},
+                )
+                self.assertNotIn("*", select_list)
+
+    def test_author_can_list_voters_on_their_own_post(self) -> None:
+        self._vote("bob@example.com", 1)
+        resp = self._thread_voters(1, headers=self._member_auth("alice@example.com"))
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual([i["email"] for i in resp.json()["items"]], ["bob@example.com"])
+
+    def test_voters_bucket_is_checked_and_consumed_on_success(self) -> None:
+        resp = self._thread_voters(1)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertIn(("voters", "viewer@example.com"), self.fake_rate_limiter.calls)
+        self.assertEqual(self.fake_rate_limiter.consumed, [("voters", "viewer@example.com")])
+
+        self.fake_rate_limiter.retry_after = 7
+        for get in (self._thread_voters, self._comment_voters):
+            with self.subTest(route=get.__name__):
+                limited = get(1)
+                self.assertEqual(limited.status_code, 429, limited.text)
+                self.assertEqual(limited.headers.get("retry-after"), "7")
+                detail = limited.json()["detail"]
+                self.assertEqual(detail, "Too many requests. Try again in 7s.")
+                self.assertNotIn("writes", detail)
+                self.assertNotIn("—", detail)
+
+    def test_service_requires_an_explicit_access_argument(self) -> None:
+        with self.assertRaises(TypeError):
+            thread_service.list_voters_for_thread(self.db, self.thread.id, 1, None)  # type: ignore[call-arg]
+        with self.assertRaises(TypeError):
+            thread_service.list_voters_for_comment(self.db, self.comment.id, 1, None)  # type: ignore[call-arg]
+
+
+class VoteTimeTests(_VoterFixture):
+    """A same-value re-vote leaves the vote row alone, so the person keeps
+    their place in the voters list; a switch moves the vote time (L1b fix B)."""
+
+    def _row(self, email: str, *, thread_id: int | None = None, comment_id: int | None = None) -> ThreadVoteV2:
+        self.db.expire_all()
+        query = self.db.query(ThreadVoteV2).filter(ThreadVoteV2.voter_email == email)
+        if comment_id is not None:
+            return query.filter(ThreadVoteV2.comment_id == comment_id).one()
+        return query.filter(ThreadVoteV2.thread_id == (thread_id or self.thread.id)).one()
+
+    def _check_same_value_then_switch(self, vote_path: str, list_voters, row_of) -> None:
+        bob = self._member_auth("bob@example.com")
+        carol = self._member_auth("carol@example.com")
+        first = self.client.put(vote_path, json={"value": 1}, headers=bob)
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(self.client.put(vote_path, json={"value": 1}, headers=carol).status_code, 200)
+
+        # Pin both rows to known, distinct times so a re-stamp cannot hide
+        # inside the same clock tick.
+        for email, minutes in (("bob@example.com", 1), ("carol@example.com", 2)):
+            row = row_of(email)
+            row.updated_at = self.base + timedelta(minutes=minutes)
+            self.db.commit()
+        pinned = self._naive(row_of("bob@example.com").updated_at)
+        order = [i["email"] for i in list_voters(1).json()["items"]]
+        self.assertEqual(order, ["carol@example.com", "bob@example.com"])
+
+        again = self.client.put(vote_path, json={"value": 1}, headers=bob)
+        self.assertEqual(again.status_code, 200, again.text)
+        self.assertEqual(again.json(), {"up_count": 2, "down_count": 0, "my_vote": 1})
+        row = row_of("bob@example.com")
+        self.assertEqual((row.value, self._naive(row.updated_at)), (1, pinned))
+        self.assertEqual([i["email"] for i in list_voters(1).json()["items"]], order)
+
+        switch = self.client.put(vote_path, json={"value": -1}, headers=bob)
+        self.assertEqual(switch.status_code, 200, switch.text)
+        self.assertEqual(switch.json(), {"up_count": 1, "down_count": 1, "my_vote": -1})
+        row = row_of("bob@example.com")
+        self.assertEqual(row.value, -1)
+        self.assertGreater(self._naive(row.updated_at), pinned)
+        self.assertEqual([i["email"] for i in list_voters(-1).json()["items"]], ["bob@example.com"])
+
+        # Switching back moves it again; clearing still deletes the row.
+        row.updated_at = self.base
+        self.db.commit()
+        back = self.client.put(vote_path, json={"value": 1}, headers=bob)
+        self.assertEqual(back.json(), {"up_count": 2, "down_count": 0, "my_vote": 1})
+        self.assertGreater(self._naive(row_of("bob@example.com").updated_at), self._naive(self.base))
+        clear = self.client.put(vote_path, json={"value": 0}, headers=bob)
+        self.assertEqual(clear.json(), {"up_count": 1, "down_count": 0, "my_vote": 0})
+        self.db.expire_all()
+        self.assertEqual(
+            self.db.query(ThreadVoteV2).filter(ThreadVoteV2.voter_email == "bob@example.com").count(), 0
+        )
+
+    def test_thread_same_value_revote_keeps_the_vote_time(self) -> None:
+        self._check_same_value_then_switch(
+            f"/data/threads/{self.thread.id}/vote", self._thread_voters, lambda email: self._row(email)
+        )
+
+    def test_comment_same_value_revote_keeps_the_vote_time(self) -> None:
+        self._check_same_value_then_switch(
+            f"/data/threads/comments/{self.comment.id}/vote",
+            self._comment_voters,
+            lambda email: self._row(email, comment_id=self.comment.id),
+        )
+
+
+class VoterAccessParityTests(_ThreadFixture):
+    """L1b fix A: the voters routes resolve View As access inside their own
+    `asyncio.to_thread` (`dependencies.resolve_view_as_access_sync`) instead
+    of through `Depends(get_view_as_access)`. Same gate as `list_comments`:
+    for every access case below, both voters routes must answer exactly what
+    `list_comments` answers on the same thread (status and error body), so a
+    future drift between the two paths fails here. The one deliberate
+    difference is `anonymous`, refused on the voters routes (S2)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        now = thread_service._utc_now()
+        self.widget = self._seed_thread_widget("parity-widget")
+        self._grant(email="grantee@example.com", node=("component", self.widget.id))
+        self._grant(email="author@example.com", node=("component", self.widget.id))
+        # A granted sibling under the same gridstack reveals the enclosing
+        # tab to this caller without granting the thread widget.
+        sibling = ComponentV2(link="parity-sibling", title="s", type="text", gridstack_id=self.root_gridstack.id)
+        self.db.add(sibling)
+        self.db.commit()
+        self._grant(email="revealed@example.com", node=("component", sibling.id))
+
+        # View As: `pairs@example.com` holds (member, progA), granted on the
+        # widget, and (lead, progB), granted nowhere.
+        roles = {key: RoleV2(key=key, name=key.title(), is_public=False, is_system=False, created_at=now) for key in ("member", "lead", "outsider")}
+        scopes = {key: ScopeV2(key=key, name=key, is_universal=False, is_public=False, is_system=False, created_at=now) for key in ("progA", "progB")}
+        self.db.add_all([*roles.values(), *scopes.values()])
+        self.db.flush()
+        pairs_user = self._seed_hub_user("pairs@example.com")
+        for role, scope in (("member", "progA"), ("lead", "progB")):
+            self.db.add(RoleAssignmentV2(user_id=pairs_user.id, role_id=roles[role].id, scope_id=scopes[scope].id, created_at=now))
+        self.db.add(
+            ResourceGrantV2(component_id=self.widget.id, role_id=roles["member"].id, scope_id=scopes["progA"].id, level="view", created_at=now)
+        )
+        self.db.add(UserV2(work_email="removed@example.com", name="Removed", is_deleted=True, created_at=now))
+        self.db.commit()
+
+        self.threads = {
+            status: self._insert_thread(self.widget.id, author_email="author@example.com", status=status)
+            for status in ("approved", "pending", "rejected")
+        }
+        self.comments = {}
+        for status, thread in self.threads.items():
+            comment = ThreadCommentV2(
+                thread_id=thread.id, content="c", author_email="someone@example.com",
+                mentions=[], up_count=0, down_count=0, created_at=now,
+            )
+            self.db.add(comment)
+            self.db.commit()
+            self.db.refresh(comment)
+            self.comments[status] = comment
+        self.admin_headers = self._admin_auth("admin@example.com")
+
+        # Ancestor grants: on the root tab and on the hub, not on the widget.
+        self._grant(email="tab-grantee@example.com", node=("tab", self.root_tab_id))
+        self._grant(email="hub-grantee@example.com", node=("hub", self.hub.id))
+        # A Hub Admin may adopt (member, *) and (lead, *) through these edges.
+        hub_admin_role = self.db.query(RoleV2).filter(RoleV2.key == "hub_admin").one()
+        for child in ("member", "lead"):
+            self.db.add(RoleEdgeV2(parent_role_id=hub_admin_role.id, child_role_id=roles[child].id, created_at=now))
+        # Shared with directly AND holding (lead, progB), granted nowhere:
+        # the `direct_grants_user_id` branch of `get_view_as_access_sync`.
+        sharer = self._seed_hub_user("sharer@example.com")
+        self.db.add(RoleAssignmentV2(user_id=sharer.id, role_id=roles["lead"].id, scope_id=scopes["progB"].id, created_at=now))
+        self.db.add(ResourceGrantV2(component_id=self.widget.id, user_id=sharer.id, level="view", created_at=now))
+        # A row found by its alias email, granted on the widget.
+        aliased = UserV2(work_email="alias-work@example.com", alias_email="alias-me@example.com", name="Aliased", has_signed_in=True, created_at=now)
+        self.db.add(aliased)
+        self.db.flush()
+        self.db.add(ResourceGrantV2(component_id=self.widget.id, user_id=aliased.id, level="view", created_at=now))
+        self.db.commit()
+
+        # Known voters, one per side and target, for the 200 cases.
+        approved, approved_comment = self.threads["approved"], self.comments["approved"]
+        for email, value, thread_id, comment_id in (
+            ("thread-fan@example.com", 1, approved.id, None),
+            ("thread-critic@example.com", -1, approved.id, None),
+            ("comment-fan@example.com", 1, None, approved_comment.id),
+            ("comment-critic@example.com", -1, None, approved_comment.id),
+        ):
+            self.db.add(ThreadVoteV2(thread_id=thread_id, comment_id=comment_id, voter_email=email, value=value, created_at=now, updated_at=now))
+        self.db.commit()
+
+    # `_get_all`'s voters order: thread +1, thread -1, comment +1, comment -1.
+    EXPECTED_VOTERS = [
+        ["thread-fan@example.com"],
+        ["thread-critic@example.com"],
+        ["comment-fan@example.com"],
+        ["comment-critic@example.com"],
+    ]
+
+    def _seed_dormant(self, email: str) -> None:
+        """An existing row that has never signed in, granted on the widget."""
+        now = thread_service._utc_now()
+        row = UserV2(work_email=email, name="Dormant", has_signed_in=False, created_at=now)
+        self.db.add(row)
+        self.db.flush()
+        self.db.add(ResourceGrantV2(component_id=self.widget.id, user_id=row.id, level="view", created_at=now))
+        self.db.commit()
+
+    def _get_all(self, status: str, headers: dict, params: dict):
+        thread, comment = self.threads[status], self.comments[status]
+        comments = self.client.get(f"/data/threads/{thread.id}/comments", params=params, headers=headers)
+        voters = [
+            self.client.get(path, params={**params, "value": value}, headers=headers)
+            for path in (f"/data/threads/{thread.id}/voters", f"/data/threads/comments/{comment.id}/voters")
+            for value in (1, -1)
+        ]
+        return comments, voters
+
+    def test_voters_answer_exactly_what_list_comments_answers(self) -> None:
+        auth = self._auth
+        bad_token = {"Authorization": "Bearer not-a-jwt"}
+        # (case, thread status, headers, params, expected list_comments status)
+        cases = [
+            ("ungranted", "approved", auth("outsider@example.com"), {}, 403),
+            ("granted", "approved", auth("grantee@example.com"), {}, 200),
+            ("hub admin", "approved", self.admin_headers, {}, 200),
+            ("revealed sibling", "approved", auth("revealed@example.com"), {}, 403),
+            ("pending thread", "pending", auth("grantee@example.com"), {}, 404),
+            ("pending thread, its author", "pending", auth("author@example.com"), {}, 404),
+            ("rejected thread", "rejected", auth("grantee@example.com"), {}, 404),
+            ("hub admin, pending thread", "pending", self.admin_headers, {}, 404),
+            ("own access via role", "approved", auth("pairs@example.com"), {}, 200),
+            ("view as pair with the grant", "approved", auth("pairs@example.com"),
+             {"view_as": "member:progA", "view_as_from": "someone@example.com"}, 200),
+            ("view as pair without the grant", "approved", auth("pairs@example.com"), {"view_as": "lead:progB"}, 403),
+            ("view as both pairs", "approved", auth("pairs@example.com"), {"view_as": ["member:progA", "lead:progB"]}, 200),
+            ("view as pair not adoptable", "approved", auth("pairs@example.com"), {"view_as": "outsider:progA"}, 403),
+            ("view as pair, ungranted caller", "approved", auth("outsider@example.com"), {"view_as": "member:progA"}, 403),
+            ("view as malformed pair", "approved", auth("grantee@example.com"), {"view_as": "bogus"}, 400),
+            ("view as unknown keys", "approved", auth("grantee@example.com"), {"view_as": "nope:nowhere"}, 400),
+            ("view_as_from alone", "approved", auth("grantee@example.com"), {"view_as_from": "x@example.com"}, 200),
+            ("view as on a pending thread", "pending", auth("pairs@example.com"), {"view_as": "member:progA"}, 404),
+            ("bad token", "approved", bad_token, {}, 401),
+            ("no token", "approved", {}, {}, None),
+            ("soft-deleted user", "approved", auth("removed@example.com"), {}, 401),
+            ("external email with no row", "approved", auth("someone@outside-org.com"), {}, 401),
+            # Review follow-up: the branches the shared chain treats differently.
+            ("JWT-only Hub Admin, no assignment", "approved", auth("jwt-admin@example.com", roles=["Hub Admin"]), {}, 403),
+            ("hub admin with a granted pair", "approved", self.admin_headers, {"view_as": "member:progA"}, 200),
+            ("hub admin with an ungranted pair", "approved", self.admin_headers, {"view_as": "lead:progB"}, 403),
+            ("grant on the root tab", "approved", auth("tab-grantee@example.com"), {}, 200),
+            ("grant on the hub", "approved", auth("hub-grantee@example.com"), {}, 200),
+            ("direct share, no pairs", "approved", auth("sharer@example.com"), {}, 200),
+            ("direct share plus an ungranted pair", "approved", auth("sharer@example.com"), {"view_as": "lead:progB"}, 200),
+            ("mixed-case JWT email", "approved", auth("Grantee@Example.COM"), {}, 200),
+            ("alias-email JWT", "approved", auth("alias-me@example.com"), {}, 200),
+            ("never signed in before", "approved", auth("dormant-table@example.com"), {}, 200),
+            ("blank view_as", "approved", auth("grantee@example.com"), {"view_as": ""}, 200),
+            ("blank view_as, ungranted", "approved", auth("outsider@example.com"), {"view_as": ""}, 403),
+        ]
+        self._seed_dormant("dormant-table@example.com")
+        for name, status, headers, params, expected in cases:
+            with self.subTest(case=name):
+                comments, voters = self._get_all(status, headers, params or {})
+                if expected is not None:
+                    self.assertEqual(comments.status_code, expected, comments.text)
+                for resp, expected_emails in zip(voters, self.EXPECTED_VOTERS):
+                    self.assertEqual(resp.status_code, comments.status_code, resp.text)
+                    if comments.status_code == 200:
+                        body, ref = resp.json(), comments.json()
+                        self.assertEqual((body["view_as"], body["view_as_from"]), (ref["view_as"], ref["view_as_from"]))
+                        self.assertEqual([i["email"] for i in body["items"]], expected_emails)
+                    else:
+                        self.assertEqual(resp.json(), comments.json())
+
+    def test_a_never_signed_in_row_is_flipped_by_either_path(self) -> None:
+        """`_ensure_hub_user`'s `has_signed_in` flip (and its commit) runs
+        through each route on its own, voters included."""
+        thread, comment = self.threads["approved"], self.comments["approved"]
+        paths = {
+            "comments": (f"/data/threads/{thread.id}/comments", {}),
+            "thread voters": (f"/data/threads/{thread.id}/voters", {"value": 1}),
+            "comment voters": (f"/data/threads/comments/{comment.id}/voters", {"value": 1}),
+        }
+        for i, (name, (path, params)) in enumerate(paths.items()):
+            email = f"dormant-{i}@example.com"
+            self._seed_dormant(email)
+            with self.subTest(route=name):
+                resp = self.client.get(path, params=params, headers=self._auth(email))
+                self.assertEqual(resp.status_code, 200, resp.text)
+                self.db.expire_all()
+                row = self.db.query(UserV2).filter(UserV2.matches_email(email)).one()
+                self.assertTrue(row.has_signed_in, "the request did not flip has_signed_in")
+
+    def test_anonymous_is_the_one_deliberate_difference(self) -> None:
+        for params in ({"anonymous": "true"}, {"anonymous": "true", "view_as": "member:progA"}):
+            with self.subTest(params=params):
+                comments, voters = self._get_all("approved", self._auth("pairs@example.com"), params)
+                self.assertEqual(comments.status_code, 200, comments.text)
+                for resp in voters:
+                    self.assertEqual(resp.status_code, 403, resp.text)
+                    self.assertEqual(resp.json(), {"detail": "The reactions list is not available in anonymous view."})
+
+    def test_a_caller_with_no_users_row_is_provisioned_by_either_path(self) -> None:
+        """Each route on its own provisions a first-time org-domain caller
+        (the `_ensure_hub_user` commit, now run in the worker thread) and
+        then answers the same 403 for that ungranted caller."""
+        thread, comment = self.threads["approved"], self.comments["approved"]
+        paths = {
+            "comments": (f"/data/threads/{thread.id}/comments", {}),
+            "thread voters": (f"/data/threads/{thread.id}/voters", {"value": 1}),
+            "comment voters": (f"/data/threads/comments/{comment.id}/voters", {"value": 1}),
+        }
+        for i, (name, (path, params)) in enumerate(paths.items()):
+            email = f"first-timer-{i}@example.com"
+            with self.subTest(route=name):
+                self.db.expire_all()
+                self.assertIsNone(self.db.query(UserV2).filter(UserV2.matches_email(email)).first())
+                resp = self.client.get(path, params=params, headers=self._auth(email))
+                self.assertEqual(resp.status_code, 403, resp.text)
+                self.db.expire_all()
+                row = self.db.query(UserV2).filter(UserV2.matches_email(email)).first()
+                self.assertIsNotNone(row, "the request did not provision the caller")
+                self.assertTrue(row.has_signed_in)
+
+
+class VotersResolveAccessOffTheLoopTests(_VoterFixture):
+    """L1b fix A: on the voters routes the hub-user resolution, the View As
+    verification and the access resolution run in a worker thread, not on
+    the event loop. Detected by whether the spied function sees a running
+    event loop; `list_comments` (still on the `Depends` path) is the
+    control that shows the detector does see the loop."""
+
+    @staticmethod
+    def _on_loop() -> bool:
+        import asyncio
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        return True
+
+    def _spy(self, target, name: str, seen: dict) -> None:
+        original = getattr(target, name)
+
+        def recorder(*args, **kwargs):
+            seen.setdefault(name, []).append(self._on_loop())
+            return original(*args, **kwargs)
+
+        patcher = mock.patch.object(target, name, side_effect=recorder)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _spy_resolvers(self) -> dict:
+        from app import dependencies
+
+        seen: dict[str, list[bool]] = {}
+        self._spy(dependencies, "_ensure_hub_user", seen)
+        self._spy(dependencies, "is_hub_admin", seen)
+        self._spy(dependencies, "resolve_viewer_access", seen)
+        self._spy(dependencies.view_as_service, "resolve_view_as_selection", seen)
+        self._spy(dependencies.view_as_service, "resolve_view_as_access", seen)
+        self._spy(thread_service, "list_voters_for_thread", seen)
+        self._spy(thread_service, "list_voters_for_comment", seen)
+        return seen
+
+    def _seed_pair(self) -> None:
+        now = thread_service._utc_now()
+        role = RoleV2(key="member", name="Member", is_public=False, is_system=False, created_at=now)
+        scope = ScopeV2(key="progA", name="progA", is_universal=False, is_public=False, is_system=False, created_at=now)
+        self.db.add_all([role, scope])
+        self.db.flush()
+        viewer = self.db.query(UserV2).filter(UserV2.matches_email("viewer@example.com")).one()
+        self.db.add(RoleAssignmentV2(user_id=viewer.id, role_id=role.id, scope_id=scope.id, created_at=now))
+        self.db.add(ResourceGrantV2(component_id=self.component.id, role_id=role.id, scope_id=scope.id, level="view", created_at=now))
+        self.db.commit()
+
+    def test_access_resolution_runs_in_a_worker_thread(self) -> None:
+        self._seed_pair()
+        self._vote("bob@example.com", 1)
+        seen = self._spy_resolvers()
+        for get in (self._thread_voters, self._comment_voters):
+            for params in ({}, {"view_as": "member:progA"}):
+                with self.subTest(route=get.__name__, params=params):
+                    resp = get(1, **params)
+                    self.assertEqual(resp.status_code, 200, resp.text)
+        for name in (
+            "_ensure_hub_user",
+            "is_hub_admin",
+            "resolve_viewer_access",
+            "resolve_view_as_selection",
+            "resolve_view_as_access",
+            "list_voters_for_thread",
+            "list_voters_for_comment",
+        ):
+            with self.subTest(spy=name):
+                self.assertTrue(seen.get(name), f"{name} never ran")
+                self.assertEqual(set(seen[name]), {False}, f"{name} ran on the event loop")
+
+    def test_control_list_comments_still_resolves_on_the_loop(self) -> None:
+        """The same spies DO see the loop on the unchanged `Depends` path:
+        proves the detector works, and that `list_comments` was not moved."""
+        self._seed_pair()
+        seen = self._spy_resolvers()
+        for params in ({}, {"view_as": "member:progA"}):
+            resp = self.client.get(f"/data/threads/{self.thread.id}/comments", params=params, headers=self.viewer)
+            self.assertEqual(resp.status_code, 200, resp.text)
+        for name in ("_ensure_hub_user", "is_hub_admin", "resolve_viewer_access", "resolve_view_as_selection", "resolve_view_as_access"):
+            with self.subTest(spy=name):
+                self.assertTrue(seen.get(name), f"{name} never ran")
+                self.assertEqual(set(seen[name]), {True}, f"{name} did not run on the event loop")
+
+    def test_errors_raised_in_the_worker_thread_reach_the_client_unchanged(self) -> None:
+        """An HTTPException from inside `asyncio.to_thread` (View As 400,
+        the 401 for a removed account, the service's 403/404) keeps its
+        status, body and headers."""
+        self.db.add(UserV2(work_email="removed@example.com", name="Removed", is_deleted=True))
+        self.db.commit()
+        outsider = self._auth("outsider@example.com", roles=["Hub Member"])
+        for get in (self._thread_voters, self._comment_voters):
+            with self.subTest(route=get.__name__):
+                bad = get(1, view_as="bogus")
+                self.assertEqual(bad.status_code, 400, bad.text)
+                self.assertEqual(bad.json()["detail"]["code"], "view_as_invalid_pairs")
+                removed = get(1, headers=self._auth("removed@example.com"))
+                self.assertEqual(removed.status_code, 401, removed.text)
+                self.assertEqual(removed.json()["detail"], {"code": "user_removed", "message": "Your account was removed."})
+                self.assertEqual(get(1, headers=outsider).status_code, 403)
+        self.assertEqual(self.client.get("/data/threads/999999/voters", params={"value": 1}, headers=self.viewer).status_code, 404)
+
+
+class VotersQueryContractTests(_ThreadFixture):
+    """L1b fix A must not change the voters routes' query contract. The
+    expected list is what L1 (commit 76f2637) exposed; the View As
+    parameters must also stay identical to `list_comments`', which still
+    reads them through `get_view_as_selection`."""
+
+    EXPECTED = [
+        ("value", "query", True),
+        ("cursor", "query", False),
+        ("anonymous", "query", False),
+        ("view_as", "query", False),
+        ("view_as_from", "query", False),
+    ]
+
+    def test_parameters_and_security_are_unchanged(self) -> None:
+        spec = self.client.app.openapi()
+        comments = {p["name"]: p for p in spec["paths"]["/data/threads/{thread_id}/comments"]["get"]["parameters"]}
+        for path, id_name in (
+            ("/data/threads/{thread_id}/voters", "thread_id"),
+            ("/data/threads/comments/{comment_id}/voters", "comment_id"),
+        ):
+            with self.subTest(path=path):
+                operation = spec["paths"][path]["get"]
+                params = operation["parameters"]
+                self.assertEqual(
+                    [(p["name"], p["in"], p.get("required", False)) for p in params],
+                    [(id_name, "path", True), *self.EXPECTED],
+                )
+                self.assertEqual(operation.get("security"), [{"HTTPBearer": []}])
+                by_name = {p["name"]: p for p in params}
+                for shared in ("cursor", "anonymous", "view_as", "view_as_from"):
+                    self.assertEqual(by_name[shared], comments[shared], shared)
+                side = "Which side to list: 1 = likes, -1 = dislikes."
+                self.assertEqual(
+                    by_name["value"],
+                    {
+                        "name": "value",
+                        "in": "query",
+                        "required": True,
+                        "description": side,
+                        "schema": {"description": side, "enum": [1, -1], "title": "Value", "type": "integer"},
+                    },
+                )
+
+
+# ---------------------------------------------------------
 # Keyset pagination (plan §4.3, finding E10)
 # ---------------------------------------------------------
 
@@ -2005,6 +2882,340 @@ class PreviewExcerptTests(unittest.TestCase):
             self.assertLessEqual(len(excerpt), 1501)
 
 
+def _nonws(text: str) -> str:
+    return "".join(text.split())
+
+
+class CardPreviewTests(unittest.TestCase):
+    """plan_thread_reactions_list_and_card_body P1 — the structured preview."""
+
+    CAP = thread_service.CARD_PREVIEW_MAX_CHARS
+    MAX_OUT = thread_service.CARD_PREVIEW_MAX_OUTPUT_CHARS
+
+    def _p(self, body: str) -> tuple[str, bool]:
+        return thread_service.generate_card_preview(body)
+
+    def _assert_invariants(self, body: str, label: str = "") -> tuple[str, bool]:
+        """Bound, non-empty for visible text, and `truncated` iff visible
+        (non-whitespace) content was dropped."""
+        text, truncated = self._p(body)
+        self.assertLessEqual(len(text), self.MAX_OUT, label)
+        if body.strip():
+            self.assertTrue(text.strip(), label)
+        if not truncated:
+            self.assertEqual(_nonws(text), _nonws(body), label)
+        elif "`" not in body and "~" not in body:  # no closing fence appended
+            self.assertTrue(_nonws(body).startswith(_nonws(text)), label)
+            self.assertLess(len(_nonws(text)), len(_nonws(body)), label)
+        return text, truncated
+
+    def test_max_output_constant_is_cap_plus_closer(self) -> None:
+        self.assertEqual(self.MAX_OUT, self.CAP + 1 + 8 + 32)
+
+    def test_short_body_is_returned_whole_and_not_truncated(self) -> None:
+        body = "# Title\n\n- one\n- two\n\n> quote\n\n```py\nx = 1\n```\n"
+        self.assertEqual(self._p(body), (body, False))
+        self.assertEqual(self._p(""), ("", False))
+
+    def test_block_syntax_is_kept(self) -> None:
+        body = "## H\n\n| a | b |\n|---|---|\n| 1 | 2 |"
+        self.assertEqual(self._p(body)[0], body)
+
+    def test_exact_cap_is_whole_and_cap_plus_one_is_truncated(self) -> None:
+        at_cap = "a" * self.CAP
+        self.assertEqual(self._p(at_cap), (at_cap, False))
+        text, truncated = self._p(("word " * 400)[: self.CAP + 1])
+        self.assertTrue(truncated)
+        self.assertLessEqual(len(text), self.CAP)
+
+    def test_overflow_of_only_whitespace_is_not_truncated(self) -> None:
+        body = ("a" * (self.CAP - 5)) + " " * 50
+        text, truncated = self._p(body)
+        self.assertFalse(truncated)
+        self.assertEqual(text, "a" * (self.CAP - 5))
+
+    def test_cut_at_a_line_boundary(self) -> None:
+        lines = [f"line number {i:03d} with some text" for i in range(100)]
+        text, truncated = self._p("\n".join(lines))
+        self.assertTrue(truncated)
+        self.assertLessEqual(len(text), self.CAP)
+        for kept in text.split("\n"):
+            self.assertIn(kept, lines)  # no line was cut in half
+
+    def test_cut_at_whitespace_when_there_is_no_line_break(self) -> None:
+        words = [f"w{i:04d}" for i in range(600)]
+        text, truncated = self._p(" ".join(words))
+        self.assertTrue(truncated)
+        self.assertTrue(set(text.split(" ")) <= set(words))
+
+    def test_line_break_at_or_above_the_floor_is_used(self) -> None:
+        text, truncated = self._p("x" * 800 + "\n" + "word " * 400)
+        self.assertTrue(truncated)
+        self.assertEqual(text, "x" * 800)
+
+    def test_line_break_below_the_floor_falls_back_to_whitespace(self) -> None:
+        text, truncated = self._p("x" * 700 + "\n" + "word " * 400)
+        self.assertTrue(truncated)
+        self.assertGreater(len(text), self.CAP - 20)
+        self.assertTrue(text.endswith("word"))
+
+    def test_single_line_without_whitespace_is_hard_cut_not_empty(self) -> None:
+        text, truncated = self._p("x" * 5000)
+        self.assertTrue(truncated)
+        self.assertEqual(text, "x" * self.CAP)
+
+    def test_crlf_body_has_no_dangling_carriage_return(self) -> None:
+        for body in ("line of text\r\n" * 200, "word \r\n" * 400, "a\r\n" + "word " * 400):
+            text, truncated = self._p(body)
+            self.assertTrue(truncated)
+            self.assertFalse(text.endswith("\r"), repr(text[-5:]))
+        text, _ = self._p("```\r\n" + "code\r\n" * 400)
+        self.assertTrue(text.endswith("\n```"))
+
+    # --- code fences ---
+
+    def test_open_fence_is_closed(self) -> None:
+        body = "intro\n```python\n" + "\n".join(f"x = {i}" for i in range(400))
+        text, truncated = self._p(body)
+        self.assertTrue(truncated)
+        self.assertTrue(text.endswith("\n```"))
+        self.assertEqual(sum(1 for ln in text.split("\n") if ln.startswith("```")), 2)
+
+    def test_tilde_and_long_fences_are_closed_with_matching_marks(self) -> None:
+        for opener in ("~~~", "`````", "~~~~~~"):
+            body = f"{opener}\n" + "\n".join(f"row {i}" for i in range(400))
+            text, _ = self._p(body)
+            self.assertTrue(text.endswith("\n" + opener), opener)
+
+    def test_closed_fence_is_not_closed_twice(self) -> None:
+        body = "```\ncode\n```\n" + "\n".join(f"para {i}" for i in range(400))
+        text, truncated = self._p(body)
+        self.assertTrue(truncated)
+        self.assertEqual(sum(1 for ln in text.split("\n") if ln.startswith("```")), 2)
+        self.assertFalse(text.endswith("```\n```"))
+
+    def test_fence_inside_a_blockquote_is_closed_with_the_same_prefix(self) -> None:
+        text, truncated = self._p("> ```\n" + "> code line\n" * 200)
+        self.assertTrue(truncated)
+        self.assertTrue(text.endswith("\n> ```"))
+
+    def test_fence_with_a_long_prefix_is_not_closed_and_output_stays_bounded(self) -> None:
+        for prefix, closed in ((">" * 8, True), (">" * 9, False)):
+            body = prefix + "```\n" + "code\n" * 400
+            text, _ = self._p(body)
+            self.assertEqual(text.endswith("\n" + prefix + "```"), closed, prefix)
+            self.assertLessEqual(len(text), self.MAX_OUT)
+        text, _ = self._p(">" * 1400 + "```\n" + "code\n" * 100)
+        self.assertLessEqual(len(text), self.CAP)
+
+    def test_fence_longer_than_the_limit_is_not_closed(self) -> None:
+        text, _ = self._p("`" * 40 + "\n" + "code\n" * 400)
+        self.assertFalse(text.endswith("`" * 40))
+        self.assertLessEqual(len(text), self.CAP)
+
+    def test_backtick_fence_info_with_backtick_is_not_a_fence(self) -> None:
+        self.assertIsNone(thread_service._open_code_fence("```a`b\ntext"))
+        self.assertEqual(thread_service._open_code_fence("~~~a`b\ntext")[:2], ("~", 3))
+
+    def test_half_link_drop_is_skipped_inside_an_open_fence(self) -> None:
+        body = "```\n" + ("z " * 740) + "x = a[i" + " tail" * 50
+        with mock.patch.object(thread_service, "_drop_trailing_half_link") as drop:
+            text, _ = self._p(body)
+        drop.assert_not_called()
+        self.assertTrue(text.endswith("\n```"))
+
+    # --- half links ---
+
+    def test_half_link_label_cut_is_dropped(self) -> None:
+        body = ("w " * 740) + "see [a long label here](https://example.org/x) " + "tail " * 200
+        text, truncated = self._p(body)
+        self.assertTrue(truncated)
+        self.assertNotIn("[", text)
+
+    def test_cut_url_is_dropped_even_far_from_the_end(self) -> None:
+        text, truncated = self._p("x" * 10 + "[l](" + "u" * 1600)
+        self.assertTrue(truncated)
+        self.assertEqual(text, "x" * 10)
+        self.assertEqual(
+            thread_service._drop_trailing_half_link("see [label](https://exa", False), "see"
+        )
+        self.assertEqual(
+            thread_service._drop_trailing_half_link("hi ![alt](https://e", True), "hi"
+        )
+
+    def test_dangling_bang_is_dropped_with_the_image(self) -> None:
+        self.assertEqual(thread_service._drop_trailing_half_link("hi ![alt text", False), "hi")
+
+    def test_complete_bracket_text_is_kept_after_a_line_or_word_cut(self) -> None:
+        for kept in ("see note [^1]", "arr[i]", "[click][1]", "- [ ]", "- [ ] todo", "see [ok]"):
+            self.assertEqual(thread_service._drop_trailing_half_link(kept, False), kept)
+
+    def test_complete_bracket_at_a_hard_cut_may_be_a_link_head(self) -> None:
+        self.assertEqual(thread_service._drop_trailing_half_link("see [ok]", True), "see")
+
+    def test_half_link_never_empties_the_preview(self) -> None:
+        for body in (
+            "[" + "word " * 400,
+            "Range [0, 10) " + "word " * 400,
+            "intro\n[" + "word " * 400,
+        ):
+            text, truncated = self._p(body)
+            self.assertTrue(truncated)
+            self.assertGreater(len(text), 100)
+        text, _ = self._p("Range [0, 10) " + "word " * 400)
+        self.assertTrue(text.startswith("Range [0, 10) word"))
+
+    def test_far_stray_bracket_is_ordinary_text(self) -> None:
+        text, _ = self._p("note [ " + "word " * 400)
+        self.assertIn("note [", text)
+
+    def test_color_directive_cut_in_half_is_dropped(self) -> None:
+        self.assertEqual(
+            thread_service._drop_trailing_half_link("hello :color[red wor", False), "hello"
+        )
+
+    def test_complete_link_ending_exactly_at_a_hard_cut_is_kept(self) -> None:
+        body = "x" * 1483 + "[a](http://e.org)" + "tail" * 10
+        text, truncated = self._p(body)
+        self.assertTrue(truncated)
+        self.assertEqual(text, "x" * 1483 + "[a](http://e.org)")
+
+    # --- block syntax created by a mid-line cut ---
+
+    def test_mid_line_cut_cannot_leave_a_setext_or_table_separator(self) -> None:
+        for marker, header in (("---", "Normal sentence"), ("===", "Normal sentence"),
+                               ("|---|---|", "a | b"), ("***", "Normal sentence")):
+            body = f"{header}\n{marker} " + "w" * 1490 + " tail"
+            text, truncated = self._p(body)
+            self.assertTrue(truncated, marker)
+            self.assertEqual(text, header, marker)
+
+    def test_complete_rule_line_kept_after_a_line_cut(self) -> None:
+        text, _ = self._p("x" * 800 + "\n---\n" + "word " * 400)
+        self.assertTrue(text.endswith("\n---"))
+
+    def test_noise_line_is_kept_when_it_is_the_only_content(self) -> None:
+        text, truncated = self._p("-" * 5 + " " + "-" * 2000)
+        self.assertTrue(truncated)
+        self.assertTrue(text.strip())
+
+    # --- truncated iff content dropped; blank-prefix fallback ---
+
+    def test_leading_whitespace_run_does_not_fake_truncation(self) -> None:
+        self.assertEqual(self._p("\t" * 1501 + "x"), ("x", False))
+        text, truncated = self._p(" " * 100 + "x" * 1450)
+        self.assertEqual((text, truncated), ("x" * 1450, False))
+        text, truncated = self._p(" " * 100 + "word " * 400)
+        self.assertTrue(truncated)
+        self.assertTrue(text.startswith(" " * 100 + "word"))  # indentation kept
+
+    def test_invariants_hold_for_many_shapes(self) -> None:
+        import random
+
+        rng = random.Random(1234)
+        pieces = ["word", " ", " ", "\n", "\r\n", "\t", "[", "]", "(", ")", "!", "-", "|",
+                  "=", "*", ":color[", "](http://e.org/", "@RoyAbdelnour", "\U0001F600",
+                  "‍", "x" * 40, "- [ ] ", "> ", "# "]
+        fence_pieces = pieces + ["```\n", "~~~\n", "```py\n", "\n```\n"]
+        for n in range(400):
+            source = fence_pieces if n % 2 else pieces
+            body = "".join(rng.choice(source) for _ in range(rng.randint(1, 1200)))
+            self._assert_invariants(body, f"random {n}")
+        for body in (
+            "[" + "word " * 400, "Range [0, 10) " + "word " * 400, "intro\n[" + "word " * 400,
+            "\t" * 1501 + "x", " " * 100 + "x" * 1450, ">" * 1400 + "```\n" + "code\n" * 100,
+            "Normal sentence\n--- " + "w" * 1490 + " tail", "- [ ]" + " word" * 400,
+        ):
+            self._assert_invariants(body)
+
+    # --- misc ---
+
+    def test_non_bmp_characters_around_the_cap(self) -> None:
+        emoji = "\U0001F600"
+        for offset in (-2, -1, 0, 1, 2):
+            body = ("a" * (self.CAP + offset)) + emoji * 10
+            text, _ = self._p(body)
+            self.assertLessEqual(len(text), self.CAP)
+            text.encode("utf-8")  # valid text, no lone surrogate
+        text, truncated = self._p(emoji * 5000)
+        self.assertTrue(truncated)
+        self.assertEqual(text, emoji * self.CAP)
+
+    def test_mention_token_at_a_whitespace_cut_is_not_split(self) -> None:
+        words = {"a", "@RoyAbdelnour", "and", "more", "words", "after"}
+        for pad in range(0, 24):
+            text, truncated = self._p(("b" * pad) + " " + ("a " * 745) + "@RoyAbdelnour and more words after")
+            if truncated:
+                last = text.split()[-1]
+                self.assertTrue(last in words or last.startswith("b"), last)
+
+    def test_pathological_inputs_finish_fast_bounded_and_non_empty(self) -> None:
+        import time
+
+        hostile = (
+            "`" * 6000,
+            "~" * 6000,
+            "[" * 6000,
+            ("[" * 2000) + "](" * 1000,
+            "[a](" * 1500,
+            ":color[" * 1000,
+            "```\n" * 2000,
+            "```" * 2000,
+            "> " * 3000,
+            "[a" * 3000,
+            "x" * 5000,
+            ("\n" * 4999) + "x",
+            (" " * 4999) + "x",
+            ">" * 1400 + "```\n" + "code\n" * 600,
+            "![" * 3000,
+            "-" * 5000,
+        )
+        for body in hostile:
+            start = time.perf_counter()
+            text, _ = self._p(body)
+            self.assertLess(time.perf_counter() - start, 0.1, body[:12])
+            self.assertLessEqual(len(text), self.MAX_OUT, body[:12])
+            if body.strip():
+                self.assertTrue(text.strip(), body[:12])
+
+    def test_content_excerpt_is_unchanged(self) -> None:
+        body = "# Title\n\n> quoted\n\n- one\n- two\n\n```\ncode\n```\n---\nend"
+        self.assertEqual(
+            thread_service.generate_preview_excerpt(body), "Title quoted one two code end"
+        )
+
+
+class CardPreviewEndpointTests(_ThreadFixture):
+    def test_list_carries_both_new_fields_and_excerpt_is_unchanged(self) -> None:
+        component = self._seed_thread_widget("card-preview-widget")
+        long_body = "# Head\n\n" + ("lorem ipsum dolor sit amet\n" * 200)
+        short = self._insert_thread(component.id, title="Short", content="# Hi\n\n- a")
+        longer = self._insert_thread(component.id, title="Long", content=long_body)
+        resp = self.client.get(
+            "/data/threads/component/card-preview-widget",
+            headers=self._member_auth("bob@example.com"),
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        by_id = {item["id"]: item for item in resp.json()["items"]}
+        self.assertEqual(by_id[short.id]["content_preview"], "# Hi\n\n- a")
+        self.assertFalse(by_id[short.id]["content_truncated"])
+        self.assertTrue(by_id[longer.id]["content_truncated"])
+        self.assertLessEqual(len(by_id[longer.id]["content_preview"]), 1500)
+        self.assertEqual(
+            by_id[longer.id]["content_excerpt"], thread_service.generate_preview_excerpt(long_body)
+        )
+        # The thread detail carries it too (the widget rebuilds a list row
+        # from it after an in-modal edit).
+        detail = self.client.get(
+            f"/data/threads/{longer.id}", headers=self._member_auth("bob@example.com")
+        )
+        self.assertEqual(detail.status_code, 200, detail.text)
+        self.assertEqual(
+            detail.json()["content_preview"], by_id[longer.id]["content_preview"]
+        )
+        self.assertTrue(detail.json()["content_truncated"])
+
+
 # ---------------------------------------------------------
 # GET/POST /notifications* (plan §4.1, §4.5, §7.2) — the read side + mark-
 # read, exercised through the real router.
@@ -2257,6 +3468,12 @@ class ThreadAccessControlTests(_ThreadFixture):
             ("PATCH", f"/data/threads/comments/{self.comment.id}", {"content": "x"}),
             ("PUT", f"/data/threads/{self.thread.id}/vote", {"value": 1}),
             ("PUT", f"/data/threads/comments/{self.comment.id}/vote", {"value": 1}),
+            # The two voters reads (plan_thread_reactions_list_and_card_body_
+            # 2026-12-05.md L1), both sides.
+            ("GET", f"/data/threads/{self.thread.id}/voters?value=1", None),
+            ("GET", f"/data/threads/{self.thread.id}/voters?value=-1", None),
+            ("GET", f"/data/threads/comments/{self.comment.id}/voters?value=1", None),
+            ("GET", f"/data/threads/comments/{self.comment.id}/voters?value=-1", None),
         ]
         for method, path, json_body in cases:
             with self.subTest(method=method, path=path):
@@ -2271,11 +3488,26 @@ class ThreadAccessControlTests(_ThreadFixture):
         self.assertEqual(detail.status_code, 200, detail.text)
         comments = self.client.get(f"/data/threads/{self.thread.id}/comments", headers=headers)
         self.assertEqual(comments.status_code, 200, comments.text)
+        for path in (
+            f"/data/threads/{self.thread.id}/voters",
+            f"/data/threads/comments/{self.comment.id}/voters",
+        ):
+            for value in (1, -1):
+                with self.subTest(path=path, value=value):
+                    voters = self.client.get(path, params={"value": value}, headers=headers)
+                    self.assertEqual(voters.status_code, 200, voters.text)
 
     def test_admin_bypasses_without_any_grant(self) -> None:
         headers = self._admin_auth("admin@example.com")
         resp = self.client.get(f"/data/threads/component/{self.component.link}", headers=headers)
         self.assertEqual(resp.status_code, 200, resp.text)
+        for path in (
+            f"/data/threads/{self.thread.id}/voters",
+            f"/data/threads/comments/{self.comment.id}/voters",
+        ):
+            with self.subTest(path=path):
+                voters = self.client.get(path, params={"value": 1}, headers=headers)
+                self.assertEqual(voters.status_code, 200, voters.text)
 
     def test_both_deletes_require_hub_admin_not_merely_a_grant(self) -> None:
         """A caller who is `is_granted` — even a direct grant — is still not
@@ -2342,6 +3574,27 @@ class RevealedTabDoesNotGrantThreadContentTests(_ThreadFixture):
 
         resp = self.client.get(f"/data/threads/{self.thread.id}", headers=headers)
         self.assertEqual(resp.status_code, 403, resp.text)
+
+    def test_voters_next_to_a_revealed_sibling_are_still_refused(self) -> None:
+        now = thread_service._utc_now()
+        self.db.add(
+            ThreadVoteV2(
+                thread_id=self.thread.id, voter_email="voter@example.com", value=1,
+                created_at=now, updated_at=now,
+            )
+        )
+        comment = ThreadCommentV2(
+            thread_id=self.thread.id, content="c", author_email="someone-else@example.com",
+            mentions=[], up_count=0, down_count=0, created_at=now,
+        )
+        self.db.add(comment)
+        self.db.commit()
+        headers = self._auth("revealed-viewer@example.com")
+        for path in (f"/data/threads/{self.thread.id}/voters", f"/data/threads/comments/{comment.id}/voters"):
+            with self.subTest(path=path):
+                resp = self.client.get(path, params={"value": 1}, headers=headers)
+                self.assertEqual(resp.status_code, 403, resp.text)
+                self.assertNotIn("voter@example.com", resp.text)
 
 
 class NotificationAccessControlTests(_ThreadFixture):

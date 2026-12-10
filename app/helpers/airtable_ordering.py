@@ -102,7 +102,12 @@ def restrict_order_to_fields(
 
 
 def default_group_is_valid(stored: dict[str, Any] | None) -> bool:
-    """Whether the stored `defaultGroup` is usable, for the `/rows/full` gate.
+    """Whether the `defaultGroup` is usable, for the `/rows/full` gate.
+
+    The router passes the RESOLVED settings (columns and group in one
+    format, gap-fix plan G3.5), so this is a plain comparison with no alias
+    logic. The browser no longer mirrors it: it asks whenever the group is
+    well-formed and this check decides.
 
     With `selectedColumns` set, the field must be one of them. Without it,
     every discovered column is displayed and the router can't know the

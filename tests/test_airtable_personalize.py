@@ -87,6 +87,7 @@ from app.services.gridstack_service import (  # noqa: E402
     create_tab_v2,
 )
 from app.services.nav_tab_service import create_nav_tab_v2, get_nav_tab_by_document_id  # noqa: E402
+from tests._real_admin import seed_real_admin  # noqa: E402
 
 FAKE_URL = "https://airtable.com/appFAKE00000000AA/tblFAKE00000000BB/viwFAKE00000000CC"
 
@@ -548,8 +549,14 @@ class AirtableComponentAccessControlTests(_AirtableAccessControlFixture):
         full_rows_widget = self._seed_widget(
             "ac-rows-full-widget-2", extra_data={"viewerControlsEnabled": True}
         )
-        for widget in (rows_widget, metric_widget, chart_widget, full_rows_widget):
+        for widget in (metric_widget, full_rows_widget):
             self._grant(email=self.GRANTED, node=("component", widget.id))
+        # The two previews (link shape) need EDIT since PF-1
+        # (plan_airtable_program_filter_2026-11-25.md §4.8); edit implies
+        # view, so the GET routes on these two widgets still pass too.
+        # View-only callers on the previews: AirtablePreviewRequiresEditTests.
+        for widget in (rows_widget, chart_widget):
+            self._grant(email=self.GRANTED, node=("component", widget.id), level="edit")
 
         with self._patched():
             self.assertEqual(
@@ -747,6 +754,150 @@ class AirtableComponentAccessControlTests(_AirtableAccessControlFixture):
             {"parent_child_roles": 1, "parent_child_scopes": 1},
             f"RbacClosures should be built exactly once for this request, got {counts}",
         )
+
+
+class AirtablePreviewRequiresEditTests(_AirtableAccessControlFixture):
+    """plan_airtable_program_filter_2026-11-25.md §4.8 / PF-1.
+
+    The two editor previews (`/component/preview`, `/component/chart/preview`)
+    take `personalizeEnabled`, `filters` and `selectedColumns` from the
+    REQUEST BODY, then read with the widget's STORED token when given a
+    `link`. Gated on view only, any viewer could send
+    `personalizeEnabled: false` and read up to 100 unfiltered rows (or the
+    chart's aggregates) of a personalized widget. The `link` shape now needs
+    EDIT on the component; a viewer gets the same 404 as a stranger. The
+    own-token shape (`pat` + `sourceUrl`) resolves no component and is
+    unchanged."""
+
+    VIEWER = "viewer@example.com"
+    EDITOR = "editor@example.com"
+    ADMIN = "admin@example.com"
+
+    TABLE_LINK = "pf1-table-widget"
+    CHART_LINK = "pf1-chart-widget"
+
+    _PERSONALIZED = {"personalizeEnabled": True, "personalizeColumn": "Email"}
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.table = self._seed_widget(self.TABLE_LINK, extra_data=self._PERSONALIZED)
+        self.chart = self._seed_widget(
+            self.CHART_LINK,
+            widget_type=AIRTABLE_CHART_WIDGET_TYPE,
+            extra_data={**self._PERSONALIZED, "groupField": "Name", "aggregation": "count"},
+        )
+
+    # -- request helpers -----------------------------------------------------
+
+    def _table_preview(self, headers: dict, link: str | None = None):
+        with self._patched():
+            return self.client.post(
+                "/data/airtable/component/preview",
+                json={"link": link or self.TABLE_LINK, "personalizeEnabled": False},
+                headers=headers,
+            )
+
+    def _chart_preview(self, headers: dict, link: str | None = None):
+        with self._patched():
+            return self.client.post(
+                "/data/airtable/component/chart/preview",
+                json={
+                    "link": link or self.CHART_LINK,
+                    "groupField": "Name",
+                    "aggregation": "count",
+                    "personalizeEnabled": False,
+                },
+                headers=headers,
+            )
+
+    def _admin_auth(self) -> dict:
+        # Phase 3: the JWT claim alone admits nobody; seed the real
+        # (hub_admin, universal) assignment too.
+        seed_real_admin(self._session_factory, self.ADMIN)
+        return self._auth(self.ADMIN, roles=["Hub Admin"])
+
+    def _assert_not_found(self, resp) -> None:
+        self.assertEqual(resp.status_code, 404, resp.text)
+        self.assertEqual(resp.json().get("detail"), "Airtable component not found")
+
+    # -- view-only: the bypass this step closes -----------------------------
+
+    def test_viewer_cannot_bypass_personalization_via_table_preview(self) -> None:
+        self._grant(email=self.VIEWER, node=("component", self.table.id), level="view")
+        self._assert_not_found(self._table_preview(self._auth(self.VIEWER)))
+
+    def test_viewer_cannot_bypass_personalization_via_chart_preview(self) -> None:
+        self._grant(email=self.VIEWER, node=("component", self.chart.id), level="view")
+        self._assert_not_found(self._chart_preview(self._auth(self.VIEWER)))
+
+    def test_viewer_still_reads_stored_settings_routes(self) -> None:
+        """The GET routes use the stored settings, so view stays enough."""
+        self._grant(email=self.VIEWER, node=("component", self.table.id), level="view")
+        with self._patched():
+            resp = self.client.get(
+                f"/data/airtable/component/{self.TABLE_LINK}/rows",
+                headers=self._auth(self.VIEWER),
+            )
+        self.assertEqual(resp.status_code, 200, resp.text)
+
+    def test_stranger_gets_the_same_404_on_both_previews(self) -> None:
+        self._assert_not_found(self._table_preview(self._auth(self.VIEWER)))
+        self._assert_not_found(self._chart_preview(self._auth(self.VIEWER)))
+
+    def test_unknown_link_404s_on_both_previews(self) -> None:
+        auth = self._admin_auth()
+        self._assert_not_found(self._table_preview(auth, link="pf1-no-such-widget"))
+        self._assert_not_found(self._chart_preview(auth, link="pf1-no-such-widget"))
+
+    # -- editors and admins keep their previews ------------------------------
+
+    def test_non_admin_editor_gets_both_previews(self) -> None:
+        self._grant(email=self.EDITOR, node=("component", self.table.id), level="edit")
+        self._grant(email=self.EDITOR, node=("component", self.chart.id), level="edit")
+
+        table = self._table_preview(self._auth(self.EDITOR))
+        self.assertEqual(table.status_code, 200, table.text)
+        self.assertEqual(len(table.json()["rows"]), 3)
+
+        chart = self._chart_preview(self._auth(self.EDITOR))
+        self.assertEqual(chart.status_code, 200, chart.text)
+
+    def test_edit_inherited_from_the_tab_is_enough(self) -> None:
+        """Edit folds down from an ancestor, as in the canvas Edit Mode."""
+        root_row = self.db.query(TabV2).filter(TabV2.document_id == self.root["documentId"]).first()
+        self._grant(email=self.EDITOR, node=("tab", root_row.id), level="edit")
+        self.assertEqual(self._table_preview(self._auth(self.EDITOR)).status_code, 200)
+        self.assertEqual(self._chart_preview(self._auth(self.EDITOR)).status_code, 200)
+
+    def test_view_on_the_tab_is_not_enough(self) -> None:
+        root_row = self.db.query(TabV2).filter(TabV2.document_id == self.root["documentId"]).first()
+        self._grant(email=self.VIEWER, node=("tab", root_row.id), level="view")
+        self._assert_not_found(self._table_preview(self._auth(self.VIEWER)))
+        self._assert_not_found(self._chart_preview(self._auth(self.VIEWER)))
+
+    def test_admin_gets_both_previews(self) -> None:
+        auth = self._admin_auth()
+        self.assertEqual(self._table_preview(auth).status_code, 200)
+        self.assertEqual(self._chart_preview(auth).status_code, 200)
+
+    # -- own-token shape unchanged -------------------------------------------
+
+    def test_own_token_shape_is_unchanged_for_a_viewer(self) -> None:
+        self._grant(email=self.VIEWER, node=("component", self.table.id), level="view")
+        with self._patched():
+            table = self.client.post(
+                "/data/airtable/component/preview",
+                json={"sourceUrl": FAKE_URL, "pat": "own-pat"},
+                headers=self._auth(self.VIEWER),
+            )
+            chart = self.client.post(
+                "/data/airtable/component/chart/preview",
+                json={"sourceUrl": FAKE_URL, "pat": "own-pat",
+                      "groupField": "Name", "aggregation": "count"},
+                headers=self._auth(self.VIEWER),
+            )
+        self.assertEqual(table.status_code, 200, table.text)
+        self.assertEqual(chart.status_code, 200, chart.text)
 
 
 if __name__ == "__main__":
