@@ -664,6 +664,101 @@ class CopyThroughTests(_Fixture):
         keys.assert_no_secret(self, resp.text, keys.secrets_of(TOKEN, self.ciphertext), "content route")
 
 
+class TypeChangeTests(_Fixture):
+    """A canvas save that turns a non-Airtable widget into an Airtable one
+    must not keep a `pat` (or any other protected field) from the old blob:
+    that blob was stored as the client sent it (security review 2026-12-10,
+    finding 2)."""
+
+    OTHER_URL = "https://airtable.com/appOTHER00000000A/tblOTHER00000000B/viwOTHER00000000C"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._put({"pat": TOKEN})
+        self.ciphertext = self._stored()["pat"]
+
+    def _save(self, others: dict[int, tuple[str, str, dict]]):
+        """Canvas save holding the fixture's Airtable widget plus `others`
+        (`component id -> (type, link, data)`)."""
+        widgets = {
+            str(self.component_id): {
+                "type": gs.AIRTABLE_WIDGET_TYPE, "link": self.LINK, "title": self.LINK,
+                "data": widget_data(),
+            }
+        }
+        for component_id, (type_, link, data) in others.items():
+            widgets[str(component_id)] = {"type": type_, "link": link, "title": link, "data": data}
+        content = {
+            "schemaVersion": 2,
+            "layout": [
+                {"id": key, "x": 0, "y": 0, "w": 3, "h": 3, "type": entry["type"]}
+                for key, entry in widgets.items()
+            ],
+            "widgets": widgets,
+        }
+        return gs.update_tab_content_v2(self.db, self.root["documentId"], content)
+
+    def _assert_nothing_planted(self, link: str) -> None:
+        stored = self._stored(link)
+        for key in gs.AIRTABLE_PROTECTED_DATA_FIELDS:
+            self.assertNotIn(key, stored)
+        self.db.expire_all()
+        bundle = gs.get_airtable_component_bundle(self.db, link)
+        self.assertIsNone(bundle.pat)
+        self.assertFalse(bundle.data.get("hasPat"))
+        # The widget the value was copied from is untouched.
+        self.assertEqual(self._stored()["pat"], self.ciphertext)
+
+    def test_a_type_change_into_airtable_drops_a_planted_token(self) -> None:
+        planted_values = {
+            "copied ciphertext": self.ciphertext,
+            "clear token": NEW_TOKEN,
+            "not a string": 12345,
+        }
+        index = 0
+        for target_type in sorted(gs.AIRTABLE_LIKE_WIDGET_TYPES):
+            for label, planted in planted_values.items():
+                with self.subTest(target_type=target_type, planted=label):
+                    index += 1
+                    link = f"planted-{index}"
+                    component_id = self._widget(link, {"items": []}, type_="text")
+                    blob = {
+                        "pat": planted, "sourceUrl": self.OTHER_URL,
+                        "personalizeEnabled": False, "title": "mine",
+                    }
+                    self._save({component_id: ("text", link, blob)})
+                    # Stored as sent while it is a text widget (inert there).
+                    self.assertEqual(self._stored(link).get("pat"), planted)
+                    self._save({component_id: (target_type, link, {"title": "mine"})})
+                    self._assert_nothing_planted(link)
+                    # Later saves have nothing to "preserve" either.
+                    self._save({component_id: (target_type, link, {"title": "mine", "pat": planted})})
+                    self._assert_nothing_planted(link)
+
+    def test_a_blob_planted_through_the_content_write_is_dropped_too(self) -> None:
+        link = "planted-content"
+        component_id = self._widget(link, {"items": []}, type_="text")
+        gs.update_component_content(
+            self.db, link, data={"pat": self.ciphertext, "sourceUrl": self.OTHER_URL}
+        )
+        self.assertEqual(self._stored(link).get("pat"), self.ciphertext)
+        self._save({component_id: (gs.AIRTABLE_WIDGET_TYPE, link, {})})
+        self._assert_nothing_planted(link)
+
+    def test_a_change_between_airtable_types_keeps_the_stored_token(self) -> None:
+        link = "second-airtable"
+        component_id = self._widget(link, widget_data(pat=self.ciphertext))
+        url = self._stored(link).get("sourceUrl")
+        for target_type in sorted(gs.AIRTABLE_LIKE_WIDGET_TYPES):
+            with self.subTest(target_type=target_type):
+                self._save({component_id: (target_type, link, {"title": "mine", "pat": "patEVIL.forged"})})
+                stored = self._stored(link)
+                self.assertEqual(stored["pat"], self.ciphertext)
+                self.assertEqual(stored.get("sourceUrl"), url)
+                self.db.expire_all()
+                self.assertEqual(gs.get_airtable_component_bundle(self.db, link).pat, TOKEN)
+
+
 # ══════════════════════════════════════════════════════════════════════
 #   Field-ID sync
 # ══════════════════════════════════════════════════════════════════════
