@@ -2888,9 +2888,18 @@ def update_tab_content_v2(
                 # RAW, not the sanitised view: the sanitised one has `pat`
                 # removed, so preserving from it would delete the stored token
                 # on every canvas save.
+                # Only a row that was ALREADY an Airtable widget has protected
+                # fields worth keeping. Any other type stores its blob exactly
+                # as the client sent it, so on a type change INTO an Airtable
+                # type that blob is untrusted: keeping its `pat` / `sourceUrl`
+                # would let an editor plant a token (a clear one, stored
+                # unencrypted, or an `enc:` value copied from another widget)
+                # without the config PUT. `None` drops every protected field,
+                # exactly as for a brand-new widget below.
                 stored_data = (
                     _raw_component_data(db, existing)
                     if widget_type in AIRTABLE_LIKE_WIDGET_TYPES
+                    and existing.type in AIRTABLE_LIKE_WIDGET_TYPES
                     else None
                 )
 
