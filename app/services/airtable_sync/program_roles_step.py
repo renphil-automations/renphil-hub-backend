@@ -726,6 +726,15 @@ class _ProgramRolesStep:
                 self.counts["skipped"] += 1
                 self.writer.log("skipped_no_record_id", airtable_record_id=pair_key(employee, program) if employee or program else None, new_value=rec.api_id)
                 continue
+            multiple = [f for f, v in (("employee_record_id", employee), ("program_record_id", program)) if "," in v]
+            if multiple:
+                # An id field holding several ids (the middleware sends
+                # arrays, MW17) reads as "recA, recB": a key that matches
+                # nobody. Skipped and logged (plan §3.4). Record ids never
+                # hold a comma.
+                self.counts["skipped_multiple_record_ids"] += 1
+                self.writer.log("skipped_multiple_record_ids", field=", ".join(multiple), new_value=rec.api_id)
+                continue
             pairs.setdefault(pair_key(employee, program), []).append(rec)
         self.commit()
         for key, rows in pairs.items():

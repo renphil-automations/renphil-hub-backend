@@ -10,6 +10,14 @@ Two readers:
     plan §4). Every field is read BY NAME from settings; the schema is checked
     first, so a renamed Airtable field fails the run loudly, naming it, before
     a single record is fetched or anything is written.
+
+Two sources (AI Docs/plan_airtable_middleware_2026-12-10.md §3), chosen by
+`AIRTABLE_SYNC_SOURCE`: `airtable` reads the synced copies directly with
+pyairtable (until the cutover); `middleware` reads the original tables
+through the colleague's middleware (`middleware_source.py`), with field
+names from `MIDDLEWARE_FIELDS`. The middleware has no schema call, so in that
+mode the snapshot itself is checked (§3.9): a required field empty in every
+record fails the run, an optional one is treated as not read.
 """
 
 from __future__ import annotations
@@ -18,6 +26,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 import requests
 from pyairtable import Api
@@ -46,6 +55,17 @@ class AirtableReadError(Exception):
     """Airtable could not be read as configured: a required field is missing
     from its table, or the API answered with an error. The message is short,
     names the field or HTTP status, and never contains the access token."""
+
+
+class FieldsNotAllowedError(AirtableReadError):
+    """The middleware refused field(s) the Hub asked for (a 403
+    `FIELDS_NOT_ALLOWED`). `fields` are the refused names among those asked.
+    `read_snapshot` reads the table once more without them when they are all
+    optional; a required one fails the run."""
+
+    def __init__(self, message: str, fields: list[str]) -> None:
+        super().__init__(message)
+        self.fields = list(fields)
 
 
 def _require(name: str) -> str:
@@ -200,6 +220,101 @@ PROGRAM_ROLES = TableSpec(
 TABLE_SPECS = (CLUSTERS, PROGRAMS, USERS, PROGRAM_ROLES)
 
 
+# ---------------------------------------------------------
+# The middleware's contract (Hub ↔ Airtable Middleware API Reference,
+# 2026-12-07; plan §3.1). Field names are the middleware's, NOT settings:
+# the USERS_* settings are shared with airtable_service.py, and a change to
+# these names is a contract change on both sides (Q10).
+# ---------------------------------------------------------
+
+SOURCE_AIRTABLE = "airtable"
+SOURCE_MIDDLEWARE = "middleware"
+SOURCES = (SOURCE_AIRTABLE, SOURCE_MIDDLEWARE)
+
+MIDDLEWARE_PATHS = {
+    "clusters": "/clusters",
+    "programs": "/programs",
+    "users": "/users",
+    "program_roles": "/program-roles",
+}
+
+# Logical name (the TableSpec's) → the middleware's field name. Only these
+# are requested (`?fields=`): Users holds personal data and the Hub asks
+# only for what it stores. `is_fellow` has none: it is derived from
+# Employment Type (hr_fields.HR_FIELDS).
+MIDDLEWARE_FIELDS: dict[str, dict[str, str]] = {
+    "clusters": {
+        "record_id": "Record ID",
+        "name": "Name",
+    },
+    "programs": {
+        "record_id": "Record ID",
+        "name": "Name",
+        "cluster_record_ids": "Cluster Record ID",
+        # Assumed to be the link to Clusters (owner, 2026-12-11; Q8 still
+        # open). Optional in this mode (MIDDLEWARE_OPTIONAL_EXTRA).
+        "cluster_links": "Program Cluster",
+    },
+    "users": {
+        "record_id": "Record ID",
+        "name": "Name",
+        "work_email": "Work Email",
+        "alias_email": "Alias Email",
+        "first_name": "First Name",
+        "last_name": "Last Name",
+        "employment_type": "Employment Type",
+        "for_website": "For Website",
+        "status": "Status",
+        "department": "Department",
+        "program": "Program",
+        "start_date": "StartDate",
+        "personal_email": "Personal Email",
+        "position": "Position",
+        "dob": "DOB",
+        "birthday_shoutout_opt_out": "Birthday Shout-Out Opt-Out",
+        "post_on_website": "Post on Website",
+        "headshot": "Headshot",
+        "office_location": "Office Location",
+        "home_address": "Home Address",
+        "bio": "Bio",
+        "scope_of_work": "ScopeofWork",
+        "new_headshot_bio_to_website": "New Headshot/Bio to Website",
+        "end_date": "EndDate",
+        "manager_tech_stack_selections": "Manager Tech Stack Selections",
+        "add_to_website_date": "Add to Website Date",
+    },
+    "program_roles": {
+        "employee_record_id": "Employee Record ID",
+        "program_record_id": "Original Program Record ID",
+        "designation": "Designation",
+    },
+}
+
+# Every field each GET returns, per the doc: what MiddlewareSource.field_names
+# answers (there is no schema call). It only catches a mistake in
+# MIDDLEWARE_FIELDS, never a field renamed in Airtable (§3.9 does that).
+MIDDLEWARE_DOCUMENTED_FIELDS: dict[str, frozenset[str]] = {
+    "clusters": frozenset({"Record ID", "Name", "Origin"}),
+    "programs": frozenset({"Record ID", "Name", "Cluster Record ID", "Program Cluster", "Origin"}),
+    "users": frozenset(
+        {
+            "Record ID", "Name", "Work Email", "Alias Email", "First Name", "Last Name", "Employment Type",
+            "For Website", "Status", "Department", "Program", "StartDate", "Personal Email", "Position", "DOB",
+            "Birthday Shout-Out Opt-Out", "Post on Website", "Headshot", "Office Location", "Home Address", "Bio",
+            "ScopeofWork", "New Headshot/Bio to Website", "EndDate", "Manager Tech Stack Selections",
+            "Add to Website Date",
+        }
+    ),
+    "program_roles": frozenset(
+        {"Record ID", "Employee Record ID", "Original Program Record ID", "Program", "Designation"}
+    ),
+}
+
+# Required in direct mode, optional through the middleware (plan §3.2, R3):
+# the mismatch log is skipped when it isn't read.
+MIDDLEWARE_OPTIONAL_EXTRA: dict[str, frozenset[str]] = {"programs": frozenset({"cluster_links"})}
+
+
 @dataclass(frozen=True)
 class ResolvedTable:
     """A TableSpec with its settings looked up: the Airtable table id and,
@@ -218,7 +333,12 @@ class ResolvedTable:
 @dataclass(frozen=True)
 class SyncConfig:
     """Everything a run reads from settings, taken ONCE at its start so the
-    whole run sees one configuration (`get_settings()` is not cached)."""
+    whole run sees one configuration (`get_settings()` is not cached).
+
+    In middleware mode `base_id` is blank, `api_key` is the MIDDLEWARE's key
+    (so the runner's last-resort scrub uses it, R7) and each table's
+    `table_id` is its entity (`users`), which MiddlewareSource maps to a
+    path."""
 
     base_id: str
     api_key: str = field(repr=False)
@@ -226,6 +346,8 @@ class SyncConfig:
     # Headshots (plan v2 §7): None when any R2 setting is blank, and then the
     # Users step skips the Headshot field with one warning per run.
     r2: r2_store.R2Config | None = None
+    source: str = SOURCE_AIRTABLE
+    middleware_url: str | None = None
 
     def table(self, entity: str) -> ResolvedTable:
         return next(t for t in self.tables if t.spec.entity == entity)
@@ -238,9 +360,75 @@ def _setting(settings: Any, name: str) -> str | None:
     return str(value).strip()
 
 
+def sync_source(settings: Any) -> str:
+    """`AIRTABLE_SYNC_SOURCE`, trimmed and lowercased; blank = `airtable`.
+    Any other value is a configuration error, never a silent fallback."""
+    raw = _setting(settings, "AIRTABLE_SYNC_SOURCE")
+    if raw is None:
+        return SOURCE_AIRTABLE
+    value = raw.lower()
+    if value not in SOURCES:
+        raise AirtableSyncConfigError(f"AIRTABLE_SYNC_SOURCE must be 'airtable' or 'middleware' (got {raw!r}).")
+    return value
+
+
+def configured_source() -> str:
+    """The source the app's settings name now (for the mapping screen)."""
+    return sync_source(get_settings())
+
+
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1"})
+
+
+def _middleware_url(raw: str) -> str:
+    """https:// only; http:// only for localhost (a local fake). The URL is
+    never put in a message: only the setting's name is."""
+    url = raw.strip().rstrip("/")
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        parts, host = None, None
+    ok = parts is not None and bool(host) and (
+        parts.scheme == "https" or (parts.scheme == "http" and host in _LOCAL_HOSTS)
+    )
+    if not ok:
+        raise AirtableSyncConfigError(
+            "AIRTABLE_MIDDLEWARE_URL must start with https:// (http:// is allowed only for localhost)."
+        )
+    return url
+
+
+def _build_middleware_config(settings: Any) -> SyncConfig:
+    """Middleware mode (plan §3.1): only the URL and the key are needed; the
+    base id, the Airtable key and the table / field settings are not read."""
+    missing = [n for n in ("AIRTABLE_MIDDLEWARE_URL", "AIRTABLE_MIDDLEWARE_API_KEY") if _setting(settings, n) is None]
+    if missing:
+        raise AirtableSyncConfigError(f"Missing setting(s): {', '.join(missing)}")
+    url = _middleware_url(_setting(settings, "AIRTABLE_MIDDLEWARE_URL") or "")
+    tables = []
+    for spec in TABLE_SPECS:
+        names = MIDDLEWARE_FIELDS[spec.entity]
+        extra = MIDDLEWARE_OPTIONAL_EXTRA.get(spec.entity, frozenset())
+        required = {f.name: names[f.name] for f in spec.required if f.name not in extra}
+        optional = {f.name: names[f.name] for f in (*spec.required, *spec.optional) if f.name in names and f.name not in required}
+        tables.append(ResolvedTable(spec, spec.entity, required, optional, ()))
+    return SyncConfig(
+        base_id="",
+        api_key=_setting(settings, "AIRTABLE_MIDDLEWARE_API_KEY") or "",
+        tables=tuple(tables),
+        r2=r2_store.R2Config.from_settings(settings),
+        source=SOURCE_MIDDLEWARE,
+        middleware_url=url,
+    )
+
+
 def build_config(settings: Any) -> SyncConfig:
-    """Resolve every TableSpec against `settings`. Raises
-    AirtableSyncConfigError naming EVERY missing required setting."""
+    """Resolve every TableSpec against `settings`, for the source
+    `AIRTABLE_SYNC_SOURCE` names. Raises AirtableSyncConfigError naming
+    EVERY missing required setting."""
+    if sync_source(settings) == SOURCE_MIDDLEWARE:
+        return _build_middleware_config(settings)
     missing: list[str] = []
 
     def need(name: str) -> str:
@@ -270,8 +458,14 @@ def build_config(settings: Any) -> SyncConfig:
 
 
 class AirtableSource(Protocol):
-    """What a run needs from Airtable. Production uses PyairtableSource;
-    tests pass a fake (Airtable is never called from the test suite)."""
+    """What a run needs from Airtable. Production uses PyairtableSource or
+    middleware_source.MiddlewareSource (`make_source`); tests pass a fake
+    (Airtable and the middleware are never called from the test suite).
+
+    `table_id` is `ResolvedTable.table_id`: the Airtable table id in direct
+    mode, the entity (`clusters`, `programs`, `users`, `program_roles`) in
+    middleware mode (owner, 2026-12-11: the existing fakes stay as they
+    are)."""
 
     def field_names(self, table_id: str) -> set[str]:
         """The names of every field in the table's schema."""
@@ -279,6 +473,15 @@ class AirtableSource(Protocol):
     def records(self, table_id: str, field_names: list[str]) -> list[dict]:
         """Every record, as pyairtable returns them: `{"id", "fields"}`, with
         only the named fields (Airtable omits empty cells)."""
+
+
+def make_source(config: SyncConfig) -> AirtableSource:
+    """The production source for `config.source` (the runner's default)."""
+    if config.source == SOURCE_MIDDLEWARE:
+        from app.services.airtable_sync.middleware_source import MiddlewareSource
+
+        return MiddlewareSource(config)
+    return PyairtableSource(config)
 
 
 class PyairtableSource:
@@ -335,6 +538,86 @@ class Snapshot:
             "optional_fields_missing": list(self.optional_fields_missing),
         }
 
+    def designations(self) -> list[str]:
+        """The distinct Designations on the Program Roles rows (first
+        spelling of each, compared trimmed and case-insensitively), sorted.
+        Kept in the run summary for the mapping screen's stopgap (plan §3.5,
+        A-c): not personal data."""
+        seen: dict[str, str] = {}
+        for rec in self.program_roles:
+            value = (rec.fields.get("designation") or "").strip()
+            if value:
+                seen.setdefault(value.casefold(), value)
+        return sorted(seen.values(), key=str.casefold)
+
+
+# ---------------------------------------------------------
+# Row-count guard (plan §3.9 point 3, A-b: owner 2026-12-11), both sources
+# ---------------------------------------------------------
+
+# A table with fewer than this share of the last succeeded run's rows fails
+# the run (owner, 2026-12-11: half, as a starting point).
+ROW_DROP_FRACTION = 0.5
+
+
+class RowDropError(AirtableReadError):
+    """A table came back empty, or with far fewer rows than the last
+    succeeded run read. `drops` is `{entity: {"read": n, "last": m}}`, kept
+    on the failed run so the Run Log can offer "Run again and accept the
+    drop"."""
+
+    def __init__(self, message: str, drops: dict[str, dict[str, int | None]]) -> None:
+        super().__init__(message)
+        self.drops = drops
+
+
+def row_drops(snapshot: Snapshot, previous: dict | None) -> dict[str, dict[str, int | None]]:
+    """Per table: empty, or below ROW_DROP_FRACTION of `previous` (the last
+    succeeded run's `read` summary; None when there is none)."""
+    counts = snapshot.summary()
+    out: dict[str, dict[str, int | None]] = {}
+    for spec in TABLE_SPECS:
+        n = counts[spec.entity]
+        last = (previous or {}).get(spec.entity)
+        if not isinstance(last, int) or isinstance(last, bool):
+            last = None
+        if n == 0 or (last is not None and n < last * ROW_DROP_FRACTION):
+            out[spec.entity] = {"read": n, "last": last}
+    return out
+
+
+def row_drop_message(drops: dict[str, dict[str, int | None]]) -> str:
+    parts = []
+    for spec in TABLE_SPECS:
+        drop = drops.get(spec.entity)
+        if drop is None:
+            continue
+        if drop["read"] == 0:
+            parts.append(f"The {spec.label} table came back with no records.")
+        else:
+            parts.append(f"{spec.label} returned {drop['read']} records, the last successful run read {drop['last']}.")
+    return " ".join(parts)
+
+
+def _drop_accepted(drop: dict[str, int | None], shown: Any) -> bool:
+    """Whether the admin accepted this drop: the failed run they answered
+    showed the same table with no more rows than are read now."""
+    read = shown.get("read") if isinstance(shown, dict) else None
+    return isinstance(read, int) and not isinstance(read, bool) and drop["read"] >= read
+
+
+def check_row_counts(snapshot: Snapshot, previous: dict | None, *, accepted: dict | None = None) -> dict:
+    """Raise RowDropError unless every drop is one the admin accepted.
+    `accepted` is the `row_drop` of the failed run they answered with "Run
+    again and accept the drop": a table that run did not name, or one that
+    now reads FEWER rows than it showed, still fails (the admin never saw
+    that). Returns the drops (empty when none), so an accepted one can be
+    recorded."""
+    drops = row_drops(snapshot, previous)
+    if any(not _drop_accepted(drop, (accepted or {}).get(entity)) for entity, drop in drops.items()):
+        raise RowDropError(row_drop_message(drops), drops)
+    return drops
+
 
 def _scrub(message: str, secret: str) -> str:
     return message.replace(secret, "***") if secret else message
@@ -379,7 +662,14 @@ def read_snapshot(source: AirtableSource, config: SyncConfig) -> Snapshot:
     """Read all four tables. First every table's schema is checked: a
     required field missing anywhere fails the whole read (AirtableReadError
     naming every missing field and its setting) before one record is
-    fetched. Then every table is read in full."""
+    fetched. Then every table is read in full.
+
+    Middleware mode (plan §3.9): the "schema" is the middleware's documented
+    field list, so the record check is the real one. A required field empty
+    in every record of a non-empty table fails the read; an optional one is
+    left out (not read, reported in `optional_fields_missing`), so the HR
+    merge skips it instead of blanking it for everyone."""
+    middleware = config.source == SOURCE_MIDDLEWARE
     present: dict[str, set[str]] = {}
     problems: list[str] = []
     for table in config.tables:
@@ -387,20 +677,30 @@ def read_snapshot(source: AirtableSource, config: SyncConfig) -> Snapshot:
         present[table.spec.entity] = names
         for logical, airtable_name in table.required.items():
             if airtable_name not in names:
+                if middleware:
+                    problems.append(f"{airtable_name!r} in {table.spec.label}")
+                    continue
                 setting = next(f.setting for f in table.spec.required if f.name == logical)
                 problems.append(f"{airtable_name!r} ({setting}) in {table.spec.label}")
+    if problems and middleware:
+        raise AirtableReadError(
+            "MIDDLEWARE_FIELDS names field(s) the middleware does not list: " + "; ".join(problems) + "."
+        )
     if problems:
         raise AirtableReadError(
             "Airtable field(s) missing: " + "; ".join(problems) + ". Rename the setting(s) to match Airtable."
         )
 
     optional_missing: list[str] = []
+    empty_required: list[str] = []
     tables: dict[str, list[SnapshotRecord]] = {}
     for table in config.tables:
         names = present[table.spec.entity]
         optional_missing.extend(f"{s} (not set)" for s in table.unconfigured)
         readable_optional = {}
-        for spec in table.spec.optional:
+        if middleware:
+            readable_optional = {k: v for k, v in table.optional.items() if v in names}
+        for spec in () if middleware else table.spec.optional:
             airtable_name = table.optional.get(spec.name)
             if airtable_name is None:
                 continue
@@ -411,7 +711,35 @@ def read_snapshot(source: AirtableSource, config: SyncConfig) -> Snapshot:
                 optional_missing.append(f"{setting} ({airtable_name!r} not in {table.spec.label})")
         columns = {**table.required, **readable_optional}
         kinds = {f.name: f.kind for f in (*table.spec.required, *table.spec.optional)}
-        raw = _call(config, table, "records", lambda t=table, c=columns: source.records(t.table_id, list(c.values())))
+        fetch = lambda t=table, c=columns: source.records(t.table_id, list(c.values()))  # noqa: E731
+        try:
+            raw = _call(config, table, "records", fetch)
+        except FieldsNotAllowedError as exc:
+            # The middleware refused field(s), e.g. one renamed in Airtable.
+            # When every refused field is optional the table is read once
+            # more without them and they are reported as not read, as a
+            # field missing from the schema is in direct mode. A required
+            # one, or a second refusal, fails the run.
+            refused = {k: v for k, v in readable_optional.items() if v in exc.fields}
+            if not refused or len(refused) != len(set(exc.fields)):
+                raise
+            for logical, airtable_name in refused.items():
+                del columns[logical]
+                del readable_optional[logical]
+                optional_missing.append(f"{airtable_name!r} in {table.spec.label} (not allowed by the middleware)")
+            raw = _call(config, table, "records", fetch)
+        if middleware and raw:
+            filled = _filled_fields(raw)
+            for airtable_name in table.required.values():
+                if airtable_name not in filled:
+                    empty_required.append(
+                        f"{airtable_name!r} came back empty in all {len(raw)} {table.spec.label} records. "
+                        "Was it renamed in Airtable?"
+                    )
+            for logical, airtable_name in readable_optional.items():
+                if airtable_name not in filled:
+                    del columns[logical]
+                    optional_missing.append(f"{airtable_name!r} in {table.spec.label} (empty in every record)")
         tables[table.spec.entity] = [
             SnapshotRecord(
                 api_id=rec["id"],
@@ -422,4 +750,27 @@ def read_snapshot(source: AirtableSource, config: SyncConfig) -> Snapshot:
             )
             for rec in raw
         ]
+    if empty_required:
+        raise AirtableReadError(" ".join(empty_required))
     return Snapshot(optional_fields_missing=optional_missing, **tables)
+
+
+def _blank_raw(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, (list, tuple, dict)):
+        return not value
+    return False
+
+
+def _filled_fields(raw: list[dict]) -> set[str]:
+    """The field names holding a value in at least one record (Airtable
+    leaves empty cells out; a null or blank one counts as empty too)."""
+    return {
+        name
+        for rec in raw
+        for name, value in (rec.get("fields") or {}).items()
+        if not _blank_raw(value)
+    }

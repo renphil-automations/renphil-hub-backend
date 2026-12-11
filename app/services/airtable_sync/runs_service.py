@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.db_v2.models.airtable_sync import AirtableSyncItemV2, AirtableSyncLogV2, AirtableSyncRunV2
 from app.services.airtable_sync import airtable_reader, bulk_jobs, settings_service
-from app.services.airtable_sync.runner import as_utc, is_stale, running_run, slot_utc
+from app.services.airtable_sync.runner import as_utc, is_stale, last_succeeded_summary, running_run, slot_utc
 from app.services.airtable_sync.scheduler import MAX_ATTEMPTS
 
 
@@ -164,6 +164,19 @@ def open_item_counts(db: Session) -> dict[str, int]:
         .all()
     )
     return {kind: count for kind, count in rows}
+
+
+def designations_in_use(db: Session, mapped: list[str]) -> list[str]:
+    """The mapping screen's Designations in middleware mode until the
+    middleware lists the options (plan §3.5, A-c): `mapped` plus the ones the
+    newest succeeded run read (`summary["designations"]`), one per
+    case-insensitive name (a mapping's spelling first), sorted."""
+    seen: dict[str, str] = {}
+    last = last_succeeded_summary(db, "designations")
+    for value in [*mapped, *(last if isinstance(last, list) else [])]:
+        if isinstance(value, str) and value.strip():
+            seen.setdefault(settings_service.normalize_designation(value), value.strip())
+    return sorted(seen.values(), key=str.casefold)
 
 
 def _config_error(settings: Any) -> str | None:

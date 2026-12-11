@@ -398,6 +398,19 @@ class Settings(BaseSettings):
     AIRTABLE_SYNC_USERS_END_DATE_FIELD: str | None = None
     AIRTABLE_SYNC_USERS_OFFICE_LOCATION_FIELD: str | None = None
     AIRTABLE_SYNC_USERS_TECH_STACK_FIELD: str | None = None
+    # Where the sync reads from (AI Docs/plan_airtable_middleware_2026-12-10.md
+    # §3.1): `airtable` (the direct read above, until the cutover) or
+    # `middleware` (the colleague's middleware; then the sync needs none of
+    # the base / table / field settings above, and the field names are the
+    # code constant airtable_reader.MIDDLEWARE_FIELDS). Blank = `airtable`.
+    # Read once per run; switch only while no run is running.
+    AIRTABLE_SYNC_SOURCE: str | None = None
+    # The middleware's base URL: https:// only (http:// only for localhost,
+    # a local fake). Checked by airtable_reader.build_config, not here, so a
+    # bad value never stops the app booting.
+    AIRTABLE_MIDDLEWARE_URL: str | None = None
+    # Sent as X-API-Key. A secret: never logged or shown.
+    AIRTABLE_MIDDLEWARE_API_KEY: str | None = None
 
     # ══════════════════════════════════════════════════════════════════
     # Cloudflare R2: headshots copied by the Airtable sync (plan v2 §7)

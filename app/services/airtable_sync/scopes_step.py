@@ -626,7 +626,10 @@ class _ProgramsStep(_ScopeStep):
                 continue
             rid, name = valid
             air = list(rec.fields.get("cluster_record_ids") or [])
-            self._mismatch(rid, name, rec, air)
+            if "cluster_links" in rec.fields:
+                # Not read through the middleware when it came back empty
+                # for every program (plan §3.2, R3): nothing to compare.
+                self._mismatch(rid, name, rec, air)
             same_named = self.cluster_names.get(name_key(name), [])
             if not air and len(same_named) == 1:
                 aliases.add(rid)

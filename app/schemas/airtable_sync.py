@@ -109,6 +109,10 @@ class DesignationMappingsData(BaseModel):
     # The sync raises `unmapped_designation` for rows that use them.
     unmapped_choices: list[str] = Field(default_factory=list)
     choices_error: str | None = None
+    # False in middleware mode until the middleware lists the options (plan
+    # §3.5): the choices are then the mapped Designations plus the ones the
+    # last run read, so an option nobody holds yet is missing.
+    choices_complete: bool = True
 
 
 class DesignationMappingsAPIResponse(BaseModel):
@@ -146,6 +150,11 @@ class StartRunRequest(StrictRequestModel):
 
     steps: list[SyncStep] = Field(min_length=1, max_length=16)
     preview: StrictBool = False
+    # "Run again and accept the drop" (plan §3.9, A-b): the id of the
+    # failed run whose row drop the admin accepts. It must be the newest run
+    # and one the row-count guard failed (409 otherwise). This run then lets
+    # through that run's drop and nothing wider, and records what it accepted.
+    accept_row_drop_run_id: StrictInt | None = Field(default=None, ge=1)
 
 
 class StartRunData(BaseModel):

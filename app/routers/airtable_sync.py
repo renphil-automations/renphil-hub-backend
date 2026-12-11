@@ -174,14 +174,24 @@ def update_notification_preference(
 def _mappings_payload(db: Session) -> dict:
     """The mapping rows plus the live Designation choices. An Airtable
     failure never fails the request: the mapping is still shown (and
-    editable), with `choices_error` saying why the choices are missing."""
+    editable), with `choices_error` saying why the choices are missing.
+
+    Middleware mode, until the middleware lists the options (plan §3.5, A-c,
+    owner 2026-12-11): the mapped Designations plus the ones the last
+    succeeded run read, with `choices_complete: false` (an option nobody
+    holds yet is missing)."""
     mappings = settings_service.list_mappings(db)
     choices: list[str] = []
     choices_error: str | None = None
+    choices_complete = True
     try:
-        choices = airtable_reader.designation_choices()
+        if airtable_reader.configured_source() == airtable_reader.SOURCE_MIDDLEWARE:
+            choices = runs_service.designations_in_use(db, [m["designation"] for m in mappings])
+            choices_complete = False
+        else:
+            choices = airtable_reader.designation_choices()
     except airtable_reader.AirtableSyncConfigError as exc:
-        choices_error = f"Airtable is not configured for the sync: {exc}."
+        choices_error = f"Airtable is not configured for the sync: {str(exc).rstrip('.')}."
     except LookupError as exc:
         choices_error = str(exc)
     except Exception:  # network / HTTP / auth — details go to the log only
@@ -193,6 +203,7 @@ def _mappings_payload(db: Session) -> dict:
         "designation_choices": choices,
         "unmapped_choices": [c for c in choices if settings_service.normalize_designation(c) not in mapped],
         "choices_error": choices_error,
+        "choices_complete": choices_complete,
     }
 
 
@@ -238,7 +249,10 @@ NOT_FOUND_RESPONSE = {404: {"description": "No such run"}}
     status_code=202,
     response_model=StartRunAPIResponse,
     summary="Start a run (or a preview)",
-    responses={**FORBIDDEN_RESPONSE, 409: {"description": "A run is already in progress"}},
+    responses={
+        **FORBIDDEN_RESPONSE,
+        409: {"description": "A run is already in progress, or the drop to accept is not the latest run's"},
+    },
 )
 def start_run(
     request: StartRunRequest,
@@ -255,6 +269,7 @@ def start_run(
             preview=request.preview,
             started_by_user_id=current.hub_user_id,
             started_by_email=current.email,
+            accept_row_drop_run_id=request.accept_row_drop_run_id,
         )
     except AirtableSyncError as e:
         raise _conflict(e)
