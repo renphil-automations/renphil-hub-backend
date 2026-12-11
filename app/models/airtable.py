@@ -9,6 +9,16 @@ from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, mo
 
 from app.helpers.airtable_formulas import WidgetFilters
 
+# Why a widget response is blocked (`personalize_blocked=True`), when the
+# server knows a more specific cause than "a filter could not be applied".
+BLOCKED_REASON_DESCRIPTION = (
+    "Set only with `personalize_blocked`. 'program_field_missing': the "
+    "program filter's saved field no longer exists in the Airtable table "
+    "(renamed or deleted), so nobody, All Scopes holders included, is shown "
+    "rows until an editor picks the field again. Null: the generic blocked "
+    "case (a filter is on but could not be applied)."
+)
+
 
 class AirtableRecord(BaseModel):
     """A single Airtable record as returned by the REST API (raw fields)."""
@@ -75,6 +85,10 @@ class AirtableWidgetRowsResponse(BaseModel):
             "the point."
         ),
     )
+    blocked_reason: str | None = Field(
+        default=None,
+        description=BLOCKED_REASON_DESCRIPTION,
+    )
     field_types: dict[str, str] = Field(
         default_factory=dict,
         description=(
@@ -107,6 +121,7 @@ class AirtableWidgetFullRowsResponse(BaseModel):
         default=False,
         description="Same fail-closed meaning as the paginated /rows endpoint.",
     )
+    blocked_reason: str | None = Field(default=None, description=BLOCKED_REASON_DESCRIPTION)
     available: bool = Field(
         default=True,
         description=(
@@ -202,6 +217,7 @@ class AirtableWidgetMetricResponse(BaseModel):
             "`value` null, for different reasons."
         ),
     )
+    blocked_reason: str | None = Field(default=None, description=BLOCKED_REASON_DESCRIPTION)
 
 
 class AirtableDrilldownRow(BaseModel):
@@ -246,6 +262,7 @@ class AirtableWidgetDrilldownResponse(BaseModel):
         default=False,
         description="Same fail-closed meaning as AirtableWidgetMetricResponse.",
     )
+    blocked_reason: str | None = Field(default=None, description=BLOCKED_REASON_DESCRIPTION)
 
 
 class AirtableChartGroup(BaseModel):
@@ -299,6 +316,7 @@ class AirtableWidgetChartResponse(BaseModel):
         default=False,
         description="Same fail-closed meaning as AirtableWidgetMetricResponse.",
     )
+    blocked_reason: str | None = Field(default=None, description=BLOCKED_REASON_DESCRIPTION)
     partial: bool = Field(
         default=False,
         description=(
@@ -327,6 +345,11 @@ class AirtableChartPreviewRequest(BaseModel):
     filters: WidgetFilters | None = None
     personalizeEnabled: bool = False
     personalizeColumn: str | None = None
+    # Program filter (plan_airtable_program_filter_2026-11-25.md §4.1).
+    # The panel's in-progress settings: the preview filters `rows` with them,
+    # using the caller's own programs (PF-3), like the email filter.
+    programFilterEnabled: bool = False
+    programFilterColumn: str | None = None
     groupField: str | None = None
     aggregation: str = "count"
     sumField: str | None = None
@@ -366,6 +389,11 @@ class AirtableEditorPreviewRequest(BaseModel):
     filters: WidgetFilters | None = None
     personalizeEnabled: bool = False
     personalizeColumn: str | None = None
+    # Program filter (plan_airtable_program_filter_2026-11-25.md §4.1).
+    # The panel's in-progress settings: the preview filters `rows` with them,
+    # using the caller's own programs (PF-3), like the email filter.
+    programFilterEnabled: bool = False
+    programFilterColumn: str | None = None
     # Table widget default view (advanced-filters plan §11): each is
     # `{field, direction: "asc" | "desc"}` or null. Deliberately `Any`: the
     # panel sends the stored value as-is, and a malformed or stale one is
@@ -402,6 +430,7 @@ class AirtableEditorPreviewResponse(BaseModel):
         description="Rows as the admin themselves would see them.",
     )
     personalize_blocked: bool = False
+    blocked_reason: str | None = Field(default=None, description=BLOCKED_REASON_DESCRIPTION)
     unpersonalized_row_count: int = Field(
         default=0,
         description=(
@@ -421,6 +450,33 @@ class AirtableEditorPreviewResponse(BaseModel):
             "returns field_types={} with this still True."
         ),
     )
+    # Program filter config panel (plan_airtable_program_filter_2026-11-25.md
+    # §5.3, PF-4). Defaults keep older clients working.
+    program_filter_fields: list[str] | None = Field(
+        default=None,
+        description=(
+            "Fields the program filter can use (D7), in table order, from the "
+            "same schema read as field_types. Null when the schema could not "
+            "be read (field_types_available=false): the panel then lists "
+            "every field. [] means the table has no usable field."
+        ),
+    )
+    program_filter_unmatched: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Up to 20 entries of the chosen program field, as they appear in "
+            "the previewed rows (trimmed), that match no Hub program or "
+            "cluster scope. Read from the rows before either filter. Empty "
+            "when the filter is off, has no field, or its field is missing."
+        ),
+    )
+    program_filter_unmatched_count: int = Field(
+        default=0,
+        description=(
+            "Number of distinct unmatched entries (compared normalized); may "
+            "exceed the length of program_filter_unmatched."
+        ),
+    )
 
 
 class AirtableComponentConfigResponse(BaseModel):
@@ -436,6 +492,10 @@ class AirtableComponentConfigResponse(BaseModel):
     sourceUrl: str = ""
     personalizeEnabled: bool = False
     personalizeColumn: str | None = None
+    # Program filter (plan_airtable_program_filter_2026-11-25.md §4.1).
+    # Absent in storage = off.
+    programFilterEnabled: bool = False
+    programFilterColumn: str | None = None
     hasPat: bool = False
     patHint: str | None = Field(
         default=None,
@@ -472,6 +532,11 @@ class AirtableComponentConfigUpdate(BaseModel):
     pat: str | None = None
     personalizeEnabled: bool | None = None
     personalizeColumn: str | None = None
+    # Program filter (plan_airtable_program_filter_2026-11-25.md §4.1, D9).
+    # Saving it ON with no field (in this request or already stored) is a
+    # 400 and nothing in this request is written.
+    programFilterEnabled: bool | None = None
+    programFilterColumn: str | None = None
     access_control: dict[str, Any] | None = None
 
 
