@@ -509,6 +509,32 @@ class Settings(BaseSettings):
     # sharing one marker between both paths.
     AIRTABLE_CACHE_REFRESH_NEGATIVE_TTL_SECONDS: int = 900
 
+    # ── Airtable field IDs (plan_airtable_field_ids_2026-11-26.md F15) ──
+    # While on, the server converts a widget's saved field NAMES to field
+    # IDs (`sync_field_ids`) and the canvas save translates names from old
+    # tabs to any ID `fieldNames` knows. OFF by default and kept off until
+    # the frontend that understands IDs is deployed (§6, deploy order): the
+    # old frontend would show `fldXXX`. Off, nothing is converted, but
+    # `fieldNames` is still kept current. Turning it off again stops new
+    # conversions; it does not turn IDs back into names (F16: the reverse
+    # script, FI-5). Read where used, never captured at import.
+    AIRTABLE_FIELD_ID_CONVERSION: bool = False
+    # The field-ID hook in POST /data/airtable/cache/refresh (FI-5,
+    # design_airtable_field_ids_fi5_refresh_hook_2026-12-01.md §3): after
+    # each widget's cache warm, keep its `fieldNames` current and, while
+    # AIRTABLE_FIELD_ID_CONVERSION is on, convert it (the hook follows that
+    # flag like every other trigger). Off: the refresh behaves exactly as
+    # before FI-5; reads and config saves keep their own triggers. Read
+    # where used, never captured at import.
+    AIRTABLE_FIELD_ID_SYNC_ON_REFRESH: bool = True
+    # The hook re-reads a widget's cached field list live (its own token)
+    # once the list is older than this, so a renamed field's new name shows
+    # within about this long plus one refresh pass, whatever
+    # AIRTABLE_SCHEMA_CACHE_TTL_SECONDS is. Only for a widget with a
+    # `fieldNames` record. 0 re-reads on every pass (for a live test only:
+    # one schema call per base per pass).
+    AIRTABLE_FIELD_LIST_MAX_AGE_SECONDS: int = 3600
+
     # ── Airtable widget lock-contention retry (no-live-fallback callers) ──
     # Metric/Chart widgets have no live fallback: a base-lock loss to a
     # sibling widget on the same base used to return `available=false` on the
@@ -540,6 +566,17 @@ class Settings(BaseSettings):
     # Schema churns far less than rows, so it gets its own, much longer TTL
     # rather than riding the row cache's 30-minute one.
     AIRTABLE_SCHEMA_CACHE_TTL_SECONDS: int = 21_600   # 6h
+
+    # How long a widget remembers that a field it names was confirmed
+    # DELETED in Airtable (plan_airtable_field_ids §4.4). Much longer than
+    # AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS, which is how long "there after
+    # all" is remembered: a deletion rarely reverses, and forgetting it
+    # every minute meant a widget went back to a wrong number (a Metric sum
+    # of 0) whenever the next schema read failed. Longer than the cache
+    # refresh hook's hourly pass, so each pass's fresh list renews it. It ends early as
+    # soon as any field list has the field again (restored from Airtable's
+    # trash) or an editor removes the reference.
+    AIRTABLE_DELETED_FIELD_MEMORY_SECONDS: int = 21_600   # 6h
 
     # Hard cap on rows shipped in ONE /rows/full response, checked AFTER
     # personalization and projection (§2.4). Past it the endpoint reports
