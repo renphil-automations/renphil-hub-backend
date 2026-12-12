@@ -249,24 +249,9 @@ class WriterTests(RowsFixture):
 
 
 class AgreedDesignationTests(RowsFixture):
-    def test_a_sent_designation_is_not_pending_once_the_sides_agree_on_the_role(self) -> None:
-        item = self.changed_item(role_id=self.advisor_role)
-        self.answer_ok(item.id, data={"designation": "Advisor"})
-        self.assertIsNotNone(self.entry(1, "designation"))
-        # Airtable ends up on ANOTHER Designation of the same role.
-        self.set_air(1, "Senior Advisor")
-        run = self.sync()
-        self.assertIsNone(self.entry(1, "designation"))
-        self.assertEqual(self.base_role(1), self.advisor_role)
-        self.assertNotIn("airtable_writes_pending", self.pr(run))
-        self.assertNotIn("airtable_writes_confirmed", self.pr(run))
-        self.assertEqual(len(self.logs(run, "airtable_write_superseded", key(1))), 1)
-        # A later Hub change is asked about (the old entry would have hidden it).
-        self.set_air(1, "Member")
-        self.sync()
-        self.set_hub_role(1, self.advisor_role)
-        self.sync()
-        self.assertEqual(self.item(CHANGED, key(1)).payload["hub"]["role_id"], self.advisor_role)
+    # `test_a_sent_designation_is_not_pending_once_the_sides_agree_on_the_role`
+    # was removed on 2026-12-13: it needed Airtable on ANOTHER Designation of
+    # the same role, which one Designation per role (MW28) rules out.
 
     def test_a_kept_entry_goes_once_the_sides_agree(self) -> None:
         self.ready()
@@ -275,7 +260,7 @@ class AgreedDesignationTests(RowsFixture):
         self.sync()
         self.answer_ok(self.item(CONFLICT, key(1)).id, "keep_current")
         self.assertTrue(self.entry(1, "designation")["kept"])
-        self.set_air(1, "Senior Advisor")  # the Hub's role, any Designation
+        self.set_air(1, "Advisor")  # the Hub's role, by its one Designation
         self.sync()
         self.assertIsNone(self.entry(1, "designation"))
 
@@ -283,15 +268,14 @@ class AgreedDesignationTests(RowsFixture):
 class RememberedRoleTests(RowsFixture):
     """Owner, 2026-11-24: the Hub-only kinds remember Airtable's ROLE."""
 
-    def test_changed_stays_quiet_on_another_designation_of_the_same_role(self) -> None:
+    def test_changed_stays_quiet_while_airtable_keeps_the_role(self) -> None:
         self.ready()
         self.set_air(1, "Advisor")
         self.sync()
         self.set_hub_role(1, self.lead_role)
         self.sync()
         self.answer_ok(self.item(CHANGED, key(1)).id, "keep_hub")
-        self.set_air(1, "Senior Advisor")
-        run = self.sync()
+        run = self.sync()  # Airtable still on Advisor
         self.assertEqual(self.items(CHANGED), [])
         self.assertEqual(self.pr(run)["items_remembered"], 1)
         # Another ROLE in Airtable is the conflict kind.
@@ -472,7 +456,7 @@ class ScanTests(RowsFixture):
         self.sync()
         item = self.item(ADDED, key(3, P2))
         self.assertEqual([x["assignment_id"] for x in item.payload["assignments"]], [a, b])
-        self.assertEqual([x["designations"] for x in item.payload["assignments"]], [["Program Lead"], ["Advisor", "Senior Advisor"]])
+        self.assertEqual([x["designations"] for x in item.payload["assignments"]], [["Program Lead"], ["Advisor"]])
         self.assertNotIn("designations", item.payload)
 
     def test_keep_in_hub_only_is_remembered_until_the_assignment_changes(self) -> None:
@@ -540,15 +524,15 @@ class AddedClickTests(RowsFixture):
         self.assertEqual((entry["simulated"], entry["row_id"]), (True, None))
         self.assertEqual(self.click_logs(item.id), ["airtable_write_simulated"])
 
-    def test_several_designations_need_a_pick_before_any_call(self) -> None:
+    def test_another_roles_designation_is_refused_before_any_call(self) -> None:
+        # One Designation per role: "Senior Advisor" belongs to another role.
         item, aid = self.added(role_id=self.advisor_role)
         self.switch()
-        detail = self.refused(item.id, "pick_needed")
-        self.assertEqual(detail["designations"], ["Advisor", "Senior Advisor"])
+        self.refused(item.id, "invalid_data", {"designation": "Senior Advisor"})
         self.refused(item.id, "invalid_data", {"designation": "Member"})
         self.assertEqual(self.sink.calls, [])
-        self.answer_ok(item.id, data={"designation": "Senior Advisor"})
-        self.assertEqual(self.sink.writes()[0][2]["Designation"], "Senior Advisor")
+        self.answer_ok(item.id)  # no pick needed
+        self.assertEqual(self.sink.writes()[0][2]["Designation"], "Advisor")
 
     def test_two_assignments_need_a_pick_before_any_call(self) -> None:
         self.ready()
@@ -560,9 +544,8 @@ class AddedClickTests(RowsFixture):
         self.switch()
         self.assertEqual(self.refused(item.id, "pick_needed")["assignments"], [a, b])
         self.refused(item.id, "invalid_data", {"assignment_id": 99999})
-        self.refused(item.id, "pick_needed", {"assignment_id": b})  # then its Designation
         self.assertEqual(self.sink.calls, [])
-        self.answer_ok(item.id, data={"assignment_id": b, "designation": "Advisor"})
+        self.answer_ok(item.id, data={"assignment_id": b})  # its one Designation needs no pick
         self.assertEqual(self.sink.writes()[0][2]["Designation"], "Advisor")
         # The other role of the pair is not listed while it is pending.
         self.sync()
@@ -900,7 +883,7 @@ class PutBackTests(PutBackFixture):
         self.answer_ok(item.id)
         self.assertEqual(self.sink.writes()[0][2]["Designation"], "Program Lead")
 
-    def test_a_changed_role_with_several_designations_needs_a_pick(self) -> None:
+    def test_a_changed_role_refuses_another_roles_designation(self) -> None:
         self.ready()
         rec = self.rec(1)  # Space Science, Member
         rbac_assignment_service.update_assignment(self.db, rec.managed_assignment_id, role_id=self.advisor_role, scope_id=None)
@@ -910,9 +893,10 @@ class PutBackTests(PutBackFixture):
         item = self.item(GONE, key(1))
         self.sink.calls.clear()
         self.switch()
-        self.refused(item.id, "pick_needed")
+        self.refused(item.id, "invalid_data", {"designation": "Senior Advisor"})
         self.assertEqual(self.sink.calls, [])
-        self.answer_ok(item.id, data={"designation": "Senior Advisor"})
+        self.answer_ok(item.id)  # no pick needed
+        self.assertEqual(self.sink.writes()[0][2]["Designation"], "Advisor")
 
     def test_a_changed_role_with_no_designation_offers_no_put_back(self) -> None:
         self.ready()
@@ -1198,12 +1182,12 @@ class MoveClickTests(MoveFixture):
         self.click(role_id=self.lead_role)
         self.assertEqual(self.sink.writes(), [("update", T_ROLES, "recAPIr1", {PROG_BRIDGE: P3, "Designation": "Program Lead"})])
 
-    def test_a_changed_role_with_several_designations_needs_a_pick(self) -> None:
+    def test_a_changed_role_refuses_another_roles_designation(self) -> None:
         item, _aid = self.moved(self.advisor_role)
         self.switch()
-        self.refused(item.id, "pick_needed", CONFIRM)
+        self.refused(item.id, "invalid_data", {**CONFIRM, "designation": "Senior Advisor"})
         self.assertEqual(self.sink.calls, [])
-        self.answer_ok(item.id, data={**CONFIRM, "designation": "Advisor"})
+        self.answer_ok(item.id, data=CONFIRM)  # no pick needed
         self.assertEqual(self.sink.writes()[0][3]["Designation"], "Advisor")
 
     def test_a_program_bridge_in_use_is_stale(self) -> None:

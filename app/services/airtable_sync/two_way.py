@@ -332,7 +332,12 @@ def remember_kept(record: AirtableSyncRecordV2, key: str, value: Any, *, item_id
 
 def make_writer(settings: Any) -> AirtableWriter:
     """One writer per click: the switches and targets are read once, here,
-    from settings (`get_settings()` is not cached)."""
+    from settings (`get_settings()` is not cached). Refused before anything
+    is built when the sync reads through the middleware: this writer calls
+    Airtable directly, even with every write switch off."""
+    problem = airtable_reader.two_way_source_problem(settings)
+    if problem is not None:
+        raise AirtableSyncError(airtable_reader.TWO_WAY_SOURCE_CODE, problem)
     config = build_write_config(settings)
     return AirtableWriter(config, SINK_FACTORY(config) if SINK_FACTORY is not None else None)
 

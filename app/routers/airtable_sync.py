@@ -157,16 +157,27 @@ def update_sync_settings(
     summary="Set the sync mode and the two review settings",
     responses={
         **FORBIDDEN_RESPONSE,
-        409: {"description": "The mode can't change while \"Accept all from Hub\" is in progress"},
+        409: {
+            "description": (
+                "The mode can't change while \"Accept all from Hub\" is in progress, "
+                "or 2-way was asked for while the sync reads through the middleware"
+            )
+        },
     },
 )
 def update_sync_mode(
     request: UpdateSyncModeRequest,
     db: Session = Depends(get_db_v2),
     current: CurrentHubUser = Depends(get_current_hub_user),
+    runner: SyncRunner = Depends(get_sync_runner),
 ):
     """A full replace of `{mode, review_scopes, review_assignments}`
-    (2-way plan §5.1, §5.15). Returns the same payload as GET /settings."""
+    (2-way plan §5.1, §5.15). Returns the same payload as GET /settings.
+    2-way is refused while the sync reads through the middleware."""
+    if request.mode == "two_way":
+        problem = airtable_reader.two_way_source_problem(runner.settings_provider())
+        if problem is not None:
+            raise _conflict(AirtableSyncError(airtable_reader.TWO_WAY_SOURCE_CODE, problem))
     try:
         data = settings_service.update_mode(
             db,

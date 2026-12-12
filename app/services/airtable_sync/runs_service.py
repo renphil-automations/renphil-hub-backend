@@ -189,6 +189,14 @@ def _config_error(settings: Any) -> str | None:
     return None
 
 
+def _two_way_source_error(db: Session, settings: Any) -> str | None:
+    """2-way switched on while the sync reads through the middleware."""
+    row = settings_service.get_settings_row(db)
+    if (row.sync_mode or settings_service.DEFAULT_SYNC_MODE) != "two_way":
+        return None
+    return airtable_reader.two_way_source_problem(settings)
+
+
 def status_payload(db: Session, settings: Any) -> dict:
     """What the tab polls: the schedule, the running run (if any), the last
     finished run, open items by kind, the current and last background bulk
@@ -210,7 +218,7 @@ def status_payload(db: Session, settings: Any) -> dict:
         "current_bulk_job": bulk_jobs.serialize_job(job, now) if job else None,
         "last_bulk_job": bulk_jobs.serialize_job(last_job, now) if last_job else None,
         "settings": settings_service.serialize_settings(settings_service.get_settings_row(db), now),
-        "config_error": _config_error(settings),
+        "config_error": _config_error(settings) or _two_way_source_error(db, settings),
         "current_run": serialize_run(current, now, attempts) if current else None,
         "last_run": serialize_run(last, now, attempts) if last else None,
         "open_items": counts,

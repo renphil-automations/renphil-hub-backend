@@ -389,6 +389,27 @@ def sync_source(settings: Any) -> str:
     return value
 
 
+# 2-way still writes to Airtable directly (the synced copies and the bridge
+# fields), and tells the rows it sent apart by the copy's row id. Neither
+# holds once the sync reads through the middleware, so until the writer goes
+# through the middleware too, 2-way and the middleware source are refused
+# together: on the mode switch, at the start of a run, and in the writer.
+TWO_WAY_SOURCE_CODE = "two_way_source_not_supported"
+TWO_WAY_SOURCE_MESSAGE = (
+    "2-way sync is not available yet while the sync reads through the middleware. Keep the sync mode on 1-way."
+)
+
+
+def two_way_source_problem(settings: Any) -> str | None:
+    """Why 2-way can't be used with these settings, or None. A source
+    setting that can't be read counts as a problem (fail closed)."""
+    try:
+        source = sync_source(settings)
+    except AirtableSyncConfigError as exc:
+        return str(exc)
+    return TWO_WAY_SOURCE_MESSAGE if source == SOURCE_MIDDLEWARE else None
+
+
 def configured_source() -> str:
     """The source the app's settings name now (for the mapping screen)."""
     return sync_source(get_settings())

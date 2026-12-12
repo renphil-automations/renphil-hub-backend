@@ -329,12 +329,13 @@ class AssignmentFixture(phase6.SyncFixture):
 
 class DesignationLookupTests(AssignmentFixture):
     def test_the_mapping_read_backwards(self) -> None:
-        self.map_designation("member ", self.member_role)  # another spelling of Member: one entry
         self.map_designation("Don't Sync Me", None, action="dont_sync")
         by_role = designations_by_role(self.db)
+        # One Designation per role: every mapped role reads back as one entry.
         self.assertEqual(by_role[self.member_role], ["Member"])
         self.assertEqual(by_role[self.lead_role], ["Program Lead"])
-        self.assertEqual(by_role[self.advisor_role], ["Advisor", "Senior Advisor"])
+        self.assertEqual(by_role[self.advisor_role], ["Advisor"])
+        self.assertEqual(by_role[self.senior_advisor_role], ["Senior Advisor"])
         for role in (self.observer_role, self.admin_role, self.user_role):
             self.assertNotIn(role, by_role)
 
@@ -393,9 +394,9 @@ class RaiseTests(AssignmentFixture):
         self.assertEqual(self.managed(1).role_id, self.lead_role)  # the Hub untouched
         self.assertEqual(self.sink.calls, [])
 
-    def test_a_role_with_several_designations_lists_them(self) -> None:
+    def test_a_role_lists_its_one_designation(self) -> None:
         item = self.changed_item(role_id=self.advisor_role)
-        self.assertEqual(item.payload["designations"], ["Advisor", "Senior Advisor"])
+        self.assertEqual(item.payload["designations"], ["Advisor"])
         self.assertEqual(self.listed_choices(item.id), ["accept_hub", "keep_hub"])
 
     def test_a_role_with_no_designation_offers_keep_only_and_says_why(self) -> None:
@@ -553,18 +554,16 @@ class DesignationClickTests(AssignmentFixture):
         self.assertEqual(self.base_role(1), self.member_role)
         self.assertEqual(self.managed(1).role_id, self.lead_role)
 
-    def test_several_designations_need_a_pick(self) -> None:
+    def test_another_roles_designation_is_refused_before_any_call(self) -> None:
+        # One Designation per role: "Senior Advisor" belongs to another role.
         item = self.changed_item(role_id=self.advisor_role)
         self.switch()
-        detail = self.refused(item.id, "pick_needed")
-        self.assertEqual(detail["designations"], ["Advisor", "Senior Advisor"])
+        self.refused(item.id, "invalid_data", {"designation": "Senior Advisor"})
         self.assertEqual(self.sink.calls, [])  # nothing asked of Airtable
         self.assert_nothing_committed(item.id)
-        self.refused(item.id, "invalid_data", {"designation": "Member"})
-        self.assertEqual(self.sink.calls, [])
-        out = self.answer_ok(item.id, data={"designation": "Senior Advisor"})
-        self.assertEqual(out["outcome"]["airtable"]["sent"], "Senior Advisor")
-        self.assertEqual(self.air(1)["Designation"], "Senior Advisor")
+        out = self.answer_ok(item.id)  # no pick needed
+        self.assertEqual(out["outcome"]["airtable"]["sent"], "Advisor")
+        self.assertEqual(self.air(1)["Designation"], "Advisor")
 
     def test_one_designation_needs_no_pick_and_refuses_another(self) -> None:
         item = self.changed_item()

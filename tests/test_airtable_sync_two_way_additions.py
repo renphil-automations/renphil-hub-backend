@@ -988,12 +988,11 @@ class RoleAdditionTests(RoleBase):
         self.no_calls()
         self.item(ROLE_ADDED, key(3, P2))
 
-    def test_several_designations_need_a_pick(self) -> None:
+    def test_a_role_is_sent_with_its_one_designation(self) -> None:
+        # One Designation per role: there is never a pick to wait for.
         self.given(role=self.advisor_role)
         self.sync()
-        self.no_calls()
-        item = self.item(ROLE_ADDED, key(3, P2))
-        self.assertNotIn("refused", item.payload)
+        self.assertEqual(self.writes()[0][2]["Designation"], "Advisor")
 
     def test_two_hand_made_roles_need_a_pick(self) -> None:
         self.given()
