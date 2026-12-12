@@ -454,6 +454,57 @@ class TestBaseGuard(Fixture):
         self.options = [DesignationOption("x1", "Somebody")]
         self.assertEqual(self.run_any().status, "succeeded")
 
+    # A run that matches by name (direct mode, or the gate off) while ids
+    # are stored: refused, until the reset script has cleared them.
+
+    def test_a_run_by_name_with_stored_ids_fails_before_any_write(self) -> None:
+        self.run_sync()
+        it = self.item("unmapped_designation", key(8, P1))
+        self.resolved_ok(it.id, "skip")
+        self.run_sync()
+        counts, ids, items = self.hub_counts(), self.ids(), self.open_items()
+        fingerprints = {i.id: i.fingerprint for i in self.db.query(AirtableSyncItemV2)}
+        reads = self.option_reads
+        with self.gate(False):
+            for preview in (False, True):
+                run = self.run_any(preview=preview)
+                self.assertEqual(run.status, "failed", preview)
+                self.assertEqual(
+                    run.error,
+                    "Designation option ids are stored, but this run does not read the Designation options. "
+                    "Was the sync switched back to reading Airtable directly? Clear the stored ids before "
+                    "running the sync.",
+                )
+                self.assertEqual(run.summary["steps"], {})
+        self.assertEqual(self.option_reads, reads)
+        self.assertEqual(self.hub_counts(), counts)
+        self.assertEqual(self.ids(), ids)
+        self.assertEqual(self.open_items(), items)
+        self.assertEqual(self.items(status="superseded"), [])
+        self.db.expire_all()
+        self.assertEqual({i.id: i.fingerprint for i in self.db.query(AirtableSyncItemV2)}, fingerprints)
+
+    def test_after_the_reset_a_run_by_name_keeps_the_items_and_the_answers(self) -> None:
+        self.run_sync()
+        it = self.item("unmapped_designation", key(8, P1))
+        self.resolved_ok(it.id, "skip")
+        self.run_sync()
+        items, assignments = self.open_items(), self.all_assignments()
+        reset(self.db)
+        self.db.commit()
+        with self.gate(False):
+            run = self.run_sync()  # by name, as before the ids
+        self.assertNotIn("designation_options", run.summary)
+        self.assertEqual(set(self.ids().values()), {None})
+        self.assertEqual(self.open_items(), items)  # none superseded, none reopened
+        self.assertEqual(self.items(status="superseded"), [])
+        self.assertEqual(self.items("unmapped_designation", rid=key(8, P1)), [])  # the Skip still holds
+        self.assertEqual(self.all_assignments(), assignments)
+
+    def test_a_run_by_name_without_stored_ids_is_not_refused(self) -> None:
+        with self.gate(False):
+            self.assertEqual(self.run_any().status, "succeeded")
+
 
 class TestRenames(Fixture):
     def test_an_option_rename_keeps_every_match_and_renames_the_role(self) -> None:

@@ -560,6 +560,12 @@ class SyncRunner:
             options = self.options_reader(config) if designations.active(config) else None
             if options is not None:
                 summary["designation_options"] = len(options)
+            else:
+                # By name, while option ids are stored (the source switched
+                # back to direct, or the gate off again): fail before any
+                # step, or the name-based fingerprints would supersede every
+                # id-based item and forget the remembered answers (§4.1).
+                designations.check_ids_unused(db)
             # A table empty, or far below the last succeeded run: fail
             # before any step (plan §3.9 point 3), unless the admin accepted
             # exactly that drop.

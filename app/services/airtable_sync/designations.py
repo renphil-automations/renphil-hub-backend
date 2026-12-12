@@ -62,6 +62,12 @@ DESIGNATION_OPTIONS_READY = False
 INDEX_STATE = "designation_index"
 
 BASE_MISMATCH = "The Designation options don't match the stored ones. Is the sync pointed at a different base?"
+# A run that matches by name while option ids are stored (`check_ids_unused`).
+# Text proposed in the B-1 review, not approved by the owner yet.
+IDS_STORED_NOT_READ = (
+    "Designation option ids are stored, but this run does not read the Designation options. "
+    "Was the sync switched back to reading Airtable directly? Clear the stored ids before running the sync."
+)
 ROLE_NAME_MAX = 255  # roles.name
 
 
@@ -278,6 +284,22 @@ def check_base(rows: list[AirtableDesignationMappingV2], options: list[Designati
     stored = {r.choice_id for r in rows if r.choice_id}
     if stored and not stored & {o.id for o in options}:
         raise AirtableReadError(BASE_MISMATCH)
+
+
+def check_ids_unused(db: Session) -> None:
+    """For a run that does NOT read the options (direct mode, or the gate
+    off): fail it when option ids are stored (plan §4.1: a database
+    "switched back to the direct source"). Such a run matches by name, and
+    the name-based fingerprints it would hash match none of the id-based
+    ones the earlier runs stored: every such open item would be superseded
+    and the admins' remembered answers forgotten. The reset script clears
+    the ids and puts the name-based fingerprints back; the run then matches
+    by name as before B. Fails the run before anything is written."""
+    stored = (
+        db.query(AirtableDesignationMappingV2.id).filter(AirtableDesignationMappingV2.choice_id.isnot(None)).first()
+    )
+    if stored is not None:
+        raise AirtableReadError(IDS_STORED_NOT_READ)
 
 
 def prepare(ctx: RunContext, options: list[DesignationOption]) -> tuple[DesignationIndex, dict]:

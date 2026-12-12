@@ -3,10 +3,18 @@ Clear the Airtable Designation option ids stored by the sync (AI Docs/
 plan_airtable_middleware_2026-12-10.md §4.1, phase B-1), in the database
 referenced by DATABASE_URL_V2 / PG_V2_* env vars.
 
-When to run it: before pointing a database at a DIFFERENT Airtable base (a
-test middleware, or back from one). Option ids belong to one base, so the
-next run would otherwise fail with "The Designation options don't match the
-stored ones. Is the sync pointed at a different base?".
+When to run it:
+  - before pointing a database at a DIFFERENT Airtable base (a test
+    middleware, or back from one). Option ids belong to one base, so the
+    next run would otherwise fail with "The Designation options don't match
+    the stored ones. Is the sync pointed at a different base?";
+  - before running the sync WITHOUT the options again on a database that
+    holds ids (the source switched back to reading Airtable directly, or the
+    options gate turned off). Such a run matches by name and is refused
+    while ids are stored ("Designation option ids are stored, but this run
+    does not read the Designation options. ..."): its name-based
+    fingerprints would otherwise supersede the id-based items and forget
+    the remembered answers.
 
 What it does, in ONE transaction:
   1. `airtable_designation_mappings`: `choice_id` and `last_seen_name` set to
