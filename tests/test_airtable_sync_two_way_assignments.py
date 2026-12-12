@@ -115,8 +115,8 @@ class AssignmentFixture(phase6.SyncFixture):
     """Phase 6's people with record ids the writer accepts (Ada linked and
     agreeing; Bo held by HR conflicts until answered; Cy created), Space
     Science (P1) and Ocean Lab (P2) under Space, everyone Member on P1. Roles:
-    Member ("Member"), Program Lead ("Program Lead"), Advisor ("Advisor" and
-    "Senior Advisor"), Observer (no Designation), Admin, User."""
+    Member ("Member"), Program Lead ("Program Lead"), Advisor ("Advisor"),
+    Senior Advisor ("Senior Advisor"), Observer (no Designation), Admin, User."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -140,8 +140,11 @@ class AssignmentFixture(phase6.SyncFixture):
         now = phase6._now()
         self.advisor_role = self._role("advisor", "Advisor")
         self.observer_role = self._role("observer", "Observer")
-        for designation in ("Advisor", "Senior Advisor"):
-            self.db.add(AirtableDesignationMappingV2(designation=designation, action="role", role_id=self.advisor_role, updated_at=now))
+        # One Designation per role (middleware plan MW28): Senior Advisor has
+        # a role of its own.
+        self.senior_advisor_role = self._role("senior_advisor", "Senior Advisor")
+        for designation, role_id in (("Advisor", self.advisor_role), ("Senior Advisor", self.senior_advisor_role)):
+            self.db.add(AirtableDesignationMappingV2(designation=designation, action="role", role_id=role_id, updated_at=now))
         self.db.commit()
         self.sink = RolesSink(self.tables)
         previous = two_way.SINK_FACTORY
