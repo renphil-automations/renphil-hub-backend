@@ -292,8 +292,8 @@ def update_role(
                 raise RbacGraphError(
                     "role_name_follows_designation",
                     (
-                        f"This role's name follows the Airtable Designation '{mapped[0]}'. Rename the "
-                        f"Designation in Airtable, or remove the mapping first."
+                        f"This role is mapped to the Designation '{mapped[0]}' in Airtable, so its name can't "
+                        f"be changed here. To rename it, remove the mapping in the Airtable Sync settings first."
                     ),
                     role_id=role_id,
                     designation=mapped[0],

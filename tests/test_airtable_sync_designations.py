@@ -1032,8 +1032,8 @@ class TestRoleGuards(Fixture):
         self.assertEqual(detail["code"], "role_name_follows_designation")
         self.assertEqual(
             detail["message"],
-            "This role's name follows the Airtable Designation 'Program Lead'. Rename the Designation in Airtable, "
-            "or remove the mapping first.",
+            "This role is mapped to the Designation 'Program Lead' in Airtable, so its name can't be changed here. "
+            "To rename it, remove the mapping in the Airtable Sync settings first.",
         )
         self.assertEqual(self.role_name(self.lead_role), "Program Lead")
 
