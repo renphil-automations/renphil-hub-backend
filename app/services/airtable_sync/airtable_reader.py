@@ -381,14 +381,23 @@ _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1"})
 
 
 def _middleware_url(raw: str) -> str:
-    """https:// only; http:// only for localhost (a local fake). The URL is
-    never put in a message: only the setting's name is."""
+    """https:// only; http:// only for localhost (a local fake). No user name
+    or password, query or fragment: the client appends the path to this URL,
+    and a secret in it would reach the logs (only the API key is scrubbed).
+    The URL is never put in a message: only the setting's name is."""
     url = raw.strip().rstrip("/")
     try:
         parts = urlsplit(url)
         host = parts.hostname
     except ValueError:
         parts, host = None, None
+    if parts is not None and (
+        parts.username is not None or parts.password is not None or parts.query or parts.fragment or "?" in url or "#" in url
+    ):
+        raise AirtableSyncConfigError(
+            "AIRTABLE_MIDDLEWARE_URL must be the address only: no user name or password, no query (?...) and no "
+            "fragment (#...). The key goes in AIRTABLE_MIDDLEWARE_API_KEY."
+        )
     ok = parts is not None and bool(host) and (
         parts.scheme == "https" or (parts.scheme == "http" and host in _LOCAL_HOSTS)
     )

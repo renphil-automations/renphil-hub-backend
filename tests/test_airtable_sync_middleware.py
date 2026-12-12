@@ -218,6 +218,28 @@ class TestSettings(unittest.TestCase):
                 "AIRTABLE_MIDDLEWARE_URL must start with https:// (http:// is allowed only for localhost).",
             )
 
+    def test_the_url_is_an_address_only(self) -> None:
+        secret = "s3cretTOKEN"
+        for raw in (
+            f"https://mw.example.test/api?token={secret}",
+            f"https://user:{secret}@mw.example.test",
+            f"https://{secret}@mw.example.test/api",
+            f"https://mw.example.test/api#{secret}",
+            "https://mw.example.test/api?",
+            "https://mw.example.test/#",
+            "https://@mw.example.test",
+            f"http://user:{secret}@localhost:8099",
+        ):
+            with self.assertRaises(AirtableSyncConfigError, msg=raw) as ctx:
+                mw_config(AIRTABLE_MIDDLEWARE_URL=raw)
+            self.assertEqual(
+                str(ctx.exception),
+                "AIRTABLE_MIDDLEWARE_URL must be the address only: no user name or password, no query (?...) and no "
+                "fragment (#...). The key goes in AIRTABLE_MIDDLEWARE_API_KEY.",
+            )
+            self.assertNotIn(secret, str(ctx.exception))
+            self.assertEqual(runs_service._config_error(SimpleNamespace(**{**MW_SETTINGS, "AIRTABLE_MIDDLEWARE_URL": raw})), str(ctx.exception))
+
     def test_config_error_follows_the_source(self) -> None:
         self.assertIsNone(runs_service._config_error(SimpleNamespace(**MW_SETTINGS)))
         self.assertEqual(
