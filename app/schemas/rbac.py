@@ -67,6 +67,11 @@ class RoleResponse(BaseModel):
     parent_ids: list[int] = Field(default_factory=list)
     child_ids: list[int] = Field(default_factory=list)
 
+    # The Airtable Designation whose mapping (action 'role') names this role,
+    # else null. Such a role's name can't be changed in the Hub (409
+    # `role_name_follows_designation`); the UI locks the name field on it.
+    follows_designation: str | None = None
+
 
 class RoleListAPIResponse(BaseModel):
     data: list[RoleResponse] = Field(default_factory=list)

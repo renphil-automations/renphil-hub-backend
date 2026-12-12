@@ -79,8 +79,29 @@ def _scope_edge_map(db: Session) -> tuple[dict[int, list[int]], dict[int, list[i
     return parents, children
 
 
+def _designation_by_role(db: Session, role_id: int | None = None) -> dict[int, str]:
+    """role id -> the Designation whose mapping names it, in one query: for
+    every role, or for `role_id` alone.
+
+    The same lookup as `update_role`'s `role_name_follows_designation` guard
+    (action 'role' and that role id), so `follows_designation` and the guard
+    can't disagree. Old rows with action 'role' and no role name no role.
+    """
+    query = db.query(AirtableDesignationMappingV2.role_id, AirtableDesignationMappingV2.designation).filter(
+        AirtableDesignationMappingV2.action == "role"
+    )
+    if role_id is None:
+        query = query.filter(AirtableDesignationMappingV2.role_id.isnot(None))
+    else:
+        query = query.filter(AirtableDesignationMappingV2.role_id == role_id)
+    return {mapped_role_id: designation for mapped_role_id, designation in query.all()}
+
+
 def serialize_role(
-    role: RoleV2, parents: dict[int, list[int]], children: dict[int, list[int]]
+    role: RoleV2,
+    parents: dict[int, list[int]],
+    children: dict[int, list[int]],
+    follows_designation: str | None = None,
 ) -> dict:
     return {
         "id": role.id,
@@ -94,6 +115,8 @@ def serialize_role(
         "is_public": bool(role.is_public),
         "parent_ids": sorted(parents.get(role.id, [])),
         "child_ids": sorted(children.get(role.id, [])),
+        # The Designation naming this role (see `_designation_by_role`), else None.
+        "follows_designation": follows_designation,
     }
 
 
@@ -131,8 +154,9 @@ def list_roles(db: Session) -> list[dict]:
     renders it. Name alone is stable everywhere.
     """
     parents, children = _role_edge_map(db)
+    designations = _designation_by_role(db)
     rows = db.query(RoleV2).order_by(RoleV2.name).all()
-    return [serialize_role(r, parents, children) for r in rows]
+    return [serialize_role(r, parents, children, designations.get(r.id)) for r in rows]
 
 
 def get_role(db: Session, role_id: int) -> dict | None:
@@ -140,7 +164,7 @@ def get_role(db: Session, role_id: int) -> dict | None:
     if role is None:
         return None
     parents, children = _role_edge_map(db)
-    return serialize_role(role, parents, children)
+    return serialize_role(role, parents, children, _designation_by_role(db, role.id).get(role.id))
 
 
 def _assert_role_key_free(db: Session, key: str, name: str) -> None:
@@ -223,6 +247,7 @@ def create_role(
     # what the table holds, deduped and sorted by the same path a list request
     # takes. Skipped entirely in the common no-parent case.
     parents, children = _role_edge_map(db) if parent_ids else ({}, {})
+    # A role created just now is in no mapping yet: `follows_designation` is None.
     return serialize_role(role, parents, children)
 
 
@@ -294,7 +319,7 @@ def update_role(
     db.flush()
 
     parents, children = _role_edge_map(db)
-    return serialize_role(role, parents, children)
+    return serialize_role(role, parents, children, _designation_by_role(db, role.id).get(role.id))
 
 
 def _deleted_user_assignment_count(db: Session, criterion) -> int:
