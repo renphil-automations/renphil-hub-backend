@@ -70,7 +70,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.db_v2.models.airtable_sync import AirtableDesignationMappingV2, AirtableSyncRecordV2
+from app.db_v2.models.airtable_sync import AirtableSyncRecordV2
 from app.db_v2.models.role import RoleV2
 from app.db_v2.models.role_assignment import RoleAssignmentV2
 from app.db_v2.models.scope import ScopeV2
@@ -78,7 +78,6 @@ from app.db_v2.models.user import UserV2
 from app.services.airtable_sync import r2 as r2_store
 from app.services.airtable_sync.hr_fields import BY_NAME, Change, Plan, column_value, plan_fields
 from app.services.airtable_sync.items import ItemBook
-from app.services.airtable_sync.settings_service import normalize_designation
 from app.services.rbac_assignment_service import public_pair_ids
 from app.services.rbac_graph_service import RbacGraphError
 
@@ -797,23 +796,37 @@ class _UsersStep:
     # ── A5 inputs, from the snapshot (R2) ───────────────────────────────
 
     def _program_roles(self) -> None:
-        dont_sync = {
-            normalize_designation(d)
-            for (d,) in self.db.query(AirtableDesignationMappingV2.designation).filter(
-                AirtableDesignationMappingV2.action == "dont_sync"
-            )
-        }
+        """The "Don't sync" rows per person, resolved like the Program Roles
+        step does (plan_airtable_middleware §4.2 step 2: through the option
+        id when the options were read, else by name)."""
+        # Local: program_roles_step imports this module.
+        from app.services.airtable_sync.designations import INDEX_STATE, DesignationIndex
+
+        index = self.ctx.state.get(INDEX_STATE) or DesignationIndex.from_db(self.db)
         self.usable: Counter[str] = Counter()
+        # [program, designation, option id or None] per "Don't sync" row.
         self.dont_sync_rows: dict[str, list[list[str | None]]] = {}
         for rec in self.ctx.snapshot.program_roles:
             emp = rec.fields.get("employee_record_id")
             if not emp:
                 continue
             designation = rec.fields.get("designation")
-            if normalize_designation(designation or "") in dont_sync:
-                self.dont_sync_rows.setdefault(emp, []).append([rec.fields.get("program_record_id"), designation])
+            res = index.resolve(designation or "")
+            if res.action == "dont_sync":
+                self.dont_sync_rows.setdefault(emp, []).append([rec.fields.get("program_record_id"), designation, res.option_id])
             else:
                 self.usable[emp] += 1
+
+    def _no_program_roles_inputs(self, rid: str) -> tuple[list, dict, dict | None]:
+        """(the payload's rows, inputs, legacy inputs) of `no_program_roles`:
+        the option ids when every "Don't sync" row resolved to one, with the
+        name-based rows as ItemBook's alias; today's rows otherwise."""
+        rows = sorted(self.dont_sync_rows.get(rid, []), key=lambda r: [x or "" for x in r])
+        by_name = [[program, designation] for program, designation, _ in rows]
+        if rows and all(option_id is not None for _, _, option_id in rows):
+            by_id = sorted([[program, option_id] for program, _, option_id in rows], key=lambda r: [x or "" for x in r])
+            return by_name, {"dont_sync_rows": by_id}, {"dont_sync_rows": by_name}
+        return by_name, {"dont_sync_rows": by_name}, None
 
     def commit(self) -> None:
         self.ctx.commit()
@@ -863,8 +876,10 @@ class _UsersStep:
         hold: list[str] = []
         answers: Answers = {}
 
-        def raise_(kind: str, *, inputs: Any, payload: dict, hub_id: int | None = None, field: str = "") -> None:
-            outcome = book.raise_item(rid, kind, inputs=inputs, payload=payload, subject=name, hub_id=hub_id, field=field)
+        def raise_(kind: str, *, inputs: Any, payload: dict, hub_id: int | None = None, field: str = "", legacy: Any = None) -> None:
+            outcome = book.raise_item(
+                rid, kind, inputs=inputs, payload=payload, subject=name, hub_id=hub_id, field=field, legacy_inputs=legacy
+            )
             answer = book.answer(rid, kind, field) if outcome == "remembered" else None
             if answer is None or answer[0] == "skip":
                 hold.append(kind)
@@ -889,10 +904,11 @@ class _UsersStep:
             self.counts["hub_differs"] += 1
             writer.log("hub_differs", airtable_record_id=rid, hub_id=linked_id, subject=name, field="default", old_value="default", new_value=None)
         elif not self.usable[rid] and writer.sync_default(rid, hu_linked) is None:
-            dont = sorted(self.dont_sync_rows.get(rid, []), key=lambda r: [x or "" for x in r])
+            dont, inputs, legacy = self._no_program_roles_inputs(rid)
             raise_(
                 "no_program_roles",
-                inputs={"dont_sync_rows": dont},
+                inputs=inputs,
+                legacy=legacy,
                 payload={
                     "airtable": airtable,
                     "hub_user": matched.describe() if matched else None,

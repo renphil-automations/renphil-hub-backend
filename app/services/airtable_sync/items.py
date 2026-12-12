@@ -26,6 +26,16 @@ back reopens. A remembered answer's item gets `last_run_id` bumped, and
 `answer()` hands the answer to a step whose pipeline it drives (Users: a
 remembered Link / Create new / Assign default is applied, a Skip holds).
 
+DESIGNATIONS BY ID (plan_airtable_middleware §4.2 step 3; owner, 2026-12-12:
+no fingerprint script). Where a Designation resolves to an Airtable option
+id, the steps hash the id instead of the name, so a renamed option changes
+no fingerprint. They also pass the old name-based inputs (`legacy_inputs`):
+an open item or a remembered answer still carrying the name-based hash is
+matched through it and, in a real run, upgraded to the id-based one in
+place. The name-based inputs are kept in the payload (`NAME_INPUTS_KEY`),
+so `scripts/reset_airtable_designation_choice_ids.py` can put the name hash
+back when the ids are cleared.
+
 In a preview nothing is written: each found item becomes a
 `would_raise_<kind>` log row (`old_value` = what a real run would do with it:
 `open`, `refresh`, `supersede` or `remembered`) and each would-be close an
@@ -59,6 +69,10 @@ NOT_REMEMBERED = (AUTO_CLOSED, "delete_user")
 _Key = tuple[str, str, str]
 # A remembered answer: (item id, resolution, resolution_data).
 Answer = tuple[int, str, Any]
+
+# Payload key holding the name-based fingerprint inputs of an item whose
+# fingerprint is id-based (see the module docstring).
+NAME_INPUTS_KEY = "name_fingerprint_inputs"
 
 
 def fingerprint(kind: str, inputs: Any) -> str:
@@ -159,20 +173,33 @@ class ItemBook:
         subject: str | None,
         hub_id: int | None = None,
         field: str = "",
+        legacy_inputs: Any = None,
     ) -> str:
         """Record that the condition holds. Returns the outcome: `opened`,
         `refreshed`, `superseded` or `remembered` (in a preview, what a real
-        run would have done). Implies `evaluate` for this kind."""
+        run would have done). Implies `evaluate` for this kind.
+
+        `legacy_inputs`: the name-based inputs when `inputs` are id-based
+        (a Designation resolved to its option id). A hash of them still
+        matches, and is upgraded to the id-based one in a real run."""
         ctx = self.ctx
         key = (airtable_record_id, kind, field)
         self._checked.add((airtable_record_id, kind))
         self._raised.add(key)
         fp = fingerprint(kind, inputs)
+        legacy_fp = fingerprint(kind, legacy_inputs) if legacy_inputs is not None else None
+        if legacy_inputs is not None:
+            payload = {**payload, NAME_INPUTS_KEY: legacy_inputs}
         current = self._open.get(key)
         answered = self._answered.get((airtable_record_id, kind, field, fp))
+        upgrade_answer = False
+        if answered is None and legacy_fp is not None:
+            answered = self._answered.get((airtable_record_id, kind, field, legacy_fp))
+            upgrade_answer = answered is not None
         self._remembered.pop(key, None)
         if current is not None:
-            outcome = "refreshed" if current.fingerprint == fp else "superseded"
+            same = current.fingerprint == fp or (legacy_fp is not None and current.fingerprint == legacy_fp)
+            outcome = "refreshed" if same else "superseded"
         elif answered is not None:
             outcome = "remembered"
             self._remembered[key] = answered
@@ -198,12 +225,26 @@ class ItemBook:
             current.hub_id = hub_id
             current.subject = subject
             current.last_run_id = ctx.run_id
+            current.fingerprint = fp  # a name-based hash becomes id-based
             return outcome
         if outcome == "remembered":
             # The answer still applied in this run: a resolution can tell an
             # answer that is still in force from a stale one (`last_run_id`).
+            values: dict[str, Any] = {"last_run_id": ctx.run_id}
+            if upgrade_answer:
+                # Met through its name-based hash: from now on it is found by id.
+                values["fingerprint"] = fp
+                # Keep the name-based inputs on the answered item too (its
+                # own payload otherwise untouched), so the reset script can
+                # put its name hash back, as it does for open items.
+                stored = (
+                    ctx.db.query(AirtableSyncItemV2.payload).filter(AirtableSyncItemV2.id == answered[0]).scalar()
+                )
+                values["payload"] = {**(stored if isinstance(stored, dict) else {}), NAME_INPUTS_KEY: legacy_inputs}
+                self._answered.pop((airtable_record_id, kind, field, legacy_fp), None)
+                self._answered[(airtable_record_id, kind, field, fp)] = answered
             ctx.db.query(AirtableSyncItemV2).filter(AirtableSyncItemV2.id == answered[0]).update(
-                {"last_run_id": ctx.run_id}, synchronize_session=False
+                values, synchronize_session=False
             )
             return outcome
         if outcome == "superseded":

@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
+from app.db_v2.models.airtable_sync import AirtableDesignationMappingV2
 from app.db_v2.models.resource_grant import ResourceGrantV2
 from app.db_v2.models.role import RoleEdgeV2, RoleV2
 from app.db_v2.models.role_assignment import RoleAssignmentV2
@@ -234,8 +235,16 @@ def update_role(
     depth: int | None,
     description_provided: bool,
     depth_provided: bool = False,
+    follow_designation: bool = False,
 ) -> dict | None:
     """`key` is not updatable — see UpdateRoleRequest's docstring.
+
+    A role mapped from an Airtable Designation keeps its Designation's name
+    (plan_airtable_middleware §4.2, MW30): a name CHANGE is refused with
+    `role_name_follows_designation`, whoever asks, Hub Admins included.
+    Sending the current name again is not a change (the form sends every
+    field), and the description and depth stay editable. Only the sync's own
+    rename passes `follow_designation=True`.
 
     `description_provided` / `depth_provided` distinguish "omitted, leave
     alone" from "explicitly sent as null, clear it", the same three-way the
@@ -248,6 +257,22 @@ def update_role(
         return None
 
     if name is not None and name != role.name:
+        if not follow_designation:
+            mapped = (
+                db.query(AirtableDesignationMappingV2.designation)
+                .filter(AirtableDesignationMappingV2.action == "role", AirtableDesignationMappingV2.role_id == role_id)
+                .first()
+            )
+            if mapped is not None:
+                raise RbacGraphError(
+                    "role_name_follows_designation",
+                    (
+                        f"This role's name follows the Airtable Designation '{mapped[0]}'. Rename the "
+                        f"Designation in Airtable, or remove the mapping first."
+                    ),
+                    role_id=role_id,
+                    designation=mapped[0],
+                )
         if db.query(RoleV2.id).filter(RoleV2.name == name, RoleV2.id != role_id).first():
             raise RbacGraphError(
                 "duplicate_name", f"A role named {name!r} already exists", name=name
@@ -362,6 +387,13 @@ def delete_role(db: Session, role_id: int) -> bool:
             grant_count=grant_count,
         )
 
+    # A mapped role's Designation mapping goes with it (MW31): the option is
+    # then unmapped, and the sync raises `designation_added` for it. The
+    # foreign key CASCADEs too; deleting here as well makes it independent
+    # of the dialect (SQLite enforces keys only with PRAGMA foreign_keys).
+    db.query(AirtableDesignationMappingV2).filter(AirtableDesignationMappingV2.role_id == role_id).delete(
+        synchronize_session=False
+    )
     db.delete(role)
     db.flush()
     return True

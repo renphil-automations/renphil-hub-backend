@@ -70,6 +70,7 @@ from app.db_v2.models.role_assignment import RoleAssignmentV2
 from app.db_v2.models.scope import ScopeV2
 from app.db_v2.models.user import UserV2
 from app.services import rbac_assignment_service
+from app.services.airtable_sync.designations import INDEX_STATE, DesignationIndex, fingerprint_forms
 from app.services.airtable_sync.items import ItemBook
 from app.services.airtable_sync.lock_sweep import ACCESS_REMOVED
 from app.services.airtable_sync.scopes_step import PROGRAM_ALIASES, VIRTUAL_SCOPES
@@ -425,10 +426,17 @@ class Scopes:
 
 
 def load_mapping(db: Session) -> dict[str, tuple[str, int | None]]:
+    """By name (before B). The step resolves through `designation_index`."""
     return {
         normalize_designation(m.designation): (m.action, m.role_id)
         for m in db.query(AirtableDesignationMappingV2)
     }
+
+
+def designation_index(ctx: RunContext) -> DesignationIndex:
+    """The run's index (options read: name → option id → mapping, plan
+    §4.2 step 2), else by name from the stored mappings, as before B."""
+    return ctx.state.get(INDEX_STATE) or DesignationIndex.from_db(ctx.db)
 
 
 # ---------------------------------------------------------
@@ -445,7 +453,7 @@ class _ProgramRolesStep:
         self.counts = self.writer.counts
         self.people = People(ctx)
         self.scopes = Scopes(ctx)
-        self.mapping = load_mapping(ctx.db)
+        self.index = designation_index(ctx)
 
     def commit(self) -> None:
         self.ctx.commit()
@@ -468,11 +476,16 @@ class _ProgramRolesStep:
         program_name = self.scopes.programs.get(program) or program
         return f"{person} · {program_name}"
 
-    def _raise(self, key: str, kind: str, *, inputs: Any, payload: dict, subject: str, user_id: int | None) -> tuple[str, Any] | None:
+    def _raise(
+        self, key: str, kind: str, *, inputs: Any, payload: dict, subject: str, user_id: int | None, legacy: Any = None
+    ) -> tuple[str, Any] | None:
         """Raise one pair item. Returns the remembered answer to apply, or
         None when the item holds the pair (opened, refreshed, superseded, or
-        a remembered Skip)."""
-        outcome = self.book.raise_item(key, kind, inputs=inputs, payload=payload, subject=subject, hub_id=user_id)
+        a remembered Skip). `legacy`: the name-based inputs when `inputs`
+        hash the Designation's option id (ItemBook's alias)."""
+        outcome = self.book.raise_item(
+            key, kind, inputs=inputs, payload=payload, subject=subject, hub_id=user_id, legacy_inputs=legacy
+        )
         answer = self.book.answer(key, kind) if outcome == "remembered" else None
         return None if answer is None or answer[0] == "skip" else answer
 
@@ -506,14 +519,22 @@ class _ProgramRolesStep:
         designations = [r.fields.get("designation") or "" for r in rows]
         designation = designations[0].strip()
         norm = normalize_designation(designation)
+        res = self.index.resolve(designation)
         latest = {"employee_record_id": employee, "program_record_id": program, "designation": designation, "target": None}
         book.evaluate(key, ("duplicate_program_role", "assignment_removed"))
         if len(rows) > 1:
             self.counts["held"] += 1
+            option_ids = [self.index.resolve(d).option_id for d in designations]
+            by_name = {"designations": sorted(normalize_designation(d) for d in designations)}
+            if None in option_ids:  # a name no option has: today's inputs
+                inputs, legacy = by_name, None
+            else:
+                inputs, legacy = {"designation_ids": sorted(option_ids)}, by_name
             self._raise(
                 key,
                 "duplicate_program_role",
-                inputs={"designations": sorted(normalize_designation(d) for d in designations)},
+                inputs=inputs,
+                legacy=legacy,
                 payload={
                     "employee_record_id": employee,
                     "program_record_id": program,
@@ -529,7 +550,7 @@ class _ProgramRolesStep:
             self.commit()
             return
 
-        action, role_id = self.mapping.get(norm, (None, None))
+        action, role_id = res.action, res.role_id
         if action == "dont_sync":
             book.evaluate(key, PAIR_KINDS)
             self.counts["skipped_dont_sync"] += 1
@@ -537,7 +558,12 @@ class _ProgramRolesStep:
             row = writer.managed_row(key, uid)
             try:
                 if row is not None and row.source == SYNC_SOURCE:
-                    self._removal(key, row, uid, subject, reason="dont_sync", inputs={"reason": "dont_sync", "designation": norm}, designation=designation)
+                    inputs, legacy = fingerprint_forms(
+                        res.option_id,
+                        {"reason": "dont_sync", "designation_id": res.option_id},
+                        {"reason": "dont_sync", "designation": norm},
+                    )
+                    self._removal(key, row, uid, subject, reason="dont_sync", inputs=inputs, legacy=legacy, designation=designation)
                 elif writer.base_of(key, uid) is not None:
                     writer.retire(key, hub_id=uid, subject=subject)
             except (IntegrityError, RbacGraphError) as exc:
@@ -564,16 +590,20 @@ class _ProgramRolesStep:
             self.counts["scope_not_synced"] += 1
             writer.log("scope_not_synced", **base_log, field="program", new_value=program)
         if action != "role" or role_id is None:
+            inputs, legacy = fingerprint_forms(res.option_id, {"designation_id": res.option_id}, {"designation": norm})
             if self._raise(
                 key,
                 "unmapped_designation",
-                inputs={"designation": norm},
+                inputs=inputs,
+                legacy=legacy,
                 payload={
                     "employee_record_id": employee,
                     "program_record_id": program,
                     "program_name": self.scopes.programs.get(program),
                     "designation": designation,
-                    "reason": "role_deleted" if action == "role" else "unmapped",
+                    # ambiguous: two Designation options share this name
+                    # (ignoring case), so it can't be told which is meant.
+                    "reason": "ambiguous" if res.ambiguous else "role_deleted" if action == "role" else "unmapped",
                     "user_id": uid,
                     "choices": ["skip"],
                 },
@@ -595,13 +625,13 @@ class _ProgramRolesStep:
         latest["target"] = target.as_base()
         book.evaluate(key, ("assignment_conflict",))
         try:
-            self._three_way(key, uid, target, latest, subject)
+            self._three_way(key, uid, target, latest, subject, res.option_id)
         except (IntegrityError, RbacGraphError) as exc:
             self.refused(exc, key, subject, uid)
             return
         self.commit()
 
-    def _three_way(self, key: str, uid: int | None, target: Target, latest: dict, subject: str) -> None:
+    def _three_way(self, key: str, uid: int | None, target: Target, latest: dict, subject: str, option_id: str | None = None) -> None:
         writer = self.writer
         log = {"airtable_record_id": key, "hub_id": uid, "subject": subject}
         base = writer.base_of(key, uid)
@@ -627,10 +657,16 @@ class _ProgramRolesStep:
             self.counts["unchanged"] += 1
             writer.save_record(key, latest, hub_id=uid, base=target.as_base())
             return
+        inputs, legacy = fingerprint_forms(
+            option_id,
+            {"designation_id": option_id, "role_id": target.role_id, "scope_id": target.scope_id},
+            {"designation": normalize_designation(target.designation), "role_id": target.role_id, "scope_id": target.scope_id},
+        )
         answer = self._raise(
             key,
             "assignment_conflict",
-            inputs={"designation": normalize_designation(target.designation), "role_id": target.role_id, "scope_id": target.scope_id},
+            inputs=inputs,
+            legacy=legacy,
             payload={
                 "employee_record_id": latest["employee_record_id"],
                 "program_record_id": latest["program_record_id"],
@@ -656,7 +692,10 @@ class _ProgramRolesStep:
 
     # ── removals ────────────────────────────────────────────────────────
 
-    def _removal(self, key: str, row: RoleAssignmentV2, uid: int, subject: str, *, reason: str, inputs: dict, designation: str | None = None) -> None:
+    def _removal(
+        self, key: str, row: RoleAssignmentV2, uid: int, subject: str, *, reason: str, inputs: dict,
+        designation: str | None = None, legacy: dict | None = None,
+    ) -> None:
         """`assignment_removed` for a sync row the sync no longer wants; a
         remembered Remove / Keep is applied."""
         writer = self.writer
@@ -666,6 +705,7 @@ class _ProgramRolesStep:
             key,
             "assignment_removed",
             inputs=inputs,
+            legacy=legacy,
             payload={
                 "reason": reason,  # gone / dont_sync
                 "employee_record_id": employee,

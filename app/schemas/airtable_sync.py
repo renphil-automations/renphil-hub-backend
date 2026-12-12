@@ -93,10 +93,37 @@ class DesignationMappingResponse(BaseModel):
     action: Literal["role", "dont_sync"]
     role_id: int | None = None
     role_name: str | None = None
-    # 'unmapped' when the mapped role was deleted (role_id went NULL).
+    # 'unmapped' when the mapped role was deleted (role_id went NULL; rows
+    # from before the CASCADE, MW34).
     status: Literal["ok", "unmapped"]
     updated_by_email: str | None = None
     updated_at: datetime | None = None
+    # The Airtable option's id (filled by the runs) and its name at the last
+    # run; null until the options are read.
+    choice_id: str | None = None
+    last_seen_name: str | None = None
+    # Only when the options were read live: its option is gone, or no option
+    # has its name (the sync raises `designation_removed`).
+    stale: bool = False
+
+
+class DesignationOptionResponse(BaseModel):
+    id: str
+    name: str
+
+
+class PendingRenameResponse(BaseModel):
+    """A mapped role whose name differs from its Designation: which run will
+    rename it. `by` = `this_run` (the running real run has not started its
+    renames step, `run_id` set) or `next_run` (no run going, a preview, or a
+    run past that step)."""
+
+    mapping_id: int
+    role_id: int
+    role_name: str
+    new_name: str
+    by: Literal["this_run", "next_run"]
+    run_id: int | None = None
 
 
 class DesignationMappingsData(BaseModel):
@@ -113,6 +140,12 @@ class DesignationMappingsData(BaseModel):
     # §3.5): the choices are then the mapped Designations plus the ones the
     # last run read, so an option nobody holds yet is missing.
     choices_complete: bool = True
+    # The options with their ids, when read live from the middleware (the
+    # options gate on); empty otherwise. `designation_choices` holds their
+    # names in the same order.
+    designation_options: list[DesignationOptionResponse] = Field(default_factory=list)
+    # Only on the save's answer (PUT): every pending role rename.
+    renames: list[PendingRenameResponse] = Field(default_factory=list)
 
 
 class DesignationMappingsAPIResponse(BaseModel):
@@ -125,6 +158,8 @@ class DesignationMappingEntry(StrictRequestModel):
     # Required for "role", forbidden for "dont_sync" (checked by the service,
     # which answers 409 with a code the UI can show next to the row).
     role_id: StrictInt | None = None
+    # The Airtable option's id, as the screen got it (optional).
+    choice_id: StrictStr | None = Field(default=None, min_length=1, max_length=64)
 
 
 class ReplaceDesignationMappingsRequest(StrictRequestModel):
@@ -140,7 +175,8 @@ class ReplaceDesignationMappingsRequest(StrictRequestModel):
 # Keep in step with models.airtable_sync.RUN_STEPS (a Literal needs the
 # values spelled out).
 SyncStep = Literal["clusters", "programs", "users", "program_roles"]
-LogEntity = Literal["cluster", "program", "user", "program_role"]
+# Keep in step with models.airtable_sync.ENTITIES.
+LogEntity = Literal["cluster", "program", "user", "program_role", "designation"]
 
 
 class StartRunRequest(StrictRequestModel):

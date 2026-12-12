@@ -616,6 +616,10 @@ class TestMapping(SyncFixture):
         )
 
     def test_deleted_role_is_unmapped(self) -> None:
+        # Changed for plan_airtable_middleware MW31 / MW34 (owner,
+        # 2026-12-12): deleting the role now deletes its mapping (CASCADE),
+        # so the Designation is plainly unmapped; `role_deleted` stays for
+        # OLD rows left with action 'role' and no role.
         self.db.add(AirtableDesignationMappingV2(designation="Wizard", action="role", role_id=self.fellow_role, updated_at=_now()))
         self.db.commit()
         self.run_sync()
@@ -623,9 +627,15 @@ class TestMapping(SyncFixture):
         self.db.query(RoleAssignmentV2).filter_by(role_id=self.fellow_role).delete()
         self.db.delete(self.db.get(RoleV2, self.fellow_role))
         self.db.commit()
+        self.assertIsNone(self.db.query(AirtableDesignationMappingV2).filter_by(designation="Wizard").one_or_none())
         self.run_sync()
         it = self.item("unmapped_designation", key(8, P1))
-        self.assertEqual(it.payload["reason"], "role_deleted")
+        self.assertEqual(it.payload["reason"], "unmapped")
+        # An old row from before the CASCADE: action 'role', no role (MW34).
+        self.db.add(AirtableDesignationMappingV2(designation="Wizard", action="role", role_id=None, updated_at=_now()))
+        self.db.commit()
+        self.run_sync()
+        self.assertEqual(self.item("unmapped_designation", key(8, P1)).payload["reason"], "role_deleted")
 
     def test_dont_sync_is_quiet_and_never_creates(self) -> None:
         run = self.run_sync()

@@ -61,9 +61,25 @@ from app.schemas.airtable_sync import (
     UpdateNotificationPreferenceRequest,
     UpdateSyncSettingsRequest,
 )
-from app.services.airtable_sync import airtable_reader, bulk_jobs, resolutions, runs_service, settings_service
+from app.config import get_settings
+from app.services.airtable_sync import (
+    airtable_reader,
+    bulk_jobs,
+    designations,
+    middleware_source,
+    resolutions,
+    runs_service,
+    settings_service,
+)
 from app.services.airtable_sync.bulk_jobs import BulkJobRunner, get_bulk_job_runner
-from app.services.airtable_sync.runner import SyncRunner, get_sync_runner
+from app.services.airtable_sync.runner import (
+    SyncRunner,
+    get_sync_runner,
+    is_stale,
+    renames_started,
+    running_run,
+    take_sync_lock,
+)
 from app.services.airtable_sync.settings_service import AirtableSyncError, MappingEntry
 
 logger = logging.getLogger(__name__)
@@ -176,18 +192,33 @@ def _mappings_payload(db: Session) -> dict:
     failure never fails the request: the mapping is still shown (and
     editable), with `choices_error` saying why the choices are missing.
 
-    Middleware mode, until the middleware lists the options (plan §3.5, A-c,
-    owner 2026-12-11): the mapped Designations plus the ones the last
-    succeeded run read, with `choices_complete: false` (an option nobody
-    holds yet is missing)."""
+    Middleware mode with the options gate on (plan §4.2, last paragraph):
+    the options are read live through the adapter, 10 s and no retries,
+    with their ids; mappings are matched to them by id (or by name for a
+    mapping the next run will link) and marked `stale` when none fits.
+
+    Middleware mode with the gate off (plan §3.5, A-c, owner 2026-12-11):
+    the mapped Designations plus the ones the last succeeded run read, with
+    `choices_complete: false` (an option nobody holds yet is missing)."""
     mappings = settings_service.list_mappings(db)
     choices: list[str] = []
+    options: list[middleware_source.DesignationOption] | None = None
     choices_error: str | None = None
     choices_complete = True
     try:
         if airtable_reader.configured_source() == airtable_reader.SOURCE_MIDDLEWARE:
-            choices = runs_service.designations_in_use(db, [m["designation"] for m in mappings])
-            choices_complete = False
+            if designations.gate_open():
+                config = airtable_reader.build_config(get_settings())
+                try:
+                    options = middleware_source.read_designation_options(config, quick=True)
+                except airtable_reader.AirtableReadError as exc:
+                    logger.warning("Could not read the Designation options from the middleware: %s", exc)
+                    choices_error = "Could not read the Designation options from the middleware."
+                else:
+                    choices = [o.name for o in options]
+            else:
+                choices = runs_service.designations_in_use(db, [m["designation"] for m in mappings])
+                choices_complete = False
         else:
             choices = airtable_reader.designation_choices()
     except airtable_reader.AirtableSyncConfigError as exc:
@@ -197,14 +228,38 @@ def _mappings_payload(db: Session) -> dict:
     except Exception:  # network / HTTP / auth — details go to the log only
         logger.exception("Could not read the Program Roles Designation choices from Airtable")
         choices_error = "Could not read the Designation choices from Airtable."
-    mapped = {settings_service.normalize_designation(m["designation"]) for m in mappings}
+    if options is not None:
+        stale, unmapped = designations.screen_state(mappings, options)
+        for m in mappings:
+            m["stale"] = stale[m["id"]]
+    else:
+        mapped = {settings_service.normalize_designation(m["designation"]) for m in mappings}
+        unmapped = [c for c in choices if settings_service.normalize_designation(c) not in mapped]
     return {
         "mappings": mappings,
         "designation_choices": choices,
-        "unmapped_choices": [c for c in choices if settings_service.normalize_designation(c) not in mapped],
+        "designation_options": designations.as_payload(options or []),
+        "unmapped_choices": unmapped,
         "choices_error": choices_error,
         "choices_complete": choices_complete,
     }
+
+
+def _pending_renames(db: Session) -> list[dict]:
+    """Which run will rename each mapped role whose name differs from its
+    Designation (plan §4.2, "Saving a mapping while a run is going"). Called
+    under the sync lock, after the save's writes: a running real run that
+    has not recorded `renames_started` will read them in its renames step
+    (it takes the same lock first); otherwise the next real run renames.
+    Empty while the options gate is off (no run renames then)."""
+    if not designations.gate_open():
+        return []
+    current = running_run(db)
+    this_run = current is not None and not is_stale(current) and current.trigger != "preview" and not renames_started(current)
+    return [
+        {**r, "by": "this_run" if this_run else "next_run", "run_id": current.id if this_run else None}
+        for r in designations.pending_renames(db)
+    ]
 
 
 @router.get(
@@ -228,13 +283,18 @@ def replace_designation_mappings(
     db: Session = Depends(get_db_v2),
     current: CurrentHubUser = Depends(get_current_hub_user),
 ):
-    entries = [MappingEntry(m.designation, m.action, m.role_id) for m in request.mappings]
+    """Not blocked by a running run (MW29). The save takes the sync lock
+    (never `refuse_if_running`; owner, 2026-12-12), writes, then answers
+    which run will rename each mapped role (`renames`)."""
+    entries = [MappingEntry(m.designation, m.action, m.role_id, m.choice_id) for m in request.mappings]
+    take_sync_lock(db)
     try:
         settings_service.replace_mappings(db, entries, actor_email=current.email)
     except AirtableSyncError as e:
         raise _conflict(e)
+    renames = _pending_renames(db)
     db.commit()
-    return {"data": _mappings_payload(db)}
+    return {"data": {**_mappings_payload(db), "renames": renames}}
 
 
 # ---------------------------------------------------------

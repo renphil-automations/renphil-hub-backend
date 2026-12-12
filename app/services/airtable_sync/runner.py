@@ -51,7 +51,7 @@ from app.db_v2.models.airtable_sync import (
     AirtableSyncLogV2,
     AirtableSyncRunV2,
 )
-from app.services.airtable_sync import airtable_reader
+from app.services.airtable_sync import airtable_reader, designations
 from app.services.airtable_sync.airtable_reader import (
     AirtableReadError,
     AirtableSource,
@@ -443,6 +443,7 @@ class SyncRunner:
         step_functions: dict[str, Callable[[RunContext], dict]] | None = None,
         heartbeat_interval: float | None = HEARTBEAT_INTERVAL,
         notifier: SyncNotifier | None = None,
+        options_reader: Callable[[SyncConfig], list] | None = None,
     ) -> None:
         if session_factory is None:
             from app.db_v2.database import SessionLocalV2
@@ -455,6 +456,9 @@ class SyncRunner:
         self.step_functions = step_functions or STEP_FUNCTIONS
         self.heartbeat_interval = heartbeat_interval
         self.notifier = notifier or SyncNotifier()
+        # The Designation options (plan §4, B-1), read with the snapshot when
+        # `designations.active(config)`. Tests pass a fake.
+        self.options_reader = options_reader or _read_options
 
     # ── start: take the lock ────────────────────────────────────────────
 
@@ -551,6 +555,11 @@ class SyncRunner:
             snapshot = airtable_reader.read_snapshot(self.source_factory(config), config)
             summary["read"] = snapshot.summary()
             summary["designations"] = snapshot.designations()
+            # The Designation options, with the snapshot and before any row
+            # is used (plan §4.2 step 1): a failed read fails the run.
+            options = self.options_reader(config) if designations.active(config) else None
+            if options is not None:
+                summary["designation_options"] = len(options)
             # A table empty, or far below the last succeeded run: fail
             # before any step (plan §3.9 point 3), unless the admin accepted
             # exactly that drop.
@@ -567,6 +576,11 @@ class SyncRunner:
                 snapshot=snapshot,
                 config=config,
             )
+            if options is not None:
+                # Base guard, ids filled by name, followed names, the new /
+                # removed warnings; the steps resolve through the index.
+                index, summary["designation_sync"] = designations.prepare(ctx, options)
+                ctx.state[designations.INDEX_STATE] = index
             for step in started.steps:
                 summary["current_step"] = step
                 self._progress(started.run_id, summary)
@@ -581,6 +595,14 @@ class SyncRunner:
                 for k, n in default_check(ctx).items():
                     counts[k] = counts.get(k, 0) + n
                 summary["steps"][TRIGGER_STEP] = dict(sorted(counts.items()))
+            if options is not None:
+                # The run's last step (MW29): mapped roles take their
+                # option's name, whatever steps were ticked (decision 2).
+                summary["role_renames"] = designations.rename_roles(
+                    ctx,
+                    options,
+                    None if started.dry_run else lambda: self._mark_renames_started(db, started.run_id, summary),
+                )
             if ctx.state.get(ACCESS_REMOVED) and not started.dry_run:
                 # Once per run: whoever lost edit() keeps no lock (lock_sweep.py).
                 summary["locks_released"] = release_unauthorized_locks(db)
@@ -604,6 +626,21 @@ class SyncRunner:
             if error and secret:  # belt and braces: no message should carry it
                 error = error.replace(secret, "***")
             self._finish(started.run_id, status, summary, error)
+
+    @staticmethod
+    def _mark_renames_started(db: Session, run_id: int, summary: dict) -> None:
+        """Before the renames step reads the mappings, in ITS transaction:
+        take the sync lock and record `renames_started` on the run row. A
+        mapping save takes the same lock, then reads this flag, so it can
+        tell whether this run will still see what it saved (plan §4.2,
+        "Saving a mapping while a run is going"). No-op lock on SQLite."""
+        take_sync_lock(db)
+        summary["renames_started"] = True
+        db.execute(
+            update(AirtableSyncRunV2)
+            .where(AirtableSyncRunV2.id == run_id, AirtableSyncRunV2.status == "running")
+            .values(summary=copy.deepcopy(summary))
+        )
 
     def _progress(self, run_id: int, summary: dict) -> None:
         """Publish the summary so far (`read`, the finished steps' counts,
@@ -652,6 +689,16 @@ class SyncRunner:
             db.close()
         if closed and not summary.get("preview"):
             self.notifier.finished(self.session_factory, run_id)
+
+
+def _read_options(config: SyncConfig) -> list:
+    from app.services.airtable_sync.middleware_source import read_designation_options
+
+    return read_designation_options(config)
+
+
+def renames_started(run: AirtableSyncRunV2) -> bool:
+    return isinstance(run.summary, dict) and bool(run.summary.get("renames_started"))
 
 
 _default_runner: SyncRunner | None = None

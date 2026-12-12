@@ -20,8 +20,15 @@ and the HTTP status, never the key (it travels in a header) nor the URL.
 - A 200 whose body is not JSON, has no `records` list, or holds a record
   without `id` / `fields` is a read failure.
 
-These waits are for a run (a background thread). Nothing calls this inside
-an HTTP request.
+These waits are for a run (a background thread). The one call made inside
+an HTTP request, the mapping screen's options list, uses `quick=True`: a
+10 s timeout and no retry or wait at all (plan §3.3, §4.2).
+
+The Designation options (plan §4, MW27): `read_designation_options` is the
+ONE adapter that knows the options endpoint's path and answer. Both are
+placeholders until the colleague gives the real ones (follow-up b); only
+that function, `OPTIONS_PATH`, `parse_designation_options` and their tests
+change then.
 """
 
 from __future__ import annotations
@@ -29,6 +36,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import requests
@@ -52,6 +60,12 @@ RATE_LIMIT_WAIT = 30
 # Before retry 1, 2 and 3 of a 502 / 503 / 504 or a connection error.
 SERVER_ERROR_BACKOFF = (5, 15, 45)
 RETRY_STATUSES = frozenset({502, 503, 504})
+# Inside an HTTP request (the mapping screen): 10 s, no retries (§4.2).
+QUICK_TIMEOUT = (10, 10)
+
+# PLACEHOLDER until follow-up b: the options endpoint's path.
+OPTIONS_PATH = "/designation-options"
+OPTIONS_LABEL = "Designation options"
 
 _LABELS = {spec.entity: spec.label for spec in TABLE_SPECS}
 
@@ -79,27 +93,45 @@ class MiddlewareClient:
         self._sleep = sleep
 
     def get_records(self, path: str, field_names: list[str], label: str) -> list[dict]:
+        response = self._get(path, [("fields", name) for name in field_names], field_names, label)
+        return self._records(response, path)
+
+    def get_json(self, path: str, label: str, *, quick: bool = False) -> Any:
+        """GET `path` without parameters and return its JSON body.
+        `quick`: inside an HTTP request, a 10 s timeout and no retries."""
+        response = self._get(path, [], [], label, quick=quick)
+        try:
+            return response.json()
+        except ValueError:
+            raise AirtableReadError(f"The middleware's answer for {path} was not valid JSON.") from None
+
+    def _get(
+        self, path: str, params: list[tuple[str, str]], field_names: list[str], label: str, *, quick: bool = False
+    ) -> requests.Response:
+        """One GET with the retry rules above; returns a 200 response or
+        raises AirtableReadError. `quick` retries nothing."""
+        retries = 0 if quick else RETRIES
         rate_limited = 0
         failures = 0
         while True:
             try:
                 response = self._session.get(
                     self._base_url + path,
-                    params=[("fields", name) for name in field_names],
+                    params=params,
                     headers={"X-API-Key": self._api_key, "Accept": "application/json"},
-                    timeout=REQUEST_TIMEOUT,
+                    timeout=QUICK_TIMEOUT if quick else REQUEST_TIMEOUT,
                     allow_redirects=False,
                 )
             except requests.exceptions.ConnectionError as exc:
                 # ConnectTimeout is a ConnectionError too; ReadTimeout is not.
                 self._log(path, type(exc).__name__, exc)
-                if failures < RETRIES:
+                if failures < retries:
                     self._sleep(SERVER_ERROR_BACKOFF[failures])
                     failures += 1
                     continue
+                after = f", after {RETRIES} retries" if retries else ""
                 raise AirtableReadError(
-                    f"Could not reach the middleware ({type(exc).__name__}) while reading {path}, "
-                    f"after {RETRIES} retries."
+                    f"Could not reach the middleware ({type(exc).__name__}) while reading {path}{after}."
                 ) from None
             except requests.RequestException as exc:
                 self._log(path, type(exc).__name__, exc)
@@ -109,21 +141,25 @@ class MiddlewareClient:
 
             status = response.status_code
             if status == 200:
-                return self._records(response, path)
+                return response
             self._log(path, f"HTTP {status}", None)
             if status == 429:
-                if rate_limited < RETRIES:
+                if rate_limited < retries:
                     rate_limited += 1
                     self._sleep(RATE_LIMIT_WAIT)
                     continue
+                if not retries:
+                    raise AirtableReadError(f"The middleware was rate limited (HTTP 429) while reading {path}.")
                 raise AirtableReadError(
                     f"The middleware was still rate limited (HTTP 429) after {RETRIES} retries while reading {path}."
                 )
             if status in RETRY_STATUSES:
-                if failures < RETRIES:
+                if failures < retries:
                     self._sleep(SERVER_ERROR_BACKOFF[failures])
                     failures += 1
                     continue
+                if not retries:
+                    raise AirtableReadError(f"The middleware answered HTTP {status} while reading {path}.")
                 raise AirtableReadError(
                     f"The middleware answered HTTP {status} while reading {path}, still after {RETRIES} retries."
                 )
@@ -220,3 +256,51 @@ class MiddlewareSource:
 
     def records(self, table_id: str, field_names: list[str]) -> list[dict[str, Any]]:
         return self._client.get_records(MIDDLEWARE_PATHS[table_id], field_names, _LABELS[table_id])
+
+
+# ---------------------------------------------------------
+# The Designation options (plan §4, MW27): the one adapter
+# ---------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DesignationOption:
+    """One option of Program Roles "Designation": Airtable's choice id and
+    its current name (trimmed)."""
+
+    id: str
+    name: str
+
+
+def parse_designation_options(body: Any, path: str = OPTIONS_PATH) -> list[DesignationOption]:
+    """The options endpoint's answer, in its order. PLACEHOLDER SHAPE (owner,
+    2026-12-12): an `id -> name` JSON object, nothing else. Anything that is
+    not one, an id or a name that is not non-blank text, or an empty object
+    is a read failure: a run fails and the mapping screen shows
+    `choices_error`. Names are trimmed; two options may share a name (ids
+    are unique, names may not be)."""
+    malformed = AirtableReadError(f"The middleware's answer for {path} was not a list of Designation options.")
+    if not isinstance(body, dict):
+        raise malformed
+    if not body:
+        raise AirtableReadError("The middleware listed no Designation options.")
+    options = []
+    for choice_id, name in body.items():
+        if not isinstance(choice_id, str) or not choice_id.strip() or not isinstance(name, str) or not name.strip():
+            raise malformed
+        options.append(DesignationOption(choice_id.strip(), name.strip()))
+    return options
+
+
+def read_designation_options(
+    config: SyncConfig,
+    *,
+    quick: bool = False,
+    session: requests.Session | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> list[DesignationOption]:
+    """The Designation options as `(id, name)`, in the endpoint's order. A
+    run reads them with the run's retries; the mapping screen with
+    `quick=True`. Raises AirtableReadError (never carrying the key)."""
+    client = MiddlewareClient(config.middleware_url or "", config.api_key, session=session, sleep=sleep)
+    return parse_designation_options(client.get_json(OPTIONS_PATH, OPTIONS_LABEL, quick=quick), OPTIONS_PATH)

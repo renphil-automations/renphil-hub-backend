@@ -136,10 +136,11 @@ class TestRun(DefaultCheckFixture):
     def test_the_default_is_kept_when_a_pair_arrives_later(self) -> None:
         self.run_sync()
         hal = self.uid(8)
-        self.db.add(AirtableDesignationMappingV2(designation="Wizard", action="role", role_id=self.member_role, updated_at=_now()))
+        # Fellow, not Member: a role follows one Designation (MW28, B-1).
+        self.db.add(AirtableDesignationMappingV2(designation="Wizard", action="role", role_id=self.fellow_role, updated_at=_now()))
         self.db.commit()
         run = self.run_sync()
-        self.assertEqual(self.assignments(hal), {self.default(), (self.member_role, self.sid(P1), "airtable_sync")})
+        self.assertEqual(self.assignments(hal), {self.default(), (self.fellow_role, self.sid(P1), "airtable_sync")})
         self.assertEqual(self.default_logs(run), [])
         self.assertEqual(self.mark(8), DONE)
 

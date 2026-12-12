@@ -59,7 +59,11 @@ def _utc_now() -> datetime:
 
 # Value sets. Kept here, beside the CHECKs that enforce them, so the services
 # and the migration script import one definition.
-ENTITIES = ("cluster", "program", "user", "program_role")
+# `designation`: the Program Roles "Designation" options themselves (plan
+# AI Docs/plan_airtable_middleware_2026-12-10.md §4.1, R13): the
+# `designation_added` / `designation_removed` / `role_not_renamed` warnings
+# and the rename log rows. Their `airtable_record_id` is the option's id.
+ENTITIES = ("cluster", "program", "user", "program_role", "designation")
 DESIGNATION_ACTIONS = ("role", "dont_sync")
 FREQUENCIES = ("daily", "weekly", "interval")
 # "Every N hours" (frequency 'interval'), in minutes from local midnight: what
@@ -131,13 +135,22 @@ class AirtableDesignationMappingV2(BaseV2):
     """Program Roles "Designation" → Hub role (plan v2 §3.4 A2): one role per
     Designation, edited by Hub Admins.
 
-    `role_id` is SET NULL, not RESTRICT: deleting a mapped role must stay
-    possible, and the row then reads as "unmapped", which the sync raises as
-    an `unmapped_designation` warning. So `action = 'role'` with a NULL
-    `role_id` is a legal, meaningful state and no CHECK forbids it.
+    `role_id` is CASCADE (plan_airtable_middleware §4.1, MW31): deleting a
+    mapped role deletes its mapping, and the option is then new again
+    (`designation_added`). Until 2026-12-12 it was SET NULL, so OLD rows with
+    `action = 'role'` and a NULL `role_id` can still exist (MW34): they are
+    kept and read as "unmapped". No CHECK forbids that state.
 
-    Never targets the Admin role or the public ("User") role — a service
-    check, since both are identified by row flags/keys, not by this table.
+    One to one (MW28): a role is used by at most one `role` mapping
+    (`uq_airtable_designation_mappings_role`); any number may be "Don't sync".
+
+    `choice_id` is the Airtable option's id, filled by the runs themselves
+    (by name, the first time) and unique; `last_seen_name` the option's name
+    at the last run. Both NULL until the options are read (middleware mode
+    with the options gate on), and after `reset_airtable_designation_choice_ids`.
+
+    Never targets the Admin role, the public ("User") role or any system role
+    (MW33): a service check, since those are row flags/keys.
     """
 
     __tablename__ = "airtable_designation_mappings"
@@ -146,12 +159,24 @@ class AirtableDesignationMappingV2(BaseV2):
     # Stored as Airtable spells it (trimmed); unique case-insensitively.
     designation = Column(String(255), nullable=False)
     action = Column(String(16), nullable=False)
-    role_id = Column(Integer, ForeignKey("roles.id", ondelete="SET NULL"), nullable=True, index=True)
+    role_id = Column(Integer, ForeignKey("roles.id", ondelete="CASCADE"), nullable=True, index=True)
+    choice_id = Column(String(64), nullable=True)
+    last_seen_name = Column(String(255), nullable=True)
     updated_by_email = Column(String(320), nullable=True)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=_utc_now)
 
     __table_args__ = (
         Index("uq_airtable_designation_mappings_lower", func.lower(designation), unique=True),
+        # NULLs never collide (both dialects), so unlinked rows are free.
+        Index("uq_airtable_designation_mappings_choice_id", "choice_id", unique=True),
+        Index(
+            "uq_airtable_designation_mappings_role",
+            "role_id",
+            unique=True,
+            # Both dialect predicates (see uq_airtable_sync_items_open).
+            postgresql_where=text("action = 'role' AND role_id IS NOT NULL"),
+            sqlite_where=text("action = 'role' AND role_id IS NOT NULL"),
+        ),
         CheckConstraint(_in("action", DESIGNATION_ACTIONS), name="ck_airtable_designation_mappings_action"),
         CheckConstraint(
             "action = 'role' OR role_id IS NULL",

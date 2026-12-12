@@ -151,6 +151,13 @@ def _step_total(summary: dict | None, keys: tuple[str, ...]) -> int:
     return sum(int(counts.get(k) or 0) for counts in steps.values() if isinstance(counts, dict) for k in keys)
 
 
+def _roles_renamed(summary: dict | None) -> int:
+    """Roles the run renamed after their Designation (its last step, kept
+    outside `summary.steps`; plan_airtable_middleware §4.2 step 4)."""
+    renames = (summary or {}).get("role_renames")
+    return int(renames.get("roles_renamed") or 0) if isinstance(renames, dict) else 0
+
+
 def _open_items(db: Session, run_id: int) -> tuple[int, int]:
     """(conflicts, warnings): the open items this run raised or refreshed."""
     kinds = (
@@ -201,7 +208,7 @@ def _end_note(db: Session, run: AirtableSyncRunV2) -> tuple[str, bool]:
     if n is not None and n > 1:
         head = f"Airtable sync finished on attempt {n} of {scheduler.MAX_ATTEMPTS}"
     excerpt = _clip(
-        f"{head}: {_step_total(run.summary, UPDATED_COUNTS)} updated, "
+        f"{head}: {_step_total(run.summary, UPDATED_COUNTS) + _roles_renamed(run.summary)} updated, "
         f"{_step_total(run.summary, CREATED_COUNTS)} created, {conflicts} conflicts, {warnings} warnings"
     )
     return excerpt, False
