@@ -275,6 +275,10 @@ class MappingEntry:
     designation: str
     action: str
     role_id: int | None
+    # The Airtable option's id, when the screen knows it (B-2 sends it;
+    # owner, 2026-12-12, decision 14). Not checked against Airtable here: an
+    # id no option has makes the row stale at the next run.
+    choice_id: str | None = None
 
 
 def list_mappings(db: Session) -> list[dict]:
@@ -292,6 +296,8 @@ def list_mappings(db: Session) -> list[dict]:
             "role_id": r.role_id,
             "role_name": roles.get(r.role_id) if r.role_id is not None else None,
             "status": "unmapped" if r.action == "role" and r.role_id is None else "ok",
+            "choice_id": r.choice_id,
+            "last_seen_name": r.last_seen_name,
             "updated_by_email": r.updated_by_email,
             "updated_at": r.updated_at,
         }
@@ -301,6 +307,9 @@ def list_mappings(db: Session) -> list[dict]:
 
 def _validate_entries(db: Session, entries: Sequence[MappingEntry]) -> None:
     seen: dict[str, str] = {}
+    seen_choices: set[str] = set()
+    # role id -> the first Designation naming it (MW28: one to one).
+    roles_used: dict[int, str] = {}
     for entry in entries:
         key = normalize_designation(entry.designation)
         if not key:
@@ -312,6 +321,14 @@ def _validate_entries(db: Session, entries: Sequence[MappingEntry]) -> None:
                 designation=entry.designation.strip(),
             )
         seen[key] = entry.designation
+        if entry.choice_id is not None:
+            if entry.choice_id in seen_choices:
+                raise AirtableSyncError(
+                    "duplicate_choice_id",
+                    "Two rows name the same Airtable option.",
+                    choice_id=entry.choice_id,
+                )
+            seen_choices.add(entry.choice_id)
         if entry.action not in DESIGNATION_ACTIONS:
             raise AirtableSyncError("invalid_action", f"Action must be one of {', '.join(DESIGNATION_ACTIONS)}.")
         if entry.action == "dont_sync":
@@ -347,42 +364,93 @@ def _validate_entries(db: Session, entries: Sequence[MappingEntry]) -> None:
                 f"{role.name!r} can only be held on the Hub scope, and Program Roles always name a program.",
                 role_id=role.id,
             )
+        # Any other system role (MW33): its name and place are the Hub's own.
+        if role.is_system:
+            raise AirtableSyncError(
+                "system_role_not_allowed",
+                f"'{role.name}' is a system role and cannot be given by the Airtable sync.",
+                role_id=role.id,
+            )
+        # One to one (MW28): a role follows one Designation's name.
+        other = roles_used.get(role.id)
+        if other is not None:
+            raise AirtableSyncError(
+                "role_already_mapped",
+                f"'{role.name}' already follows the Designation '{other}'. A role can follow only one Designation.",
+                role_id=role.id,
+                designation=entry.designation.strip(),
+                other_designation=other,
+            )
+        roles_used[role.id] = entry.designation.strip()
 
 
 def replace_mappings(db: Session, entries: Sequence[MappingEntry], *, actor_email: str) -> list[dict]:
     """Full replace, validated as a whole before anything is written.
-    Rows whose Designation survives are UPDATED in place (keeping their id and
+    A row is matched by its option id first, then by its Designation
+    (decision 14). Matched rows are UPDATED in place (keeping their id and
     only bumping `updated_*` when something changed), new ones are inserted,
-    and Designations left out are deleted."""
+    and rows left out are deleted. A save never clears an option id the
+    runs filled: an entry without one keeps the row's.
+
+    Written in three flushes so the unique indexes (Designation, option id,
+    and one role per mapping, MW28) never see a half-applied state, e.g.
+    two rows swapping their roles: rows left out are deleted, then every
+    changing role / option id is cleared, then the new values are set."""
     _validate_entries(db, entries)
 
-    existing = {normalize_designation(r.designation): r for r in db.query(AirtableDesignationMappingV2).all()}
+    rows = db.query(AirtableDesignationMappingV2).all()
+    by_choice = {r.choice_id: r for r in rows if r.choice_id}
+    by_name = {normalize_designation(r.designation): r for r in rows}
     now = _utc_now()
-    wanted: set[str] = set()
+    matched: list[tuple[MappingEntry, AirtableDesignationMappingV2 | None]] = []
+    used: set[int] = set()
     for entry in entries:
-        key = normalize_designation(entry.designation)
-        wanted.add(key)
-        designation = entry.designation.strip()
-        row = existing.get(key)
+        row = by_choice.get(entry.choice_id) if entry.choice_id else None
+        if row is None or row.id in used:
+            row = by_name.get(normalize_designation(entry.designation))
+        if row is not None and row.id in used:
+            row = None
+        if row is not None:
+            used.add(row.id)
+        matched.append((entry, row))
+
+    for row in rows:
+        if row.id not in used:
+            db.delete(row)
+    db.flush()
+
+    def target(entry: MappingEntry, row: AirtableDesignationMappingV2 | None) -> tuple:
+        choice_id = entry.choice_id if entry.choice_id is not None else (row.choice_id if row else None)
+        return entry.designation.strip(), entry.action, entry.role_id, choice_id
+
+    changing = [
+        (entry, row) for entry, row in matched
+        if row is not None and (row.designation, row.action, row.role_id, row.choice_id) != target(entry, row)
+    ]
+    for entry, row in changing:
+        _, _, role_id, choice_id = target(entry, row)
+        if row.role_id != role_id:
+            row.role_id = None
+        if row.choice_id != choice_id:
+            row.choice_id = None
+    db.flush()
+
+    for entry, row in changing:
+        row.designation, row.action, row.role_id, row.choice_id = target(entry, row)
+        row.updated_by_email = actor_email
+        row.updated_at = now
+    db.flush()
+    for entry, row in matched:
         if row is None:
             db.add(
                 AirtableDesignationMappingV2(
-                    designation=designation,
+                    designation=entry.designation.strip(),
                     action=entry.action,
                     role_id=entry.role_id,
+                    choice_id=entry.choice_id,
                     updated_by_email=actor_email,
                     updated_at=now,
                 )
             )
-            continue
-        if (row.designation, row.action, row.role_id) != (designation, entry.action, entry.role_id):
-            row.designation = designation
-            row.action = entry.action
-            row.role_id = entry.role_id
-            row.updated_by_email = actor_email
-            row.updated_at = now
-    for key, row in existing.items():
-        if key not in wanted:
-            db.delete(row)
     db.flush()
     return list_mappings(db)

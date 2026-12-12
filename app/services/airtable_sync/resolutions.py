@@ -138,6 +138,12 @@ NO_CHOICES = frozenset(
         "email_taken",
         "duplicate_program_role",
         "missing_program",
+        # The Designation options (plan_airtable_middleware §4.2): warnings
+        # that close once a mapping covers the option, the option is back,
+        # or the role could be renamed.
+        "designation_added",
+        "designation_removed",
+        "role_not_renamed",
     }
 )
 

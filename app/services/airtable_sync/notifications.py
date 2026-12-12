@@ -55,7 +55,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.db_v2.models.airtable_sync import AirtableSyncItemV2, AirtableSyncRunV2
-from app.db_v2.models.notification import NotificationV2
+from app.db_v2.models.notification import NOTIFICATION_CATEGORY_AIRTABLE_SYNC, NotificationV2
 from app.db_v2.models.user import AIRTABLE_SYNC_NOTIFICATION_DEFAULT_MODE, UserV2
 from app.services.thread_service import (
     NOTIFICATION_TYPE_AIRTABLE_SYNC_FINISHED,
@@ -98,7 +98,9 @@ UPDATED_COUNTS = (
     "renamed",  # clusters / programs
     "edges_added",  # programs
     "fields_updated",  # users (one per field)
-    "defaults_assigned",  # users (no_program_roles → Assign default)
+    # users: no_program_roles → Assign default; program_roles: the end-of-run
+    # default check for people the sync created (default_check.py, MW7)
+    "defaults_assigned",
     "replaced",  # program roles
     "adopted",  # program roles
     "removed",  # program roles (a remembered Remove)
@@ -176,6 +178,13 @@ def _sent_part(summary: dict | None) -> str:
     return "".join(f", {n} {words}" for n, words in counted if n)
 
 
+def _roles_renamed(summary: dict | None) -> int:
+    """Roles the run renamed after their Designation (its last step, kept
+    outside `summary.steps`; plan_airtable_middleware §4.2 step 4)."""
+    renames = (summary or {}).get("role_renames")
+    return int(renames.get("roles_renamed") or 0) if isinstance(renames, dict) else 0
+
+
 def _open_items(db: Session, run_id: int) -> tuple[int, int, int]:
     """(conflicts, warnings, Hub changes): the open items this run raised or
     refreshed."""
@@ -228,7 +237,7 @@ def _end_note(db: Session, run: AirtableSyncRunV2) -> tuple[str, bool]:
     if n is not None and n > 1:
         head = f"Airtable sync finished on attempt {n} of {scheduler.MAX_ATTEMPTS}"
     excerpt = _clip(
-        f"{head}: {_step_total(run.summary, UPDATED_COUNTS)} updated, "
+        f"{head}: {_step_total(run.summary, UPDATED_COUNTS) + _roles_renamed(run.summary)} updated, "
         f"{_step_total(run.summary, CREATED_COUNTS)} created, {conflicts} conflicts, {warnings} warnings"
         # Only when above zero (§5.11), so a 1-way note is unchanged.
         + (f", {hub_changes} Hub changes" if hub_changes else "")
@@ -250,6 +259,7 @@ def _write(
             NotificationV2(
                 recipient_email=email,
                 type=kind,
+                category=NOTIFICATION_CATEGORY_AIRTABLE_SYNC,
                 actor_email=actor[0],
                 actor_name=actor[1],
                 component_id=None,

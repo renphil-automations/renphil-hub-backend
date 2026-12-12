@@ -48,7 +48,10 @@ The sync record (`entity = 'user'`) keeps `latest_airtable` (resolutions
 apply from it, C4), `hub_id`, and as `base` the agreed value of every HR
 field (hr_fields' canonical form). A missing key = not agreed yet = a first
 link (M2: a conflict if they differ). `managed_assignment_id` is set only for
-a sync-given default pair (A5).
+a sync-given default pair (A5). Two more keys live in `base`: `default`
+(the sync gave the default pair once) and, for a person the sync created,
+`default_check` ("pending" until the end-of-run check of default_check.py,
+then "done"; MW7).
 
 Preview computes everything and writes only log rows; would-be users live
 in the step's in-memory index and are handed to the Program Roles step in
@@ -67,7 +70,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.db_v2.models.airtable_sync import AirtableDesignationMappingV2, AirtableSyncRecordV2
+from app.db_v2.models.airtable_sync import AirtableSyncRecordV2
 from app.db_v2.models.role import RoleV2
 from app.db_v2.models.role_assignment import RoleAssignmentV2
 from app.db_v2.models.scope import ScopeV2
@@ -84,7 +87,6 @@ from app.services.airtable_sync.hr_fields import (
     plan_fields,
 )
 from app.services.airtable_sync.items import ItemBook
-from app.services.airtable_sync.settings_service import normalize_designation
 from app.services.rbac_assignment_service import public_pair_ids
 from app.services.rbac_graph_service import RbacGraphError
 
@@ -120,6 +122,15 @@ IDENTITY_FIELDS = ("name", "work_email", "alias_email")
 HELD_PEOPLE = "users_held"  # Users Record IDs held (or skipped, M7) this run
 DELETED_PEOPLE = "users_deleted_in_hub"  # the M7 subset of HELD_PEOPLE
 VIRTUAL_USERS = "virtual_users"  # preview: Record ID → the would-be HubUser
+# Preview: Record IDs this step would give the default pair (a remembered
+# "Assign default"), so the end-of-run check never logs a second one.
+DEFAULTED_PEOPLE = "users_defaulted"
+
+# MW7 (default_check.py): a person the sync creates is marked in their sync
+# record's `base`; the end-of-run check turns the mark to "done".
+DEFAULT_CHECK = "default_check"
+DEFAULT_CHECK_PENDING = "pending"
+DEFAULT_CHECK_DONE = "done"
 
 LogFn = Callable[..., Any]
 
@@ -809,6 +820,11 @@ class UserWriter:
             base, written = self.merge(rid, hu, fields, plan, answers or {})
             if m.outcome == "linked" and not written:
                 self.counts["unchanged"] += 1
+        if m.outcome == "create":
+            # MW7: checked at the end of the run (default_check.py), once
+            # the person's Program Roles have been applied. Here, not in
+            # `create`: an empty created base falls back to the identity.
+            base[DEFAULT_CHECK] = DEFAULT_CHECK_PENDING
         managed: Any = self._KEEP
         if want_default:
             managed = self.ensure_default(rid, hu)
@@ -881,29 +897,44 @@ class _UsersStep:
         self.counts = self.writer.counts
         self.held: set[str] = set()
         self.deleted_in_hub: set[str] = set()
+        self.defaulted: set[str] = set()  # preview only (DEFAULTED_PEOPLE)
         self.warned_no_r2 = False
         self._program_roles()
 
     # ── A5 inputs, from the snapshot (R2) ───────────────────────────────
 
     def _program_roles(self) -> None:
-        dont_sync = {
-            normalize_designation(d)
-            for (d,) in self.db.query(AirtableDesignationMappingV2.designation).filter(
-                AirtableDesignationMappingV2.action == "dont_sync"
-            )
-        }
+        """The "Don't sync" rows per person, resolved like the Program Roles
+        step does (plan_airtable_middleware §4.2 step 2: through the option
+        id when the options were read, else by name)."""
+        # Local: program_roles_step imports this module.
+        from app.services.airtable_sync.designations import INDEX_STATE, DesignationIndex
+
+        index = self.ctx.state.get(INDEX_STATE) or DesignationIndex.from_db(self.db)
         self.usable: Counter[str] = Counter()
+        # [program, designation, option id or None] per "Don't sync" row.
         self.dont_sync_rows: dict[str, list[list[str | None]]] = {}
         for rec in self.ctx.snapshot.program_roles:
             emp = rec.fields.get("employee_record_id")
             if not emp:
                 continue
             designation = rec.fields.get("designation")
-            if normalize_designation(designation or "") in dont_sync:
-                self.dont_sync_rows.setdefault(emp, []).append([rec.fields.get("program_record_id"), designation])
+            res = index.resolve(designation or "")
+            if res.action == "dont_sync":
+                self.dont_sync_rows.setdefault(emp, []).append([rec.fields.get("program_record_id"), designation, res.option_id])
             else:
                 self.usable[emp] += 1
+
+    def _no_program_roles_inputs(self, rid: str) -> tuple[list, dict, dict | None]:
+        """(the payload's rows, inputs, legacy inputs) of `no_program_roles`:
+        the option ids when every "Don't sync" row resolved to one, with the
+        name-based rows as ItemBook's alias; today's rows otherwise."""
+        rows = sorted(self.dont_sync_rows.get(rid, []), key=lambda r: [x or "" for x in r])
+        by_name = [[program, designation] for program, designation, _ in rows]
+        if rows and all(option_id is not None for _, _, option_id in rows):
+            by_id = sorted([[program, option_id] for program, _, option_id in rows], key=lambda r: [x or "" for x in r])
+            return by_name, {"dont_sync_rows": by_id}, {"dont_sync_rows": by_name}
+        return by_name, {"dont_sync_rows": by_name}, None
 
     def commit(self) -> None:
         self.ctx.commit()
@@ -953,11 +984,14 @@ class _UsersStep:
         hold: list[str] = []
         answers: Answers = {}
 
-        def raise_(kind: str, *, inputs: Any, payload: dict, hub_id: int | None = None, field: str = "") -> None:
+        def raise_(kind: str, *, inputs: Any, payload: dict, hub_id: int | None = None, field: str = "", legacy: Any = None) -> None:
             # D23: the Accept Hub that was only simulated is spent.
             about = field if kind == FIELD_CONFLICT else "work_email" if kind == EMAIL_CHANGE else ""
             spent = ("accept_hub",) if about in writer.reopened.get(rid, ()) else ()
-            outcome = book.raise_item(rid, kind, inputs=inputs, payload=payload, subject=name, hub_id=hub_id, field=field, spent=spent)
+            outcome = book.raise_item(
+                rid, kind, inputs=inputs, payload=payload, subject=name, hub_id=hub_id, field=field, spent=spent,
+                legacy_inputs=legacy,
+            )
             answer = book.answer(rid, kind, field) if outcome == "remembered" else None
             if answer is None or answer[0] == "skip":
                 hold.append(kind)
@@ -982,10 +1016,11 @@ class _UsersStep:
             self.counts["hub_differs"] += 1
             writer.log("hub_differs", airtable_record_id=rid, hub_id=linked_id, subject=name, field="default", old_value="default", new_value=None)
         elif not self.usable[rid] and writer.sync_default(rid, hu_linked) is None:
-            dont = sorted(self.dont_sync_rows.get(rid, []), key=lambda r: [x or "" for x in r])
+            dont, inputs, legacy = self._no_program_roles_inputs(rid)
             raise_(
                 "no_program_roles",
-                inputs={"dont_sync_rows": dont},
+                inputs=inputs,
+                legacy=legacy,
                 payload={
                     "airtable": airtable,
                     "hub_user": matched.describe() if matched else None,
@@ -1024,6 +1059,8 @@ class _UsersStep:
         except (IntegrityError, RbacGraphError) as exc:
             self.refused(exc, rid, name)
             return
+        if want_default and self.ctx.dry_run:
+            self.defaulted.add(rid)
         self.commit()
 
     def raise_field_items(
@@ -1114,6 +1151,7 @@ class _UsersStep:
         ctx.state[DELETED_PEOPLE] = set(self.deleted_in_hub)
         if ctx.dry_run:
             ctx.state[VIRTUAL_USERS] = {hu.record_id: replace(hu) for hu in self.writer.index.users if hu.virtual and hu.record_id}
+            ctx.state[DEFAULTED_PEOPLE] = set(self.defaulted)
         out = dict(self.counts)
         out.update(self.book.finish())
         self.commit()

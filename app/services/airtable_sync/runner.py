@@ -53,15 +53,17 @@ from app.db_v2.models.airtable_sync import (
     AirtableSyncRunV2,
     AirtableSyncSettingsV2,
 )
-from app.services.airtable_sync import airtable_reader, airtable_writer
+from app.services.airtable_sync import airtable_reader, airtable_writer, designations
 from app.services.airtable_sync.additions import Additions
 from app.services.airtable_sync.airtable_reader import (
     AirtableReadError,
     AirtableSource,
     AirtableSyncConfigError,
+    RowDropError,
     Snapshot,
     SyncConfig,
 )
+from app.services.airtable_sync.default_check import TRIGGER_STEP, default_check
 from app.services.airtable_sync.lock_sweep import ACCESS_REMOVED, release_unauthorized_locks
 from app.services.airtable_sync.notifications import SyncNotifier
 from app.services.airtable_sync.settings_service import SETTINGS_ROW_ID, AirtableSyncError, RunMode, run_mode
@@ -132,6 +134,65 @@ def is_stale(run: AirtableSyncRunV2, now: datetime | None = None) -> bool:
 
 def running_run(db: Session) -> AirtableSyncRunV2 | None:
     return db.query(AirtableSyncRunV2).filter(AirtableSyncRunV2.status == "running").first()
+
+
+def last_succeeded_summary(db: Session, key: str, *, skip_accepted_previews: bool = False) -> Any:
+    """`summary[key]` of the newest succeeded run (a preview or a scheduled
+    run included: every run reads all four tables) that has it, or None.
+    Used for the row-count guard (`row_count_reference`) and the mapping
+    screen's stopgap (`designations`)."""
+    rows = (
+        db.query(AirtableSyncRunV2.summary, AirtableSyncRunV2.trigger)
+        .filter(AirtableSyncRunV2.status == "succeeded")
+        .order_by(AirtableSyncRunV2.started_at.desc(), AirtableSyncRunV2.id.desc())
+        .limit(50)
+        .all()
+    )
+    for summary, trigger in rows:
+        if not isinstance(summary, dict) or summary.get(key) is None:
+            continue
+        if skip_accepted_previews and trigger == "preview" and summary.get("row_drop_accepted"):
+            continue
+        return summary[key]
+    return None
+
+
+def row_count_reference(db: Session) -> Any:
+    """The `read` summary the row-count guard compares a run with: the
+    newest succeeded run's, EXCEPT a preview that accepted a drop. Accepting
+    a drop to look at a preview must not make the dropped counts the
+    reference: the next import (the schedule's included) would then run on
+    them with no guard and no acceptance. An import that accepted a drop
+    does become the reference."""
+    return last_succeeded_summary(db, "read", skip_accepted_previews=True)
+
+
+def accepted_row_drop(db: Session, run_id: int) -> dict:
+    """The `row_drop` of the failed run an admin answered with "Run again
+    and accept the drop" (plan §3.9, A-b). The override is that run's drop
+    and nothing wider: it must be a run the guard failed, and still the
+    NEWEST run, so what is accepted is what the Run Log last showed."""
+    run = db.get(AirtableSyncRunV2, run_id)
+    drop = run.summary.get("row_drop") if run is not None and isinstance(run.summary, dict) else None
+    if run is None or run.status != "failed" or not isinstance(drop, dict) or not drop:
+        raise AirtableSyncError(
+            "row_drop_not_found",
+            f"Run {run_id} was not stopped by the row count check, so it has no drop to accept.",
+            run_id=run_id,
+        )
+    newest = (
+        db.query(AirtableSyncRunV2.id)
+        .order_by(AirtableSyncRunV2.started_at.desc(), AirtableSyncRunV2.id.desc())
+        .first()
+    )
+    if newest is None or newest[0] != run.id:
+        raise AirtableSyncError(
+            "row_drop_not_latest",
+            f"Run {run_id} is no longer the latest run. Open the latest run and decide from what it read.",
+            run_id=run_id,
+            latest_run_id=newest[0] if newest else None,
+        )
+    return drop
 
 
 def slot_utc(value: datetime) -> datetime:
@@ -239,6 +300,11 @@ class StartedRun:
     # The mode, read once in `start` (the same value is stamped on the run
     # row); see settings_service.RunMode.
     mode: RunMode = RunMode()
+    # The admin's "Run again and accept the drop" (plan §3.9, A-b): the
+    # `row_drop` of the failed run they answered. The guard lets exactly
+    # that through (airtable_reader.check_row_counts). Never set by the
+    # schedule.
+    accepted_row_drop: dict | None = None
 
 
 @dataclass
@@ -410,6 +476,7 @@ class SyncRunner:
         step_functions: dict[str, Callable[[RunContext], dict]] | None = None,
         heartbeat_interval: float | None = HEARTBEAT_INTERVAL,
         notifier: SyncNotifier | None = None,
+        options_reader: Callable[[SyncConfig], list] | None = None,
     ) -> None:
         if session_factory is None:
             from app.db_v2.database import SessionLocalV2
@@ -417,11 +484,14 @@ class SyncRunner:
             session_factory = SessionLocalV2
         self.session_factory = session_factory
         self.executor = executor or _thread_executor
-        self.source_factory = source_factory or airtable_reader.PyairtableSource
+        self.source_factory = source_factory or airtable_reader.make_source
         self.settings_provider = settings_provider or get_settings
         self.step_functions = step_functions or STEP_FUNCTIONS
         self.heartbeat_interval = heartbeat_interval
         self.notifier = notifier or SyncNotifier()
+        # The Designation options (plan §4, B-1), read with the snapshot when
+        # `designations.active(config)`. Tests pass a fake.
+        self.options_reader = options_reader or _read_options
 
     # ── start: take the lock ────────────────────────────────────────────
 
@@ -435,6 +505,7 @@ class SyncRunner:
         started_by_user_id: int | None = None,
         started_by_email: str | None = None,
         scheduled_slot: datetime | None = None,
+        accept_row_drop_run_id: int | None = None,
     ) -> StartedRun:
         """Insert the `running` row in `db`'s transaction (flush, no commit).
         A stale `running` row is first marked `interrupted`; a live one →
@@ -456,6 +527,8 @@ class SyncRunner:
         current = running_run(db)
         if current is not None:
             raise _in_progress(current)
+        # Before the insert: the new row would be the newest run.
+        accepted = accepted_row_drop(db, accept_row_drop_run_id) if accept_row_drop_run_id is not None else None
 
         # Read once: the run row is stamped with this mode, and the run's
         # RunContext carries it (a later change never reaches this run).
@@ -480,7 +553,7 @@ class SyncRunner:
         except IntegrityError:
             db.rollback()
             raise _in_progress(running_run(db)) from None
-        return StartedRun(run_id=run.id, steps=ordered, dry_run=preview, mode=mode)
+        return StartedRun(run_id=run.id, steps=ordered, dry_run=preview, mode=mode, accepted_row_drop=accepted)
 
     # ── launch / execute ────────────────────────────────────────────────
 
@@ -508,12 +581,39 @@ class SyncRunner:
                 _install_preview_guard(db)
             # Settings are read ONCE: the whole run sees one configuration.
             settings = self.settings_provider()
+            # Which source the run read from (plan §3.1, R6), recorded even
+            # when the rest of the configuration is incomplete.
+            try:
+                summary["source"] = airtable_reader.sync_source(settings)
+            except AirtableSyncConfigError:
+                pass
             config = airtable_reader.build_config(settings)
+            # In middleware mode this is the middleware's key (R7).
             secret = config.api_key
             # Snapshot first, fail fast: all four tables read and every
             # required field checked before any step writes anything.
             snapshot = airtable_reader.read_snapshot(self.source_factory(config), config)
             summary["read"] = snapshot.summary()
+            summary["designations"] = snapshot.designations()
+            # The Designation options, with the snapshot and before any row
+            # is used (plan §4.2 step 1): a failed read fails the run.
+            options = self.options_reader(config) if designations.active(config) else None
+            if options is not None:
+                summary["designation_options"] = len(options)
+            else:
+                # By name, while option ids are stored (the source switched
+                # back to direct, or the gate off again): fail before any
+                # step, or the name-based fingerprints would supersede every
+                # id-based item and forget the remembered answers (§4.1).
+                designations.check_ids_unused(db)
+            # A table empty, or far below the last succeeded run: fail
+            # before any step (plan §3.9 point 3), unless the admin accepted
+            # exactly that drop.
+            accepted = airtable_reader.check_row_counts(
+                snapshot, row_count_reference(db), accepted=started.accepted_row_drop
+            )
+            if accepted:
+                summary["row_drop_accepted"] = accepted
             ctx = RunContext(
                 db=db,
                 run_id=started.run_id,
@@ -533,16 +633,41 @@ class SyncRunner:
                     else None
                 ),
             )
+            if options is not None:
+                # Base guard, ids filled by name, followed names, the new /
+                # removed warnings; the steps resolve through the index.
+                index, summary["designation_sync"] = designations.prepare(ctx, options)
+                ctx.state[designations.INDEX_STATE] = index
             for step in started.steps:
                 summary["current_step"] = step
                 self._progress(started.run_id, summary)
                 summary["steps"][step] = self.step_functions[step](ctx) or {}
                 ctx.commit()
             summary.pop("current_step", None)
+            if TRIGGER_STEP in started.steps:
+                # MW7: people the sync created who hold nothing once their
+                # Program Roles are applied get the default pair. Counted
+                # with the Program Roles step (owner, 2026-12-10).
+                counts = summary["steps"].setdefault(TRIGGER_STEP, {})
+                for k, n in default_check(ctx).items():
+                    counts[k] = counts.get(k, 0) + n
+                summary["steps"][TRIGGER_STEP] = dict(sorted(counts.items()))
+            if options is not None:
+                # The run's last step (MW29): mapped roles take their
+                # option's name, whatever steps were ticked (decision 2).
+                summary["role_renames"] = designations.rename_roles(
+                    ctx,
+                    options,
+                    None if started.dry_run else lambda: self._mark_renames_started(db, started.run_id, summary),
+                )
             if ctx.state.get(ACCESS_REMOVED) and not started.dry_run:
                 # Once per run: whoever lost edit() keeps no lock (lock_sweep.py).
                 summary["locks_released"] = release_unauthorized_locks(db)
             status, error = "succeeded", None
+        except RowDropError as exc:
+            _quiet_rollback(db)
+            summary["row_drop"] = exc.drops  # the Run Log's "accept the drop"
+            status, error = "failed", str(exc)
         except (AirtableSyncConfigError, AirtableReadError, PreviewWriteError) as exc:
             _quiet_rollback(db)
             status, error = "failed", str(exc)
@@ -558,6 +683,21 @@ class SyncRunner:
             if error and secret:  # belt and braces: no message should carry it
                 error = error.replace(secret, "***")
             self._finish(started.run_id, status, summary, error)
+
+    @staticmethod
+    def _mark_renames_started(db: Session, run_id: int, summary: dict) -> None:
+        """Before the renames step reads the mappings, in ITS transaction:
+        take the sync lock and record `renames_started` on the run row. A
+        mapping save takes the same lock, then reads this flag, so it can
+        tell whether this run will still see what it saved (plan §4.2,
+        "Saving a mapping while a run is going"). No-op lock on SQLite."""
+        take_sync_lock(db)
+        summary["renames_started"] = True
+        db.execute(
+            update(AirtableSyncRunV2)
+            .where(AirtableSyncRunV2.id == run_id, AirtableSyncRunV2.status == "running")
+            .values(summary=copy.deepcopy(summary))
+        )
 
     def _progress(self, run_id: int, summary: dict) -> None:
         """Publish the summary so far (`read`, the finished steps' counts,
@@ -606,6 +746,16 @@ class SyncRunner:
             db.close()
         if closed and not summary.get("preview"):
             self.notifier.finished(self.session_factory, run_id)
+
+
+def _read_options(config: SyncConfig) -> list:
+    from app.services.airtable_sync.middleware_source import read_designation_options
+
+    return read_designation_options(config)
+
+
+def renames_started(run: AirtableSyncRunV2) -> bool:
+    return isinstance(run.summary, dict) and bool(run.summary.get("renames_started"))
 
 
 _default_runner: SyncRunner | None = None

@@ -135,6 +135,7 @@ from app.db_v2.models.role_assignment import RoleAssignmentV2
 from app.db_v2.models.scope import ScopeV2
 from app.db_v2.models.user import UserV2
 from app.services import rbac_assignment_service
+from app.services.airtable_sync.designations import INDEX_STATE, DesignationIndex, fingerprint_forms
 from app.services.airtable_sync.items import ItemBook
 from app.services.airtable_sync.lock_sweep import ACCESS_REMOVED
 from app.services.airtable_sync.scopes_step import PROGRAM_ALIASES, VIRTUAL_SCOPES
@@ -188,6 +189,8 @@ KEPT_AFTER_DELETE = "kept_after_airtable_delete"
 SENT_ONCE = "sent_once"
 ASSIGNMENT_HUB = "assignment_hub"  # the `hub:` records' entity (HUB_RECORD_ENTITIES)
 NO_DESIGNATION = "no_designation_mapped"
+# ctx.state key (preview): employee Record IDs given at least one pair.
+PAIRED_PEOPLE = "program_roles_paired"
 
 LogFn = Callable[..., Any]
 
@@ -334,6 +337,9 @@ class PairWriter:
         self.dry_run = dry_run
         self.run_id = run_id
         self.counts: Counter[str] = Counter()
+        # Employee Record IDs given (created, adopted or replaced) at least
+        # one pair: a preview hands them to the default check (MW7).
+        self.given: set[str] = set()
         self.roles = {i: n for i, n in db.query(RoleV2.id, RoleV2.name)}
         self.scope_names = {i: n for i, n in db.query(ScopeV2.id, ScopeV2.name)}
         self._virtual: dict[str, Claim] = {}  # a preview's would-be records
@@ -466,6 +472,7 @@ class PairWriter:
             replaced = None
         if replaced is not None and self._other_manager_of(key, replaced) is not None:
             replaced = None
+        self.given.add(split_key(key)[0])
         new = self.describe_target(t)
         if held is not None:
             old_source = held.source
@@ -640,6 +647,7 @@ class Scopes:
 
 
 def load_mapping(db: Session) -> dict[str, tuple[str, int | None]]:
+    """By name (before B). The step resolves through `designation_index`."""
     return {
         normalize_designation(m.designation): (m.action, m.role_id)
         for m in db.query(AirtableDesignationMappingV2)
@@ -726,6 +734,12 @@ def load_sent_rows(db: Session) -> list[SentRow]:
     return out
 
 
+def designation_index(ctx: RunContext) -> DesignationIndex:
+    """The run's index (options read: name → option id → mapping, plan
+    §4.2 step 2), else by name from the stored mappings, as before B."""
+    return ctx.state.get(INDEX_STATE) or DesignationIndex.from_db(ctx.db)
+
+
 # ---------------------------------------------------------
 # The step
 # ---------------------------------------------------------
@@ -740,7 +754,6 @@ class _ProgramRolesStep:
         self.counts = self.writer.counts
         self.people = People(ctx)
         self.scopes = Scopes(ctx)
-        self.mapping = load_mapping(ctx.db)
         self.designations = designations_by_role(ctx.db)
         self.two_way = getattr(ctx, "sync_mode", None) == TWO_WAY
         self.pair_keys: set[str] = set()  # the pairs in this run's Program Roles
@@ -748,6 +761,7 @@ class _ProgramRolesStep:
         # 2W-9A (§5.17): what this run may send by itself (None in 1-way).
         self.additions = getattr(ctx, "additions", None)
         self.to_send: list[Addition] = []
+        self.index = designation_index(ctx)
 
     def commit(self) -> None:
         self.ctx.commit()
@@ -788,13 +802,17 @@ class _ProgramRolesStep:
         return f"{person} · {program_name}"
 
     def _raise(
-        self, key: str, kind: str, *, inputs: Any, payload: dict, subject: str, user_id: int | None, spent: tuple[str, ...] = ()
+        self, key: str, kind: str, *, inputs: Any, payload: dict, subject: str, user_id: int | None, spent: tuple[str, ...] = (),
+        legacy: Any = None,
     ) -> tuple[str, Any] | None:
         """Raise one pair item. Returns the remembered answer to apply, or
         None when the item holds the pair (opened, refreshed, superseded, or
         a remembered Skip). `spent`: answers that ask again (2W-7: a
-        remembered Accept Hub on a Hub-only kind, logged `accept_hub_spent`)."""
-        outcome = self.book.raise_item(key, kind, inputs=inputs, payload=payload, subject=subject, hub_id=user_id, spent=spent)
+        remembered Accept Hub on a Hub-only kind, logged `accept_hub_spent`). `legacy`: the name-based inputs when
+        `inputs` hash the Designation's option id (ItemBook's alias)."""
+        outcome = self.book.raise_item(key, kind, inputs=inputs, payload=payload, subject=subject, hub_id=user_id, spent=spent,
+            legacy_inputs=legacy,
+        )
         if self.book.last_spent is not None:
             self.writer.log("accept_hub_spent", airtable_record_id=key, hub_id=user_id, subject=subject, field=kind, old_value=self.book.last_spent[0])
         answer = self.book.answer(key, kind) if outcome == "remembered" else None
@@ -830,14 +848,22 @@ class _ProgramRolesStep:
         designations = [r.fields.get("designation") or "" for r in rows]
         designation = designations[0].strip()
         norm = normalize_designation(designation)
+        res = self.index.resolve(designation)
         latest = {"employee_record_id": employee, "program_record_id": program, "designation": designation, "target": None}
         book.evaluate(key, ("duplicate_program_role", "assignment_removed", HUB_ADDED))
         if len(rows) > 1:
             self.counts["held"] += 1
+            option_ids = [self.index.resolve(d).option_id for d in designations]
+            by_name = {"designations": sorted(normalize_designation(d) for d in designations)}
+            if None in option_ids:  # a name no option has: today's inputs
+                inputs, legacy = by_name, None
+            else:
+                inputs, legacy = {"designation_ids": sorted(option_ids)}, by_name
             self._raise(
                 key,
                 "duplicate_program_role",
-                inputs={"designations": sorted(normalize_designation(d) for d in designations)},
+                inputs=inputs,
+                legacy=legacy,
                 payload={
                     "employee_record_id": employee,
                     "program_record_id": program,
@@ -859,7 +885,7 @@ class _ProgramRolesStep:
             self.commit()
             return
 
-        action, role_id = self.mapping.get(norm, (None, None))
+        action, role_id = res.action, res.role_id
         if action == "dont_sync":
             book.evaluate(key, PAIR_KINDS)
             self.counts["skipped_dont_sync"] += 1
@@ -871,7 +897,12 @@ class _ProgramRolesStep:
                     # Another pair gives the row: nobody loses access.
                     writer.retire(key, hub_id=uid, subject=subject, field="managed_by", new_value=manager)
                 elif row is not None and row.source == SYNC_SOURCE:
-                    self._removal(key, row, uid, subject, reason="dont_sync", inputs={"reason": "dont_sync", "designation": norm}, designation=designation)
+                    inputs, legacy = fingerprint_forms(
+                        res.option_id,
+                        {"reason": "dont_sync", "designation_id": res.option_id},
+                        {"reason": "dont_sync", "designation": norm},
+                    )
+                    self._removal(key, row, uid, subject, reason="dont_sync", inputs=inputs, legacy=legacy, designation=designation)
                 elif writer.base_of(key, uid) is not None:
                     writer.retire(key, hub_id=uid, subject=subject)
             except (IntegrityError, RbacGraphError) as exc:
@@ -898,16 +929,20 @@ class _ProgramRolesStep:
             self.counts["scope_not_synced"] += 1
             writer.log("scope_not_synced", **base_log, field="program", new_value=program)
         if action != "role" or role_id is None:
+            inputs, legacy = fingerprint_forms(res.option_id, {"designation_id": res.option_id}, {"designation": norm})
             if self._raise(
                 key,
                 "unmapped_designation",
-                inputs={"designation": norm},
+                inputs=inputs,
+                legacy=legacy,
                 payload={
                     "employee_record_id": employee,
                     "program_record_id": program,
                     "program_name": self.scopes.programs.get(program),
                     "designation": designation,
-                    "reason": "role_deleted" if action == "role" else "unmapped",
+                    # ambiguous: two Designation options share this name
+                    # (ignoring case), so it can't be told which is meant.
+                    "reason": "ambiguous" if res.ambiguous else "role_deleted" if action == "role" else "unmapped",
                     "user_id": uid,
                     "choices": ["skip"],
                 },
@@ -929,13 +964,16 @@ class _ProgramRolesStep:
         latest["target"] = target.as_base()
         book.evaluate(key, (CONFLICT, *HUB_KINDS))
         try:
-            self._three_way(key, uid, target, latest, subject, rows)
+            self._three_way(key, uid, target, latest, subject, rows, res.option_id)
         except (IntegrityError, RbacGraphError) as exc:
             self.refused(exc, key, subject, uid)
             return
         self.commit()
 
-    def _three_way(self, key: str, uid: int | None, target: Target, latest: dict, subject: str, rows: list[SnapshotRecord]) -> None:
+    def _three_way(
+        self, key: str, uid: int | None, target: Target, latest: dict, subject: str, rows: list[SnapshotRecord],
+        option_id: str | None = None,
+    ) -> None:
         writer = self.writer
         log = {"airtable_record_id": key, "hub_id": uid, "subject": subject}
         base = writer.base_of(key, uid)
@@ -981,10 +1019,16 @@ class _ProgramRolesStep:
             # The Hub row is on another program: Accept Hub moves Airtable's
             # row there too (owner, 2026-11-24), when it can.
             payload.update(self._move_offer(key, uid, target, row) or {})
+        inputs, legacy = fingerprint_forms(
+            option_id,
+            {"designation_id": option_id, "role_id": target.role_id, "scope_id": target.scope_id},
+            {"designation": normalize_designation(target.designation), "role_id": target.role_id, "scope_id": target.scope_id},
+        )
         answer = self._raise(
             key,
             CONFLICT,
-            inputs={"designation": normalize_designation(target.designation), "role_id": target.role_id, "scope_id": target.scope_id},
+            inputs=inputs,
+            legacy=legacy,
             payload=payload,
             subject=subject,
             user_id=uid,
@@ -1575,7 +1619,10 @@ class _ProgramRolesStep:
 
     # ── removals ────────────────────────────────────────────────────────
 
-    def _removal(self, key: str, row: RoleAssignmentV2, uid: int, subject: str, *, reason: str, inputs: dict, designation: str | None = None) -> None:
+    def _removal(
+        self, key: str, row: RoleAssignmentV2, uid: int, subject: str, *, reason: str, inputs: dict,
+        designation: str | None = None, legacy: dict | None = None,
+    ) -> None:
         """`assignment_removed` for a sync row the sync no longer wants; a
         remembered Remove / Keep is applied. A remembered Accept Hub ("put it
         back") is spent: the row it created is settled or gone, so it is
@@ -1594,7 +1641,7 @@ class _ProgramRolesStep:
         }
         if reason == "gone" and self.two_way:
             payload.update(self._put_back_offer(key, row))
-        answer = self._raise(key, REMOVED, inputs=inputs, payload=payload, subject=subject, user_id=uid, spent=(ACCEPT_HUB,))
+        answer = self._raise(key, REMOVED, inputs=inputs, legacy=legacy, payload=payload, subject=subject, user_id=uid, spent=(ACCEPT_HUB,))
         if answer is None:
             self.counts["removals"] += 1
             self.counts["held"] += 1
@@ -1731,6 +1778,15 @@ class _ProgramRolesStep:
                 self.counts["skipped"] += 1
                 self.writer.log("skipped_no_record_id", airtable_record_id=pair_key(employee, program) if employee or program else None, new_value=rec.api_id)
                 continue
+            multiple = [f for f, v in (("employee_record_id", employee), ("program_record_id", program)) if "," in v]
+            if multiple:
+                # An id field holding several ids (the middleware sends
+                # arrays, MW17) reads as "recA, recB": a key that matches
+                # nobody. Skipped and logged (plan §3.4). Record ids never
+                # hold a comma.
+                self.counts["skipped_multiple_record_ids"] += 1
+                self.writer.log("skipped_multiple_record_ids", field=", ".join(multiple), new_value=rec.api_id)
+                continue
             pairs.setdefault(pair_key(employee, program), []).append(rec)
         self.commit()
         self.pair_keys = set(pairs)
@@ -1741,6 +1797,10 @@ class _ProgramRolesStep:
         self.scan_added()
         if not self.ctx.dry_run and (self.counts["replaced"] or self.counts["removed"]):
             self.ctx.state[ACCESS_REMOVED] = True  # the runner sweeps the locks once
+        if self.ctx.dry_run:
+            # The people this preview would give at least one pair: its
+            # default check can't read their (would-be) assignments (MW7).
+            self.ctx.state[PAIRED_PEOPLE] = set(self.writer.given)
         out = dict(self.counts)
         out.update(self.book.finish())
         self.commit()

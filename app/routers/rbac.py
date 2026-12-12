@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 
 from app.db_v2.database import get_db_v2
 from app.db_v2.models.scope import ORIGIN_HUB
-from app.dependencies import get_current_user, require_hub_admin
+from app.dependencies import CurrentHubUser, get_current_hub_user, get_current_user, is_hub_admin, require_hub_admin
 from app.schemas.rbac import (
     CreateRoleRequest,
     CreateScopeRequest,
@@ -77,11 +77,25 @@ def _conflict(error: RbacGraphError) -> HTTPException:
 # ---------------------------------------------------------
 
 
+def _for_caller(db: Session, current: CurrentHubUser, roles: list[dict]) -> list[dict]:
+    """`follows_designation` (which Airtable Designation a role is mapped
+    from) is for Hub Admins only: the Airtable sync and its mapping are
+    theirs, and the word means nothing to anyone else (owner, 2026-12-12).
+    Everyone else reads it as null. Role names stay open, as before."""
+    if not is_hub_admin(db, current):
+        for role in roles:
+            role["follows_designation"] = None
+    return roles
+
+
 @router.get("/roles", response_model=RoleListAPIResponse, summary="List every role")
-def list_roles(db: Session = Depends(get_db_v2)):
+def list_roles(
+    db: Session = Depends(get_db_v2),
+    current: CurrentHubUser = Depends(get_current_hub_user),
+):
     """Each row carries its DIRECT parent and child ids, so the whole roles
     screen — including both pickers — renders from this one request."""
-    return {"data": rbac_service.list_roles(db)}
+    return {"data": _for_caller(db, current, rbac_service.list_roles(db))}
 
 
 @router.get(
@@ -90,11 +104,15 @@ def list_roles(db: Session = Depends(get_db_v2)):
     summary="Get one role",
     responses={404: {"description": "Role not found"}},
 )
-def get_role(role_id: int, db: Session = Depends(get_db_v2)):
+def get_role(
+    role_id: int,
+    db: Session = Depends(get_db_v2),
+    current: CurrentHubUser = Depends(get_current_hub_user),
+):
     role = rbac_service.get_role(db, role_id)
     if role is None:
         raise HTTPException(status_code=404, detail="Role not found")
-    return {"data": role}
+    return {"data": _for_caller(db, current, [role])[0]}
 
 
 @router.post(

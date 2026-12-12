@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
+from app.db_v2.models.airtable_sync import AirtableDesignationMappingV2
 from app.db_v2.models.resource_grant import ResourceGrantV2
 from app.db_v2.models.role import RoleEdgeV2, RoleV2
 from app.db_v2.models.role_assignment import RoleAssignmentV2
@@ -78,8 +79,29 @@ def _scope_edge_map(db: Session) -> tuple[dict[int, list[int]], dict[int, list[i
     return parents, children
 
 
+def _designation_by_role(db: Session, role_id: int | None = None) -> dict[int, str]:
+    """role id -> the Designation whose mapping names it, in one query: for
+    every role, or for `role_id` alone.
+
+    The same lookup as `update_role`'s `role_name_follows_designation` guard
+    (action 'role' and that role id), so `follows_designation` and the guard
+    can't disagree. Old rows with action 'role' and no role name no role.
+    """
+    query = db.query(AirtableDesignationMappingV2.role_id, AirtableDesignationMappingV2.designation).filter(
+        AirtableDesignationMappingV2.action == "role"
+    )
+    if role_id is None:
+        query = query.filter(AirtableDesignationMappingV2.role_id.isnot(None))
+    else:
+        query = query.filter(AirtableDesignationMappingV2.role_id == role_id)
+    return {mapped_role_id: designation for mapped_role_id, designation in query.all()}
+
+
 def serialize_role(
-    role: RoleV2, parents: dict[int, list[int]], children: dict[int, list[int]]
+    role: RoleV2,
+    parents: dict[int, list[int]],
+    children: dict[int, list[int]],
+    follows_designation: str | None = None,
 ) -> dict:
     return {
         "id": role.id,
@@ -93,6 +115,8 @@ def serialize_role(
         "is_public": bool(role.is_public),
         "parent_ids": sorted(parents.get(role.id, [])),
         "child_ids": sorted(children.get(role.id, [])),
+        # The Designation naming this role (see `_designation_by_role`), else None.
+        "follows_designation": follows_designation,
     }
 
 
@@ -133,8 +157,9 @@ def list_roles(db: Session) -> list[dict]:
     renders it. Name alone is stable everywhere.
     """
     parents, children = _role_edge_map(db)
+    designations = _designation_by_role(db)
     rows = db.query(RoleV2).order_by(RoleV2.name).all()
-    return [serialize_role(r, parents, children) for r in rows]
+    return [serialize_role(r, parents, children, designations.get(r.id)) for r in rows]
 
 
 def get_role(db: Session, role_id: int) -> dict | None:
@@ -142,7 +167,7 @@ def get_role(db: Session, role_id: int) -> dict | None:
     if role is None:
         return None
     parents, children = _role_edge_map(db)
-    return serialize_role(role, parents, children)
+    return serialize_role(role, parents, children, _designation_by_role(db, role.id).get(role.id))
 
 
 def _assert_role_key_free(db: Session, key: str, name: str) -> None:
@@ -225,6 +250,7 @@ def create_role(
     # what the table holds, deduped and sorted by the same path a list request
     # takes. Skipped entirely in the common no-parent case.
     parents, children = _role_edge_map(db) if parent_ids else ({}, {})
+    # A role created just now is in no mapping yet: `follows_designation` is None.
     return serialize_role(role, parents, children)
 
 
@@ -237,8 +263,16 @@ def update_role(
     depth: int | None,
     description_provided: bool,
     depth_provided: bool = False,
+    follow_designation: bool = False,
 ) -> dict | None:
     """`key` is not updatable — see UpdateRoleRequest's docstring.
+
+    A role mapped from an Airtable Designation keeps its Designation's name
+    (plan_airtable_middleware §4.2, MW30): a name CHANGE is refused with
+    `role_name_follows_designation`, whoever asks, Hub Admins included.
+    Sending the current name again is not a change (the form sends every
+    field), and the description and depth stay editable. Only the sync's own
+    rename passes `follow_designation=True`.
 
     `description_provided` / `depth_provided` distinguish "omitted, leave
     alone" from "explicitly sent as null, clear it", the same three-way the
@@ -251,6 +285,22 @@ def update_role(
         return None
 
     if name is not None and name != role.name:
+        if not follow_designation:
+            mapped = (
+                db.query(AirtableDesignationMappingV2.designation)
+                .filter(AirtableDesignationMappingV2.action == "role", AirtableDesignationMappingV2.role_id == role_id)
+                .first()
+            )
+            if mapped is not None:
+                raise RbacGraphError(
+                    "role_name_follows_designation",
+                    (
+                        f"This role is mapped to the Designation '{mapped[0]}' in Airtable, so its name can't "
+                        f"be changed here. To rename it, remove the mapping in the Airtable Sync settings first."
+                    ),
+                    role_id=role_id,
+                    designation=mapped[0],
+                )
         if db.query(RoleV2.id).filter(RoleV2.name == name, RoleV2.id != role_id).first():
             raise RbacGraphError(
                 "duplicate_name", f"A role named {name!r} already exists", name=name
@@ -272,7 +322,7 @@ def update_role(
     db.flush()
 
     parents, children = _role_edge_map(db)
-    return serialize_role(role, parents, children)
+    return serialize_role(role, parents, children, _designation_by_role(db, role.id).get(role.id))
 
 
 def _deleted_user_assignment_count(db: Session, criterion) -> int:
@@ -365,6 +415,13 @@ def delete_role(db: Session, role_id: int) -> bool:
             grant_count=grant_count,
         )
 
+    # A mapped role's Designation mapping goes with it (MW31): the option is
+    # then unmapped, and the sync raises `designation_added` for it. The
+    # foreign key CASCADEs too; deleting here as well makes it independent
+    # of the dialect (SQLite enforces keys only with PRAGMA foreign_keys).
+    db.query(AirtableDesignationMappingV2).filter(AirtableDesignationMappingV2.role_id == role_id).delete(
+        synchronize_session=False
+    )
     db.delete(role)
     db.flush()
     return True

@@ -19,6 +19,7 @@ from app.schemas.tab import (
     UnlockTabRequest,
 )
 from app.services.edit_lock_service import EditSessionError, LockConflictError
+from app.services.task_flow_service import TaskFlowHasFlowsError
 from app.services.task_manager_service import TaskManagerHasTasksError
 from app.services.tab_service import (
     create_tab,
@@ -132,7 +133,7 @@ def value_error_to_http_exception(error: ValueError) -> HTTPException:
             },
         )
 
-    if isinstance(error, TaskManagerHasTasksError):
+    if isinstance(error, (TaskManagerHasTasksError, TaskFlowHasFlowsError)):
         return HTTPException(
             status_code=409,
             detail={"code": error.code, "message": str(error), "component_ids": error.component_ids},

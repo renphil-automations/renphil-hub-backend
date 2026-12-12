@@ -51,6 +51,7 @@ from datetime import datetime, timezone  # noqa: E402
 from typing import get_args  # noqa: E402
 
 from app.db_v2.database import BaseV2  # noqa: E402
+from app.db_v2.models.airtable_sync import AirtableDesignationMappingV2  # noqa: E402
 from app.db_v2.models.component import ComponentV2  # noqa: E402
 from app.db_v2.models.gridstack import GridstackV2  # noqa: E402
 from app.db_v2.models.hub import HubV2  # noqa: E402
@@ -90,6 +91,8 @@ TABLES = [
     ScopeEdgeV2.__table__,
     RoleAssignmentV2.__table__,
     ResourceGrantV2.__table__,
+    # delete_role also deletes the role's Designation mappings (B-1, MW31).
+    AirtableDesignationMappingV2.__table__,
 ]
 
 

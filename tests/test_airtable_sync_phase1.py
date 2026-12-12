@@ -450,15 +450,15 @@ class TestMappings(SyncFixture):
         rows = self.db.query(AirtableDesignationMappingV2).all()
         self.assertEqual([(r.designation, r.role_id) for r in rows], [("Member", self.member_role)])
 
-    def test_deleting_the_mapped_role_leaves_the_designation_unmapped(self) -> None:
+    def test_deleting_the_mapped_role_deletes_the_mapping(self) -> None:
+        # Changed for plan_airtable_middleware MW31 (owner, 2026-12-12): the
+        # mapping goes with its role (it used to stay, unmapped).
         self.put([{"designation": "Program Lead", "action": "role", "role_id": self.spare_role}])
         res = self.client.delete(f"/v2/rbac/roles/{self.spare_role}", headers=self.admin)
         self.assertEqual(res.status_code, 204, res.text)
         data = self.get().json()["data"]
-        self.assertEqual(
-            [(m["designation"], m["role_id"], m["status"]) for m in data["mappings"]],
-            [("Program Lead", None, "unmapped")],
-        )
+        self.assertEqual(data["mappings"], [])
+        self.assertIn("Program Lead", data["unmapped_choices"])
 
     def test_airtable_failure_still_returns_the_mapping(self) -> None:
         self.put([{"designation": "Member", "action": "dont_sync"}])
