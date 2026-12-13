@@ -114,6 +114,7 @@ class NavTabServiceTests(unittest.TestCase):
 
         # Reserved slug.
         self.assertIn("tracking", RESERVED_NAV_SLUGS)
+        self.assertIn("flow-blueprints", RESERVED_NAV_SLUGS)
         with self.assertRaises(ValueError):
             create_nav_tab_v2(self.db, title="Tracking")
 
