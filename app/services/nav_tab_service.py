@@ -54,7 +54,8 @@ from app.services.gridstack_service import (
 #   tracking, tracking-airtable, funders, tickets, workflows, knowledge,
 #   admin, threads (Threads Management — plan_thread_moderation_2026-09-18.md
 #   §7.3; verified against live nav tab slugs 2026-09-19 before reserving it —
-#   neither 'threads' nor 'moderation' was taken)
+#   neither 'threads' nor 'moderation' was taken), flow-blueprints (Flow
+#   Blueprints page)
 # 'dashboard' is deliberately ABSENT: it is a real nav tab (the protected
 # Dashboard row), not a reserved word.
 #
@@ -75,6 +76,7 @@ RESERVED_NAV_SLUGS = frozenset(
         "knowledge",
         "admin",
         "threads",
+        "flow-blueprints",
     }
 )
 
