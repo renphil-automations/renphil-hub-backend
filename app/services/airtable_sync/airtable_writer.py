@@ -403,9 +403,54 @@ def move_by_update(settings: Any) -> bool:
     return _switch(settings, MOVE_BY_UPDATE_SETTING)
 
 
+# The environment's write switch for the middleware (middleware plan §5.4,
+# R23). `on` (trimmed, any case) is the only value that turns it on.
+MIDDLEWARE_WRITES_SETTING = "AIRTABLE_MIDDLEWARE_WRITES"
+REASON_ENVIRONMENT_SWITCH = "environment_switch"
+REASON_TABLE_SWITCH = "table_switch"
+
+
+def middleware_writes_on(settings: Any) -> bool:
+    """True only when AIRTABLE_MIDDLEWARE_WRITES, trimmed and lowercased, is
+    exactly `on`. Missing, blank, `true`, `1`, `yes`, a boolean: off."""
+    value = getattr(settings, MIDDLEWARE_WRITES_SETTING, None)
+    return isinstance(value, str) and value.strip().lower() == "on"
+
+
+def simulated_reason(settings: Any, switch_setting: str) -> str | None:
+    """Why a table's writes are only simulated, or None when they are live.
+    THE one place that decides it (write_modes, WriteTarget.live, the
+    middleware sink's config and the status payload all come here).
+
+    Direct mode (the sync reads Airtable): the table's switch alone.
+    Middleware mode: live only when BOTH the environment's switch
+    (AIRTABLE_MIDDLEWARE_WRITES) and the table's switch are on; the
+    environment's switch is named when both are off. A source setting that
+    can't be read is never live (fail closed), reported as the
+    environment's switch."""
+    try:
+        source = airtable_reader.sync_source(settings)
+    except airtable_reader.AirtableSyncConfigError:
+        return REASON_ENVIRONMENT_SWITCH
+    if source == airtable_reader.SOURCE_MIDDLEWARE and not middleware_writes_on(settings):
+        return REASON_ENVIRONMENT_SWITCH
+    return None if _switch(settings, switch_setting) else REASON_TABLE_SWITCH
+
+
+def is_live(settings: Any, switch_setting: str) -> bool:
+    """Whether a table's writes are really sent (`simulated_reason` is None)."""
+    return simulated_reason(settings, switch_setting) is None
+
+
 def write_modes(settings: Any) -> dict[str, str]:
     """Per switch, `live` or `simulated` (for the status payload)."""
-    return {key: ("live" if _switch(settings, setting) else "simulated") for key, setting in SWITCHES.items()}
+    return {key: ("live" if is_live(settings, setting) else "simulated") for key, setting in SWITCHES.items()}
+
+
+def simulated_reasons(settings: Any) -> dict[str, str | None]:
+    """Per switch, why its writes are simulated (`environment_switch` /
+    `table_switch`), or None when live (for the status payload)."""
+    return {key: simulated_reason(settings, setting) for key, setting in SWITCHES.items()}
 
 
 def _first(settings: Any, *names: str) -> tuple[str | None, str]:
@@ -447,7 +492,7 @@ def _target(
         name=name,
         label=label,
         switch=switch,
-        live=_switch(settings, switch),
+        live=is_live(settings, switch),
         base_id=base_id,
         table_id=table_id,
         fields=MappingProxyType(resolved),
@@ -1152,5 +1197,9 @@ __all__ = [
     "convert_value",
     "formula_string",
     "is_general_failure",
+    "is_live",
+    "middleware_writes_on",
+    "simulated_reason",
+    "simulated_reasons",
     "write_modes",
 ]

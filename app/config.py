@@ -411,6 +411,13 @@ class Settings(BaseSettings):
     AIRTABLE_MIDDLEWARE_URL: str | None = None
     # Sent as X-API-Key. A secret: never logged or shown.
     AIRTABLE_MIDDLEWARE_API_KEY: str | None = None
+    # The environment's write switch for the middleware (plan §5.4, R23):
+    # `on` = 2-way writes really go through the middleware; anything else
+    # (blank, off, true, 1, yes...) = off. Dev, Sandbox and prod reach the
+    # same Airtable tables, so while the sync reads through the middleware a
+    # table is written only when BOTH this and its AIRTABLE_SYNC_WRITE_*
+    # switch are on (airtable_writer.simulated_reason). Not used in direct mode.
+    AIRTABLE_MIDDLEWARE_WRITES: str | None = None
 
     # ── 2-way sync: writing to Airtable (plan_airtable_two_way_sync §5.2, §5.8) ──
     # Read by services/airtable_sync/airtable_writer.py only. Dev, Sandbox and

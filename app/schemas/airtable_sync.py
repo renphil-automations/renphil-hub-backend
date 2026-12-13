@@ -447,6 +447,14 @@ class SyncStatusData(BaseModel):
     # "live" when Accept Hub writes to Airtable, "simulated" when the
     # server's switch is off and it only logs what it would write.
     writeback: dict[str, Literal["live", "simulated"]] = Field(default_factory=dict)
+    # The environment's write switch for the middleware
+    # (AIRTABLE_MIDDLEWARE_WRITES), and per table why its writes are
+    # simulated: the environment's switch (while the sync reads through the
+    # middleware), the table's own switch, or None when live.
+    middleware_writes: Literal["on", "off"] = "off"
+    writeback_simulated_reason: dict[str, Literal["environment_switch", "table_switch"] | None] = Field(
+        default_factory=dict
+    )
 
 
 class SyncStatusAPIResponse(BaseModel):

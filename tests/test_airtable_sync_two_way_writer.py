@@ -966,6 +966,64 @@ class ModuleBoundaryTests(unittest.TestCase):
         self.assertFalse(hasattr(airtable_reader.PyairtableSource, "update"))
         self.assertFalse(hasattr(airtable_reader.PyairtableSource, "create"))
 
+    def test_middleware_source_has_no_write_path(self):
+        from app.services.airtable_sync import middleware_source
+
+        for cls in (middleware_source.MiddlewareClient, middleware_source.MiddlewareSource):
+            for name in ("post", "patch", "delete", "create", "update"):
+                self.assertFalse(hasattr(cls, name), f"{cls.__name__}.{name}")
+
+    def test_only_the_sink_writes_to_the_middleware(self):
+        """In the sync package, a module can send a POST, PATCH, PUT or
+        DELETE only if it imports an HTTP library and calls a write verb (or
+        `.request(`) on something. Exactly two do: middleware_sink.py (the
+        middleware) and airtable_writer.py (pyairtable, straight to Airtable:
+        the known exception, which knows nothing of the middleware)."""
+        import pathlib
+        import re
+
+        from app.services.airtable_sync import middleware_sink
+
+        http_import = re.compile(
+            r"^\s*(import (requests|httpx|aiohttp|urllib3|http\.client)|from (requests|httpx|aiohttp|urllib3|urllib\.request|http\.client)\b"
+            r"|import urllib\.request)",
+            re.MULTILINE,
+        )
+        write_call = re.compile(r"\.(post|patch|put|delete|request)\(")
+        folder = pathlib.Path(middleware_sink.__file__).parent
+        writers = set()
+        for path in folder.rglob("*.py"):
+            source = path.read_text(encoding="utf-8")
+            if http_import.search(source) and write_call.search(source):
+                writers.add(path.name)
+        self.assertEqual(writers, {"middleware_sink.py", "airtable_writer.py"})
+
+        direct = (folder / "airtable_writer.py").read_text(encoding="utf-8")
+        for word in ("AIRTABLE_MIDDLEWARE_URL", "AIRTABLE_MIDDLEWARE_API_KEY", "MIDDLEWARE_PATHS", "X-API-Key"):
+            self.assertNotIn(word, direct)
+        reader = (folder / "middleware_source.py").read_text(encoding="utf-8")
+        self.assertIsNone(write_call.search(reader))
+        self.assertIsNone(re.search(r"\b(POST|PATCH|DELETE)\b", reader.split('"""', 2)[2]))
+
+        # Nothing in the app reaches the sink or its internals: no module but
+        # middleware_sink.py names it or `_post_records`, and `._send(` is
+        # called only by a module on a `_send` of its own (additions.py and
+        # the task-flow notifier each define one; neither is the sink's).
+        app = folder.parents[1]
+        self.assertEqual(app.name, "app")
+        own_send = re.compile(r"^\s*def _send\(", re.MULTILINE)
+        offenders = []
+        for path in app.rglob("*.py"):
+            if path.name == "middleware_sink.py":
+                continue
+            source = path.read_text(encoding="utf-8")
+            for word in ("middleware_sink", "MiddlewareSink", "_post_records"):
+                if word in source:
+                    offenders.append((path.name, word))
+            if "._send(" in source and not own_send.search(source):
+                offenders.append((path.name, "._send("))
+        self.assertEqual(offenders, [])
+
 
 if __name__ == "__main__":
     unittest.main()

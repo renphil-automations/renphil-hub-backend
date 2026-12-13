@@ -227,4 +227,9 @@ def status_payload(db: Session, settings: Any) -> dict:
         # what it would write ("simulated"): the server switches (2-way plan
         # §5.2, D4), read from settings like the config check.
         "writeback": airtable_writer.write_modes(settings),
+        # The environment's write switch for the middleware, and per table
+        # why its writes are simulated ("environment_switch" /
+        # "table_switch"; None when live).
+        "middleware_writes": "on" if airtable_writer.middleware_writes_on(settings) else "off",
+        "writeback_simulated_reason": airtable_writer.simulated_reasons(settings),
     }
