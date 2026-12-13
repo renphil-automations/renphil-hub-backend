@@ -358,6 +358,7 @@ class ViewAsEndpointTests(_ViewAsHub):
                     self.assertEqual(response.status_code, status, response.text)
                     self.assertEqual(_pair_codes(response), [code])
                     self.assertTrue(any("verification failed" in line for line in logs.output))
+                    self.assertFalse(any("@" in line for line in logs.output), logs.output)
 
     def test_auth_runs_before_view_as_checks(self) -> None:
         app.dependency_overrides.pop(get_current_user)
@@ -1031,10 +1032,11 @@ class ViewAsFromTests(_ViewAsAssignments):
         self.assertEqual(self._nav_titles(pairs_only), {"N1", "N3"})
         # N6, shared directly with Dave, stays out; Carol and an unknown
         # email are not verified either — nothing about access changes.
-        for email, echoed in (
-            ("  DAVE@renphil.org ", "dave@renphil.org"),
-            ("carol@renphil.org", "carol@renphil.org"),
-            ("ghost@renphil.org", "ghost@renphil.org"),
+        # The log names the picked user by Hub id, never by email.
+        for email, echoed, logged in (
+            ("  DAVE@renphil.org ", "dave@renphil.org", f"view_as_from=user {self.dave.id};"),
+            ("carol@renphil.org", "carol@renphil.org", f"view_as_from=user {self.carol.id};"),
+            ("ghost@renphil.org", "ghost@renphil.org", "view_as_from=user None;"),
         ):
             with self.subTest(email=email):
                 with self.assertLogs("app.dependencies", level=logging.INFO) as logs:
@@ -1043,7 +1045,8 @@ class ViewAsFromTests(_ViewAsAssignments):
                     )
                 self.assertEqual(response.json()["data"], pairs_only.json()["data"])
                 self.assertEqual((response.json()["view_as"], response.json()["view_as_from"]), (True, echoed))
-                self.assertTrue(any("View As verified" in line and repr(echoed) in line for line in logs.output))
+                self.assertTrue(any("View As verified" in line and logged in line for line in logs.output))
+                self.assertFalse(any("@" in line for line in logs.output), logs.output)
 
     def test_view_as_from_without_pairs_turns_nothing_on(self) -> None:
         for email in ("dave@renphil.org", "   "):
@@ -1051,6 +1054,11 @@ class ViewAsFromTests(_ViewAsAssignments):
                 response = self.client.get("/v2/nav-tabs", params={"view_as_from": email})
                 self.assertEqual(self._nav_titles(response), {"N1", "N2", "N3"})
                 self.assertEqual((response.json()["view_as"], response.json()["view_as_from"]), (False, None))
+        with self.assertLogs("app.dependencies", level=logging.INFO) as logs:
+            self.client.get("/v2/nav-tabs", params={"view_as_from": "dave@renphil.org", "anonymous": "true"})
+        self.assertTrue(any("without view_as pairs; ignored" in line for line in logs.output))
+        self.assertTrue(any("Anonymous view requested" in line for line in logs.output))
+        self.assertFalse(any("@" in line for line in logs.output), logs.output)
 
     def test_view_as_user_is_no_longer_accepted(self) -> None:
         response = self.client.get("/v2/nav-tabs", params={"view_as_user": "dave@renphil.org"})

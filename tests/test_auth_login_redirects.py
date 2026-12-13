@@ -9,9 +9,10 @@ from app.routers.auth import dev_login, login
 from app.services.auth_service import AuthService
 
 
-def _service(*, origins=None):
+def _service(*, origins=None, issuer="https://hub.example/mcp/oauth"):
     return AuthService(SimpleNamespace(
         ALLOWED_ORIGINS=origins or ["https://hub.example", "http://localhost:5000"],
+        MCP_OAUTH_ISSUER=issuer,
     ))
 
 
@@ -38,6 +39,19 @@ def test_only_exact_allowed_frontend_callback_is_accepted():
         assert not service.is_allowed_login_redirect_uri(rejected), rejected
 
 
+def test_only_issuer_continuation_path_is_accepted_for_mcp_login():
+    service = _service()
+    assert service.is_allowed_login_redirect_uri("https://hub.example/mcp/oauth/continue/request-id")
+    for rejected in (
+        "https://hub.example/mcp/oauth/continue/",
+        "https://hub.example/mcp/oauth/continue/request/id",
+        "https://hub.example/mcp/oauth/authorize",
+        "https://attacker.example/mcp/oauth/continue/request-id",
+        "https://hub.example/mcp/oauth/continue/request-id?x=1",
+    ):
+        assert not service.is_allowed_login_redirect_uri(rejected)
+
+
 def test_host_and_scheme_are_compared_case_insensitively_but_path_is_exact():
     service = _service()
     assert service.is_allowed_login_redirect_uri("HTTPS://HUB.Example/auth/callback")
@@ -53,13 +67,6 @@ def test_malformed_or_non_http_allowed_origins_never_admit_anything():
     ):
         assert not service.is_allowed_login_redirect_uri(candidate), candidate
     assert _service(origins=["https://hub.example/"]).is_allowed_login_redirect_uri("https://hub.example/auth/callback")
-
-
-def test_sandbox_has_no_mcp_continuation_exception():
-    # Sandbox has no MCP OAuth: a continuation-shaped path is just another
-    # unapproved path, even on an allowed origin.
-    service = _service()
-    assert not service.is_allowed_login_redirect_uri("https://hub.example/mcp/oauth/continue/request-id")
 
 
 def test_login_route_rejects_an_unapproved_redirect_before_google_is_called():
