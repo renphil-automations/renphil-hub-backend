@@ -146,6 +146,17 @@ def create_app() -> FastAPI:
     async def health():
         return {"status": "ok"}
 
+    # TEMPORARY: find the proxy addresses for TRUSTED_PROXY_CIDRS. Remove after.
+    @app.get("/debug/client-ip", include_in_schema=False)
+    async def debug_client_ip(request: Request):
+        logger.info(
+            "CLIENT-IP-DEBUG client.host=%r x-forwarded-for=%r cf-connecting-ip=%r",
+            request.client.host if request.client else None,
+            request.headers.getlist("x-forwarded-for"),
+            request.headers.get("cf-connecting-ip"),
+        )
+        return {"status": "ok"}
+
     return app
 
 
