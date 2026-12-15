@@ -399,3 +399,54 @@ def test_run_progress_counts_finished_documents_and_never_guesses_old_runs(datab
     status = client.get("/v2/external-resources/worker/status").json()
     assert status["latest"]["id"] == 93 and status["latest"]["progress"] is None
     assert client.get("/v2/external-resources/worker/runs/94").status_code == 404
+
+
+def _folder_with_files(database):
+    # Folder 900 is linked in component 8; files 901 (only in the folder) and
+    # 902 (also linked directly in component 9) were expanded from it.
+    database.execute(text("ALTER TABLE content_links ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ NULL"))
+    database.execute(text("""
+        INSERT INTO content_links (id, url, ingested, ingestion_enabled, folder_parent_id) VALUES
+            (900, 'https://drive.google.com/drive/folders/f', TRUE, TRUE, NULL),
+            (901, 'https://drive.google.com/file/d/a', TRUE, TRUE, 900),
+            (902, 'https://drive.google.com/file/d/b', TRUE, TRUE, 900)"""))
+    database.execute(text("INSERT INTO component_link_map (link_id, component_id) VALUES (900, 8), (902, 9)"))
+    database.execute(text("UPDATE content_links SET acl_refresh_required = FALSE"))
+
+
+def _file_states(database):
+    rows = database.execute(text(
+        "SELECT id, deleted, deleted_at IS NOT NULL, acl_refresh_required FROM content_links WHERE id IN (901, 902) ORDER BY id"
+    )).all()
+    return {row[0]: tuple(row[1:]) for row in rows}
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE content_links SET deleted = TRUE, deleted_at = NOW() WHERE id = 900",
+    "UPDATE content_links SET ingestion_enabled = FALSE WHERE id = 900",
+])
+def test_folder_trigger_keeps_files_that_a_component_links_directly(database, change):
+    _folder_with_files(database)
+    database.execute(text(change))
+    states = _file_states(database)
+    assert states[901] == (True, True, False)  # only reachable through the folder: deleted
+    assert states[902] == (False, False, True)  # linked directly: kept, ACL refreshed
+
+
+def test_folder_trigger_deletes_a_formerly_direct_file_once_its_direct_link_is_gone(database):
+    _folder_with_files(database)
+    database.execute(text("DELETE FROM component_link_map WHERE link_id = 902"))
+    database.execute(text("UPDATE content_links SET deleted = TRUE, deleted_at = NOW() WHERE id = 900"))
+    assert _file_states(database)[902][:2] == (True, True)
+
+
+def test_repair_finds_and_restores_only_directly_linked_files_the_old_trigger_deleted(database):
+    from scripts.repair_folder_deleted_direct_links import AFFECTED, RESTORE
+
+    _folder_with_files(database)
+    # The state the old trigger left: both files deleted with the folder.
+    database.execute(text("UPDATE content_links SET deleted = TRUE, deleted_at = NOW() WHERE id IN (900, 901, 902)"))
+    ids = [row[0] for row in database.execute(text(AFFECTED))]
+    assert ids == [902]
+    assert database.execute(text(RESTORE), {"ids": ids}).rowcount == 1
+    assert _file_states(database) == {901: (True, True, False), 902: (False, False, True)}
