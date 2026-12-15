@@ -74,11 +74,11 @@ _STORES: dict[tuple, object] = {}
 
 def _rate_limit_store(settings):
     """One store per configuration; ``None`` means fail closed."""
-    cache_key = (
-        (getattr(settings, "UPSTASH_REDIS_REST_URL", None) or "").strip(),
-        (getattr(settings, "UPSTASH_REDIS_REST_TOKEN", None) or "").strip(),
-        rate_limit.is_local_issuer(getattr(settings, "MCP_OAUTH_ISSUER", None)),
-    )
+    try:
+        credentials: tuple[str, str] | None = rate_limit.upstash_credentials(settings)
+    except rate_limit.UpstashSettingsInvalid:
+        credentials = None  # build_store fails closed on the same settings
+    cache_key = (credentials, rate_limit.is_local_issuer(getattr(settings, "MCP_OAUTH_ISSUER", None)))
     if cache_key not in _STORES:
         _STORES.clear()
         _STORES[cache_key] = rate_limit.build_store(settings)

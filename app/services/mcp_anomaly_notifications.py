@@ -9,7 +9,8 @@ session (``agent_access._require_live_mcp_session``). This module tells:
   Management, where the Connected AI sessions panel shows the rest.
 
 One row per recipient in ``notifications`` (category ``ai_connections``),
-at most once per person, app and Asia/Beirut day: a person who reconnects
+at most once per person, app and MCP day (``MCP_DAILY_QUOTA_TIMEZONE``,
+see ``app.services.mcp_day``): a person who reconnects
 and trips the limit again the same day does not notify everyone again.
 Only names, app labels and the configured limit appear in the text, never
 tokens, session IDs or addresses. Best effort: a failure is logged and never
@@ -20,31 +21,24 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.db_v2.models.notification import NOTIFICATION_CATEGORY_AI_CONNECTIONS, NotificationV2
 from app.db_v2.models.user import UserV2
+from app.services import mcp_day
 from app.services.mcp_access_policy import PROVIDER_LABELS
 
 logger = logging.getLogger(__name__)
 
 NOTIFICATION_TYPE_MCP_SESSION_ENDED = "mcp_session_ended"
 BOT_MANAGEMENT_LINK = "/admin/bot-management"
-ANOMALY_TIMEZONE = "Asia/Beirut"
 EXCERPT_MAX = 200  # notifications.excerpt is VARCHAR(200)
 
 
 def _clip(text: str) -> str:
     return text if len(text) <= EXCERPT_MAX else text[: EXCERPT_MAX - 1].rstrip() + "…"
-
-
-def beirut_day_start(now: datetime) -> datetime:
-    """Start of the Asia/Beirut day containing ``now``, in UTC."""
-    local = now.astimezone(ZoneInfo(ANOMALY_TIMEZONE))
-    return local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
 
 
 def _person(db: Session, email: str) -> tuple[str, str]:
@@ -101,7 +95,7 @@ def notify_session_ended_for_anomaly(
                 NotificationV2.recipient_email == person_email,
                 NotificationV2.type == NOTIFICATION_TYPE_MCP_SESSION_ENDED,
                 NotificationV2.excerpt == own,
-                NotificationV2.created_at >= beirut_day_start(now),
+                NotificationV2.created_at >= mcp_day.day_start(now),
             )
             .first()
         )
@@ -134,11 +128,9 @@ def notify_session_ended_for_anomaly(
 
 
 __all__ = [
-    "ANOMALY_TIMEZONE",
     "BOT_MANAGEMENT_LINK",
     "NOTIFICATION_TYPE_MCP_SESSION_ENDED",
     "admin_message",
-    "beirut_day_start",
     "notify_session_ended_for_anomaly",
     "user_message",
 ]

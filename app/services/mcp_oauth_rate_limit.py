@@ -5,9 +5,10 @@ Scope is deliberately narrow: only the MCP OAuth authorization server routes
 the disabled registration routes) are limited. Hub Google login (``/auth/*``),
 session creation, user access checks and every other Hub API are untouched.
 
-Enforcement is a shared, atomic fixed-window counter in the existing Upstash
-Redis (``UPSTASH_REDIS_REST_URL`` / ``UPSTASH_REDIS_REST_TOKEN``), so every
-Hub instance shares one budget. One Lua ``EVAL`` evaluates a request's
+Enforcement is a shared, atomic fixed-window counter in Upstash Redis: the
+dedicated ``MCP_OAUTH_UPSTASH_REDIS_REST_URL`` / ``_TOKEN`` database when both
+are set, otherwise the Hub's main ``UPSTASH_REDIS_REST_URL`` / ``_TOKEN`` (see
+``upstash_credentials``), so every Hub instance shares one budget. One Lua ``EVAL`` evaluates a request's
 buckets in order and stops at the first bucket that is over its limit, so a
 throttled caller never consumes later shared buckets (the per-client and
 global ones), which keeps one abusive network from exhausting the budget of
@@ -290,10 +291,38 @@ def is_local_issuer(issuer: str | None) -> bool:
     return host in _LOOPBACK_HOSTS or host.endswith(".localhost")
 
 
+class UpstashSettingsInvalid(ValueError):
+    """Only one of ``MCP_OAUTH_UPSTASH_REDIS_REST_URL`` / ``_TOKEN`` is set."""
+
+
+def _setting(settings, name: str) -> str:
+    value = getattr(settings, name, None)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def upstash_credentials(settings) -> tuple[str, str]:
+    """(url, token) of the Upstash database that holds the MCP OAuth state.
+
+    The dedicated ``MCP_OAUTH_UPSTASH_REDIS_REST_*`` pair when both are set;
+    the Hub's main ``UPSTASH_REDIS_REST_*`` pair when neither is. One of the
+    dedicated pair without the other raises ``UpstashSettingsInvalid``: it is
+    never silently completed from, or replaced by, the main database.
+    """
+    url = _setting(settings, "MCP_OAUTH_UPSTASH_REDIS_REST_URL")
+    token = _setting(settings, "MCP_OAUTH_UPSTASH_REDIS_REST_TOKEN")
+    if url or token:
+        if not (url and token):
+            raise UpstashSettingsInvalid("MCP_OAUTH_UPSTASH_REDIS_REST_URL and _TOKEN must be set together")
+        return url, token
+    return _setting(settings, "UPSTASH_REDIS_REST_URL"), _setting(settings, "UPSTASH_REDIS_REST_TOKEN")
+
+
 def build_store(settings) -> RateLimitStore | None:
     """Shared Upstash store, the local-only store, or ``None`` (fail closed)."""
-    url = (getattr(settings, "UPSTASH_REDIS_REST_URL", None) or "").strip()
-    token = (getattr(settings, "UPSTASH_REDIS_REST_TOKEN", None) or "").strip()
+    try:
+        url, token = upstash_credentials(settings)
+    except UpstashSettingsInvalid:
+        return None  # half-configured dedicated store: fail closed, even locally
     if url and token:
         return UpstashRateLimitStore(url=url, token=token)
     if is_local_issuer(getattr(settings, "MCP_OAUTH_ISSUER", None)):
@@ -528,6 +557,7 @@ __all__ = [
     "UNAVAILABLE_RETRY_AFTER_SECONDS",
     "UNKNOWN_CLIENT_LIMITS",
     "UpstashRateLimitStore",
+    "UpstashSettingsInvalid",
     "build_checks",
     "build_store",
     "client_bucket",
@@ -536,4 +566,5 @@ __all__ = [
     "failure_check",
     "failure_peek_check",
     "is_local_issuer",
+    "upstash_credentials",
 ]

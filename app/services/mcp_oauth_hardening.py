@@ -437,7 +437,8 @@ _CONFIG_FIELDS = (
     "MCP_OAUTH_REFRESH_FAMILY_MAX_SECONDS", "MCP_OAUTH_REFRESH_TOKENS_ENABLED", "MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED",
     "MCP_OAUTH_BEARER_PROVIDERS", "MCP_OAUTH_PROVIDER_SOURCE_CIDRS_JSON", "MCP_OAUTH_SINGLE_FAMILY_PROVIDERS",
     "MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON", "MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON", "TRUSTED_PROXY_CIDRS",
-    "MCP_OAUTH_CONSENT_REQUIRED",
+    "MCP_OAUTH_CONSENT_REQUIRED", "MCP_DAILY_QUOTA_TIMEZONE", "MCP_OAUTH_UPSTASH_REDIS_REST_URL",
+    "MCP_OAUTH_UPSTASH_REDIS_REST_TOKEN",
 )
 
 
@@ -531,6 +532,15 @@ def _hardening_problems(settings: Any) -> list[str]:
         problems.append("MCP_OAUTH_SINGLE_FAMILY_PROVIDERS")
     if isinstance(anomaly_limit(settings, None), _Invalid):
         problems.append("MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON")
+    from app.services import mcp_day
+    from app.services.mcp_oauth_rate_limit import UpstashSettingsInvalid, upstash_credentials
+
+    if not mcp_day.is_valid(settings):
+        problems.append("MCP_DAILY_QUOTA_TIMEZONE")
+    try:
+        upstash_credentials(settings)
+    except UpstashSettingsInvalid:
+        problems.append("MCP_OAUTH_UPSTASH_REDIS_REST_URL")
     access_ttl = _int_setting(settings, "MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS", 300)
     try:
         policy = parse_provider_token_policy(getattr(settings, "MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON", "") or "")
