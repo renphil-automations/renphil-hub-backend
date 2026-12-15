@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import unittest
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sqlalchemy import create_engine
@@ -80,10 +81,19 @@ class AnomalyNotificationTests(unittest.TestCase):
                                                           limit=5, now=LATE_EVENING + timedelta(hours=1))
         self.assertEqual((first, again, other_app, next_day), (3, 0, 3, 3))
 
-    def test_beirut_day_start(self):
-        self.assertEqual(notes.beirut_day_start(LATE_EVENING), datetime(2026, 12, 2, 22, 0, tzinfo=timezone.utc))
-        self.assertEqual(notes.beirut_day_start(LATE_EVENING + timedelta(hours=1)),
-                         datetime(2026, 12, 3, 22, 0, tzinfo=timezone.utc))
+    def test_the_day_follows_mcp_daily_quota_timezone(self):
+        # 21:30 UTC is 23:30 in Beirut but already the next day's 21:30 in London;
+        # with London the note an hour later is the same day, so none is sent.
+        london = SimpleNamespace(MCP_DAILY_QUOTA_TIMEZONE="Europe/London")
+        with patch("app.config.get_settings", return_value=london):
+            first = notes.notify_session_ended_for_anomaly(self.db, provider="claude", email="member.person@renphil.org",
+                                                           limit=5, now=LATE_EVENING)
+            later = notes.notify_session_ended_for_anomaly(self.db, provider="claude", email="member.person@renphil.org",
+                                                           limit=5, now=LATE_EVENING + timedelta(hours=1))
+            after_midnight = notes.notify_session_ended_for_anomaly(
+                self.db, provider="claude", email="member.person@renphil.org", limit=5,
+                now=datetime(2026, 12, 4, 0, 10, tzinfo=timezone.utc))
+        self.assertEqual((first, later, after_midnight), (3, 0, 3))
 
     def test_a_failure_is_logged_and_never_raised(self):
         with patch.object(self.db, "commit", side_effect=RuntimeError("db down")),                 self.assertLogs(notes.logger, level="WARNING") as logs:

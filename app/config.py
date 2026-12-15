@@ -184,7 +184,8 @@ class Settings(BaseSettings):
     # than the global ones. Invalid values make MCP OAuth fail closed.
     # "{}" (default): global.
     MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON: str = "{}"
-    # JSON {"<provider>": <max tool calls per user per UTC day>}, counted on
+    # JSON {"<provider>": <max tool calls per user per day>}, the day being
+    # MCP_DAILY_QUOTA_TIMEZONE's, counted on
     # the live ACL check (when a sid is forwarded) in the shared limiter
     # store. Exceeding it revokes that session's family and denies. "{}"
     # (default): off. This is the HIGH abuse trip-wire, not the everyday
@@ -192,6 +193,19 @@ class Settings(BaseSettings):
     # enforced at the MCP server, so set this well above it, e.g.
     # {"claude": 1000, "chatgpt": 1000, "gemini": 1000}.
     MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON: str = "{}"
+    # IANA time zone whose midnight starts the MCP day: the abuse trip-wire
+    # count, its once-a-day notifications and the "calls today" column of the
+    # Connected AI sessions panel. Set it to the MCP server's
+    # RENPHIL_MCP_DAILY_QUOTA_TIMEZONE so all of them share one day. An
+    # unknown name makes MCP OAuth fail closed (it never falls back to UTC).
+    MCP_DAILY_QUOTA_TIMEZONE: str = "Asia/Beirut"
+    # Dedicated Upstash Redis for the MCP OAuth state (endpoint rate limits,
+    # DPoP proof replay cache, abuse trip-wire counters). Set both to keep it
+    # apart from the Hub's main UPSTASH_REDIS_REST_* database; leave both
+    # empty to use the main one. Only one of the two set is a configuration
+    # error: MCP OAuth fails closed until both are set or both are empty.
+    MCP_OAUTH_UPSTASH_REDIS_REST_URL: str | None = None
+    MCP_OAUTH_UPSTASH_REDIS_REST_TOKEN: str | None = None
 
     @field_validator("MCP_OAUTH_BEARER_PROVIDERS")
     @classmethod

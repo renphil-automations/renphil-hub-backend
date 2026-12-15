@@ -50,7 +50,7 @@ This page maps those rules to this repository. The setting reference is the
 | `app/services/mcp_access_policy.py` | Admission (`admit_client`), readiness, tool switches, Bot Management MCP defaults |
 | `app/services/mcp_oauth_rate_limit.py` | OAuth rate limits and the trusted-proxy client address |
 | `app/services/mcp_oauth_keys.py` | Signing key validation and rotation |
-| `app/routers/agent_access.py` | Live permission endpoint for the Agent, live session check, abuse trip-wire (Asia/Beirut day) |
+| `app/routers/agent_access.py` | Live permission endpoint for the Agent, live session check, abuse trip-wire (per MCP day) |
 | `app/services/mcp_anomaly_notifications.py` | Bell notifications when the abuse trip-wire ends a session: the person and every Hub Admin, once per person, app and day |
 | `app/routers/bot_management.py` | Bot Management settings (versioned saves, edit lock), sessions list and revoke |
 | `scripts/sql/mcp_oauth_create.sql`, `mcp_telemetry_actor_kind.sql`, `mcp_oauth_session_fingerprint.sql` | Additive, idempotent database scripts, applied in that order before MCP OAuth is switched on |
@@ -67,6 +67,14 @@ Their code defaults are off, so set them explicitly:
 - `MCP_OAUTH_SINGLE_FAMILY_PROVIDERS` for each enabled provider.
 - `MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON`, for example 1000 per provider
   (well above the MCP server's 300-query daily limit).
+- `MCP_DAILY_QUOTA_TIMEZONE`, the same value as the MCP server's
+  `RENPHIL_MCP_DAILY_QUOTA_TIMEZONE` (default `Asia/Beirut`). It sets the day
+  of the trip-wire, its notifications and the sessions panel's "calls today".
+- `MCP_OAUTH_UPSTASH_REDIS_REST_URL` and `_TOKEN`: the dedicated Upstash
+  database for MCP OAuth state (rate limits, DPoP replay cache, trip-wire
+  counters). Both empty uses the main `UPSTASH_REDIS_REST_*`; only one set
+  makes MCP OAuth fail closed. The Bot Management edit lock stays on the main
+  database.
 - `TRUSTED_PROXY_CIDRS`: the load balancer subnet only. Empty means
   `X-Forwarded-For` is trusted from anyone (warning only).
 - `MCP_OAUTH_PROVIDER_SOURCE_CIDRS_JSON` and `MCP_OAUTH_BEARER_PROVIDERS` for

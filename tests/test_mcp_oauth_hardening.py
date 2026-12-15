@@ -518,6 +518,25 @@ class LiveSessionTests(unittest.TestCase):
         self.assertTrue(all(key.endswith(":" + beirut_today) for key in keys), keys)
         self.assertFalse(any(refresh_tests.USER_EMAIL in key for key in keys))
 
+    def test_anomaly_day_follows_mcp_daily_quota_timezone(self):
+        # 14 Dec follow-up: the trip-wire's day is a setting (e.g. Europe/London).
+        from zoneinfo import ZoneInfo
+
+        self.settings = self._settings(MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON=json.dumps({"claude": 3}),
+                                       MCP_DAILY_QUOTA_TIMEZONE="Pacific/Kiritimati")
+        self.assertEqual(self.call(sid=self._family()).status_code, 200)
+        keys = [key for keys, _ in self.redis.calls for key in keys]
+        today = datetime.now(timezone.utc).astimezone(ZoneInfo("Pacific/Kiritimati")).strftime("%Y%m%d")
+        self.assertTrue(keys and all(key.endswith(":" + today) for key in keys), keys)
+
+    def test_anomaly_with_an_invalid_day_timezone_fails_closed(self):
+        self.settings = self._settings(MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON=json.dumps({"claude": 3}),
+                                       MCP_DAILY_QUOTA_TIMEZONE="Mars/Olympus")
+        self.assertIn("MCP_DAILY_QUOTA_TIMEZONE", hardening.configuration_errors(self.settings))
+        response = self.call(sid=self._family())
+        self.assertNotEqual(response.status_code, 200)
+        self.assertEqual(self.redis.calls, [])
+
     def test_anomaly_store_outage_fails_closed(self):
         self.settings = self._settings(MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON=json.dumps({"claude": 3}))
         sid = self._family()
