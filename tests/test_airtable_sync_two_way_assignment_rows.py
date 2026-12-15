@@ -4,23 +4,28 @@
 rows", "`hub:` records"; D13, D18, D29; owner calls of 2026-11-24): Program
 Roles ROWS sent by a click.
 
-  - the writer: the two bridges + Designation, never the pair key; the
-    duplicate check by pair AND by bridge pair; text bridges only
+  - the writer: the three real fields (employee, program, Designation); the
+    duplicate check by pair
   - 2W-7's fix: a sent Designation is not pending once the two sides agree;
     the Hub-only kinds remember Airtable's role, not its Designation text
   - `assignment_hub_added`: every rule of the scan, one item per pair, its
-    two answers, the create, pending by copy row id, adopted and confirmed
+    two answers, the create, linked at the click by the id it returns
   - Accept Hub on `assignment_removed` ("put it back") and the moved
-    assignment (`assignment_hub_moved`), later classes
+    assignment (`assignment_hub_moved`: a create, then a delete), later
+    classes
+  - what a create leaves when it is NOT linked: the `simulated` and
+    `unknown` markers (sent_markers.py), the Record ID safety rule, and a
+    create whose answer never came (written after the rollback, never sent
+    again by itself)
 
-Reuses 2W-7's fixture: the sink writes the SAME rows the fake reader serves.
-`automation(row_id)` plays the colleague's automation (fills the pair key from
-the bridges and clears them). Airtable is never called.
+Reuses 2W-7's fixture: the real sink over an in-memory middleware serving the
+SAME rows the fake reader serves. Airtable is never called.
+
+Since the middleware (phase C-2): no bridge fields, no copy to wait for, no
+"pending by copy row id" and no adoption on a later run.
 """
 
 from __future__ import annotations
-
-import re
 
 # First: phase 6 sets the test environment before importing the app.
 from tests import test_airtable_sync_phase6 as phase6  # isort: skip
@@ -31,90 +36,89 @@ from tests.test_airtable_sync_two_way_assignments import (  # noqa: E402
     CONFLICT,
     P1,
     P2,
+    DESIGNATION,
     REMOVED,
-    ROLES_SCHEMA,
+    REMOVED_OPTIONS,
+    ROLES,
     AssignmentFixture,
-    RolesSink,
     key,
+    rowid,
 )
-from tests.test_airtable_sync_two_way_hr import R, http_error  # noqa: E402
+from tests.test_airtable_sync_two_way_hr import R  # noqa: E402
 
 from app.db_v2.models.airtable_sync import AirtableDesignationMappingV2, AirtableSyncItemV2, AirtableSyncLogV2, AirtableSyncRecordV2  # noqa: E402
 from app.db_v2.models.role_assignment import RoleAssignmentV2  # noqa: E402
 from app.db_v2.models.scope import ScopeV2  # noqa: E402
 from app.services import rbac_assignment_service  # noqa: E402
-from app.services.airtable_sync import airtable_writer as w, two_way  # noqa: E402
-from app.services.airtable_sync.airtable_writer import AirtableWriter, FieldInfo, Locator, build_write_config  # noqa: E402
+import requests  # noqa: E402
+
+from app.services.airtable_sync import airtable_writer as w, middleware_sink, sent_markers, two_way  # noqa: E402
+from app.services.airtable_sync.airtable_writer import AirtableWriter  # noqa: E402
 from app.services.airtable_sync.settings_service import AirtableSyncError  # noqa: E402
 
 ADDED = "assignment_hub_added"
-EMP_BRIDGE = "Bridge Field to Original Employee Record ID"
-PROG_BRIDGE = "Bridge Field to Original Program Record ID"
-PAIR_FIELDS = ("Employee Record ID", "Original Program Record ID")
+EMPLOYEE = w.field_name(ROLES, "employee_record_id")  # the middleware's field names
+PROGRAM = w.field_name(ROLES, "program_record_id")
+PAIR_FIELDS = ("Employee Record ID", "Original Program Record ID")  # the fixture tables' (direct) names
 PALIAS = "recPROGALIAS00001"
 P3 = "recPROGTHIRDPRG01"
-_BRIDGE_PAIR = re.compile(
-    r"^AND\(TRIM\(\{(?P<f1>[^}]+)\} & ''\) = '(?P<v1>[^']*)', TRIM\(\{(?P<f2>[^}]+)\} & ''\) = '(?P<v2>[^']*)'\)$"
+OTHER_ID = "recSOMEOTHERID001"
+
+REMOVED_BRIDGE = "C-2 removed: the bridge fields (the three real fields are written directly)"
+REMOVED_ADOPT = (
+    "C-2 removed: pending by copy row id and adoption by row id on a later run "
+    "(a created row is linked at the click, by the id the create returns)"
 )
+# The rule these pinned is NOT gone: only its matching by the copy row id is.
+REMOVED_ADOPT_BY_ROW_ID = (
+    "C-2 removed: adoption by the copy row id. The rule stays, by the pair: the row of a create whose outcome is unknown "
+    "(or that could not be linked) is adopted for the assignment it was sent for, and nothing is ever inserted"
+)
+REMOVED_MOVE_UPDATE = (
+    "C-2 removed: MOVE_BY_UPDATE and the in-transit move (a move is a create and then a delete: "
+    "the middleware can't change a row's program)"
+)
+REMOVED_ROW_NOT_SEEN = "C-2 removed: row_not_seen (no row id is remembered for a sent row)"
+REMOVED_SETTINGS = "C-2 removed: the bridge and move settings"
+REMOVED_COPY = "C-2 removed: writing to a synced copy that can lag behind the real table"
 
 
-class RowsSink(RolesSink):
-    """RolesSink plus creates, the bridge-pair formula and the two bridges."""
-
-    def __init__(self, tables: dict):
-        super().__init__(tables)
-        self.bridge_type = "singleLineText"
-        self.created = 0
-
-    def find(self, table, formula):
-        m = _BRIDGE_PAIR.match(formula)
-        if m is None:
-            return super().find(table, formula)
-        self.calls.append(("find", table.table_id, formula))
-        hits = [
-            r for r in self._rows(table)
-            if (r["fields"].get(m["f1"]) or "").strip() == m["v1"] and (r["fields"].get(m["f2"]) or "").strip() == m["v2"]
-        ]
-        return [{"id": r["id"], "fields": dict(r["fields"])} for r in hits]
-
-    def create(self, table, fields):
-        self.calls.append(("create", table.table_id, dict(fields)))
-        if "create" in self.fail:
-            raise self.fail["create"]
-        self.created += 1
-        row = {"id": f"recNEW{self.created}", "fields": dict(fields)}
-        self._rows(table).append(row)
-        return {"id": row["id"], "fields": dict(fields)}
-
-    def field_schema(self, table):
-        schema = super().field_schema(table)
-        if table.table_id == T_ROLES:
-            schema = {**schema, **{n: FieldInfo(n, self.bridge_type) for n in (EMP_BRIDGE, PROG_BRIDGE)}}
-        return schema
+def cells(n: int, program: str, designation: str) -> dict:
+    """What a create POSTs for a pair."""
+    return {EMPLOYEE: [R(n)], PROGRAM: [program], DESIGNATION: designation}
 
 
 class RowsFixture(AssignmentFixture):
-    def setUp(self) -> None:
-        super().setUp()
-        self.sink = RowsSink(self.tables)  # AssignmentFixture's factory reads self.sink
-
     def row(self, row_id: str) -> dict:
-        return next(r for r in self.tables[T_ROLES]["records"] if r["id"] == row_id)["fields"]
+        ids = (row_id, rowid(row_id))
+        return next(r for r in self.tables[T_ROLES]["records"] if r["id"] in ids)["fields"]
 
     def drop_row(self, row_id: str) -> None:
+        ids = (row_id, rowid(row_id))
         rows = self.tables[T_ROLES]["records"]
-        rows[:] = [r for r in rows if r["id"] != row_id]
+        rows[:] = [r for r in rows if r["id"] not in ids]
 
-    def automation(self, row_id: str, *, program: str | None = None) -> None:
-        """The colleague's automation: the links (so the pair key) follow the
-        bridges, which are cleared."""
-        f = self.row(row_id)
-        for bridge, name in ((EMP_BRIDGE, PAIR_FIELDS[0]), (PROG_BRIDGE, PAIR_FIELDS[1])):
-            value = f.pop(bridge, None)
-            if value:
-                f[name] = value
-        if program is not None:
-            f[PAIR_FIELDS[1]] = program
+    def add_row(self, n: int, employee: str, program: str, designation: str) -> str:
+        """A row made in Airtable (phase 6's `role_row`, with a valid id)."""
+        row = phase6.role_row(n, employee, program, designation)
+        row["id"] = rowid(row["id"])
+        self.tables[T_ROLES]["records"].append(row)
+        return row["id"]
+
+    def creates(self) -> list[tuple]:
+        return [c for c in self.sink.calls if c[0] == "POST"]
+
+    def marker(self, assignment_id: int) -> dict | None:
+        rec = self.hub_rec(assignment_id)
+        return sent_markers.marker_of(rec.hub_sent) if rec is not None else None
+
+    def log_rows(self, item_id: int, action: str) -> list[AirtableSyncLogV2]:
+        self.db.expire_all()
+        return self.db.query(AirtableSyncLogV2).filter_by(resolution_item_id=item_id, action=action).all()
+
+    def resolution_data(self, item_id: int) -> dict:
+        self.db.expire_all()
+        return self.db.get(AirtableSyncItemV2, item_id).resolution_data
 
     def hub_rec(self, assignment_id: int) -> AirtableSyncRecordV2 | None:
         self.db.expire_all()
@@ -123,10 +127,6 @@ class RowsFixture(AssignmentFixture):
             .filter_by(entity="assignment_hub", airtable_record_id=f"hub:{assignment_id}")
             .one_or_none()
         )
-
-    def sent_row(self, assignment_id: int) -> dict | None:
-        rec = self.hub_rec(assignment_id)
-        return (rec.hub_sent or {}).get("row") if rec is not None else None
 
     def assignment(self, assignment_id: int) -> RoleAssignmentV2 | None:
         self.db.expire_all()
@@ -169,24 +169,26 @@ class RowsFixture(AssignmentFixture):
 
 
 class WriterTests(RowsFixture):
-    def writer(self, live: bool = True, **settings) -> AirtableWriter:
-        s = phase6.SimpleNamespace(**phase6.SETTINGS, AIRTABLE_SYNC_WRITE_PROGRAM_ROLES=live, **settings)
-        return AirtableWriter(build_write_config(s), self.sink)
+    def writer(self, live: bool = True) -> AirtableWriter:
+        self.switch(live)
+        return two_way.make_writer(self.settings)
 
     def code(self, fn) -> str:
         with self.assertRaises(AirtableSyncError) as ctx:
             fn()
         return ctx.exception.code
 
+    @phase6.unittest.skip(REMOVED_BRIDGE)
     def test_a_create_writes_the_two_bridges_and_the_designation_never_the_pair_key(self) -> None:
+        pass  # survives as test_a_create_posts_the_three_real_fields
+
+    def test_a_create_posts_the_three_real_fields(self) -> None:
         result = self.writer().create_program_role(R(1), "recPROGNEWPROGR01", "Member")
         self.assertEqual(result.status, "written")
-        self.assertEqual(
-            self.sink.writes(),
-            [("create", T_ROLES, {"Designation": "Member", EMP_BRIDGE: R(1), PROG_BRIDGE: "recPROGNEWPROGR01"})],
-        )
-        for name in PAIR_FIELDS:
-            self.assertNotIn(name, result.sent)
+        self.assertEqual(self.sink.writes(), [("POST", ROLES, [cells(1, "recPROGNEWPROGR01", "Member")])])
+        self.assertEqual(result.row_id, self.tables[T_ROLES]["records"][-1]["id"])
+        # What the next run reads: the pair, by the table's own fields.
+        self.assertEqual(self.air(1, "recPROGNEWPROGR01")["Designation"], "Member")
 
     def test_simulated_with_the_switch_off(self) -> None:
         result = self.writer(live=False).create_program_role(R(1), "recPROGNEWPROGR01", "Member")
@@ -196,51 +198,49 @@ class WriterTests(RowsFixture):
         self.assertEqual(self.code(lambda: self.writer().create_program_role(R(1), P1, "Member")), w.AIRTABLE_RECORD_EXISTS)
         self.assertEqual(self.sink.writes(), [])
 
+    @phase6.unittest.skip(REMOVED_BRIDGE)
     def test_a_row_whose_bridges_hold_the_pair_refuses_it(self) -> None:
+        pass  # survives as test_a_second_create_of_the_pair_is_refused
+
+    def test_a_second_create_of_the_pair_is_refused(self) -> None:
         writer = self.writer()
         writer.create_program_role(R(1), P3, "Member")
         self.sink.calls.clear()
         self.assertEqual(self.code(lambda: writer.create_program_role(R(1), P3, "Member")), w.AIRTABLE_RECORD_EXISTS)
         self.assertEqual(self.sink.writes(), [])
 
-    def test_ids_and_bridge_types_are_checked(self) -> None:
+    def test_the_pair_is_found_whether_ids_come_as_text_or_as_lists(self) -> None:
+        writer = self.writer()
+        for as_lists in (True, False):
+            with self.subTest(ids_as_lists=as_lists):
+                self.sink.ids_as_lists = as_lists
+                self.assertEqual(writer.locate_pair(R(1), P1).row_id, self.row_id(1))
+                self.assertEqual(writer.find_pair(R(1), P3), [])
+                self.assertEqual(self.code(lambda: writer.create_program_role(R(1), P1, "Member")), w.AIRTABLE_RECORD_EXISTS)
+        self.assertEqual(self.sink.writes(), [])
+
+    def test_ids_are_checked_before_any_call(self) -> None:
+        # (Rewritten for C-2: was "ids and bridge types are checked".)
         self.assertEqual(self.code(lambda: self.writer().create_program_role("nope", P3, "Member")), w.INVALID_VALUE)
         self.assertEqual(self.code(lambda: self.writer().create_program_role(R(1), "nope", "Member")), w.INVALID_VALUE)
+        self.assertEqual(self.code(lambda: self.writer().create_program_role(R(1), P3, " ")), w.INVALID_VALUE)
         self.assertEqual(self.sink.calls, [])
-        for kind in ("multipleRecordLinks", "formula", "email"):
-            self.sink.bridge_type = kind
-            self.assertEqual(self.code(lambda: self.writer().create_program_role(R(1), P3, "Member")), w.FIELD_NOT_WRITABLE)
-        self.assertEqual(self.sink.writes(), [])
 
+    @phase6.unittest.skip(REMOVED_BRIDGE)
+    def test_ids_and_bridge_types_are_checked(self) -> None:
+        pass  # survives as test_ids_are_checked_before_any_call
+
+    @phase6.unittest.skip(REMOVED_OPTIONS)
     def test_a_designation_not_among_the_choices_is_invalid_option(self) -> None:
-        self.assertEqual(self.code(lambda: self.writer().create_program_role(R(1), P3, "Chief")), w.INVALID_OPTION)
-        self.assertEqual(self.sink.writes(), [])
+        pass  # gone (the middleware answers 422: invalid_value, see AddedClickTests)
 
+    @phase6.unittest.skip(REMOVED_SETTINGS)
     def test_settings(self) -> None:
-        config = self.writer().config
-        self.assertEqual(config.program_roles.field_name("employee_bridge"), EMP_BRIDGE)
-        self.assertEqual(config.program_roles.field_name("program_bridge"), PROG_BRIDGE)
-        self.assertTrue(config.move_by_update)
-        config = self.writer(
-            AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_EMPLOYEE_BRIDGE_FIELD="E", AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_PROGRAM_BRIDGE_FIELD="P",
-            AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_MOVE_BY_UPDATE=False,
-        ).config
-        self.assertEqual((config.program_roles.field_name("employee_bridge"), config.program_roles.field_name("program_bridge")), ("E", "P"))
-        self.assertFalse(config.move_by_update)
-        self.assertEqual(
-            Locator.bridge_pair(R(1), P1).formula(config.program_roles),
-            f"AND(TRIM({{E}} & '') = '{R(1)}', TRIM({{P}} & '') = '{P1}')",
-        )
-        with self.assertRaises(AirtableSyncError):
-            Locator.bridge_pair("x' , ''", P1)
+        pass  # gone
 
+    @phase6.unittest.skip(REMOVED_SETTINGS)
     def test_the_config_defaults(self) -> None:
-        from app.config import Settings
-
-        fields = Settings.model_fields
-        self.assertEqual(fields["AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_EMPLOYEE_BRIDGE_FIELD"].default, EMP_BRIDGE)
-        self.assertEqual(fields["AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_PROGRAM_BRIDGE_FIELD"].default, PROG_BRIDGE)
-        self.assertIs(fields["AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_MOVE_BY_UPDATE"].default, True)
+        pass  # gone
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -443,11 +443,11 @@ class ScanTests(RowsFixture):
         item = self.item(ADDED, key(3, PALIAS))
         self.switch()
         self.answer_ok(item.id)
-        self.assertEqual(self.sink.writes()[0][2][PROG_BRIDGE], PALIAS)
-        row_id = self.sent_row(aid)["row_id"]
-        self.automation(row_id)
+        self.assertEqual(self.sink.writes()[0][2][0][PROGRAM], [PALIAS])
+        self.assertEqual(self.assignment(aid).source, "airtable_sync")  # linked at the click
         self.sync()
         self.assertEqual(self.assignment(aid).source, "airtable_sync")
+        self.assertEqual(self.items(rid=key(3, PALIAS)), [])
 
     def test_two_hand_made_roles_on_one_program_are_one_item(self) -> None:
         self.ready()
@@ -500,28 +500,97 @@ class ScanTests(RowsFixture):
 
 
 class AddedClickTests(RowsFixture):
+    @phase6.unittest.skip(REMOVED_ADOPT)
     def test_written_creates_the_row_and_the_assignment_stays_manual(self) -> None:
+        pass  # survives as test_written_creates_the_row_and_links_the_assignment_by_the_returned_id
+
+    def test_written_creates_the_row_and_links_the_assignment_by_the_returned_id(self) -> None:
         item, aid = self.added()
         self.switch()
         out = self.answer_ok(item.id)
-        self.assertEqual(
-            self.sink.writes(), [("create", T_ROLES, {"Designation": "Program Lead", EMP_BRIDGE: R(3), PROG_BRIDGE: P2})]
-        )
+        self.assertEqual(self.sink.writes(), [("POST", ROLES, [cells(3, P2, "Program Lead")])])
+        row_id = self.air_rows(3, P2)[0]["id"]
         part = out["outcome"]["airtable"]
-        self.assertEqual((part["write"], part["op"], part["created"], part["row_id"], part["sent"]), ("written", "create", True, "recNEW1", "Program Lead"))
-        entry = self.sent_row(aid)
-        self.assertEqual((entry["key"], entry["row_id"], entry["simulated"], entry["designation"]), (key(3, P2), "recNEW1", False, "Program Lead"))
-        self.assertEqual(self.assignment(aid).source, "manual")  # Rule 1
-        self.assertIsNone(self.pair_rec(3, P2))
+        self.assertEqual(
+            (part["write"], part["op"], part["created"], part["row_id"], part["sent"]),
+            ("written", "create", True, row_id, "Program Lead"),
+        )
+        # Linked in the click's own commit: no marker, no `hub:` record.
+        self.assertIsNone(self.hub_rec(aid))
+        self.assertEqual(self.assignment(aid).source, "airtable_sync")
+        rec = self.pair_rec(3, P2)
+        self.assertEqual((rec.hub_id, rec.managed_assignment_id, rec.hub_sent), (self.user_id(3), aid, None))
+        self.assertEqual(rec.base, {"role_id": self.lead_role, "scope_id": self.scope_of(P2), "designation": "Program Lead"})
+        self.assertEqual(rec.latest_airtable[sent_markers.ROW_IDS], [row_id])
         self.assertEqual(self.click_logs(item.id), ["airtable_written"])
+        self.assertEqual([r.old_value for r in self.log_rows(item.id, "assignment_adopted")], ["manual"])
+        self.assertEqual(self.resolution_data(item.id)["linked"], True)
+
+    def test_a_pair_that_is_agreed_with_something_else_is_refused_before_any_call(self) -> None:
+        # The pair's record has a base and (a) manages ANOTHER assignment,
+        # or (b) is another person's: a run sorts it out, the click sends
+        # nothing.
+        item, aid = self.added()
+        self.switch()
+        cy = self.user_id(3)
+        other = self.rec(1).managed_assignment_id
+        self.assertNotIn(other, (None, aid))
+        taken = AirtableSyncRecordV2(
+            entity="program_role", airtable_record_id=key(3, P2), hub_id=cy,
+            base={"role_id": self.lead_role, "scope_id": self.scope_of(P2), "designation": "Program Lead"},
+        )
+        self.db.add(taken)
+        for hub_id, managed in ((cy, other), (self.user_id(1), None)):
+            taken = self.pair_rec(3, P2) or taken
+            taken.hub_id, taken.managed_assignment_id = hub_id, managed
+            self.db.commit()
+            detail = self.refused(item.id, "item_stale")
+            self.assertEqual(detail["side"], "hub")
+            self.assertEqual(self.sink.calls, [])  # not even a read
+            self.assertEqual(self.assignment(aid).source, "manual")
+            self.assertEqual(self.db.get(AirtableSyncItemV2, item.id).status, "open")
+            self.assertIsNone(self.hub_rec(aid))
+            rec = self.pair_rec(3, P2)
+            self.assertEqual((rec.hub_id, rec.managed_assignment_id), (hub_id, managed))
+
+    def test_linked_at_the_click_and_the_next_runs_are_quiet(self) -> None:
+        aid, _row_id = self.sent()
+        for mode in ("two_way", "one_way", "two_way"):
+            self.set_mode(mode)
+            run = self.sync()
+            self.assertNotIn("airtable_writes_pending", self.pr(run))
+            self.assertEqual(self.items(rid=key(3, P2)), [])
+            self.assertEqual(self.roles_of(3, P2), [(self.lead_role, "airtable_sync")])
+            self.assertEqual(self.rec(3, P2).managed_assignment_id, aid)
+        self.assertEqual(len(self.sink.writes()), 1)  # runs sent nothing
+
+    def test_a_role_changed_after_the_create_is_asked_about(self) -> None:
+        # An ordinary synced pair from the click on.
+        aid, _row_id = self.sent()
+        rbac_assignment_service.update_assignment(self.db, aid, role_id=self.advisor_role, scope_id=None)
+        self.db.commit()
+        self.sync()
+        self.assertEqual(self.roles_of(3, P2), [(self.advisor_role, "airtable_sync")])
+        self.assertEqual(self.rec(3, P2).base["role_id"], self.lead_role)
+        self.item(CHANGED, key(3, P2))
 
     def test_simulated_with_the_switch_off(self) -> None:
         item, aid = self.added()
         out = self.answer_ok(item.id)
         self.assertEqual(self.sink.writes(), [])
         self.assertEqual(out["outcome"]["airtable"]["write"], "simulated")
-        entry = self.sent_row(aid)
-        self.assertEqual((entry["simulated"], entry["row_id"]), (True, None))
+        entry = self.marker(aid)
+        self.assertEqual(
+            (entry["outcome"], entry["kind"], entry["key"], entry["designation"], entry["assignment_id"], entry["table"]),
+            ("simulated", "added", key(3, P2), "Program Lead", aid, ROLES),
+        )
+        self.assertEqual((entry["employee_record_id"], entry["program_record_id"], entry["user_id"]), (R(3), P2, self.user_id(3)))
+        self.assertEqual((entry["role_id"], entry["scope_id"]), (self.lead_role, self.scope_of(P2)))
+        self.assertEqual(entry["sent"], cells(3, P2, "Program Lead"))
+        self.assertNotIn("row_id", entry)
+        self.assertNotIn("cause", entry)
+        self.assertEqual(self.assignment(aid).source, "manual")
+        self.assertIsNone(self.pair_rec(3, P2))
         self.assertEqual(self.click_logs(item.id), ["airtable_write_simulated"])
 
     def test_another_roles_designation_is_refused_before_any_call(self) -> None:
@@ -530,9 +599,9 @@ class AddedClickTests(RowsFixture):
         self.switch()
         self.refused(item.id, "invalid_data", {"designation": "Senior Advisor"})
         self.refused(item.id, "invalid_data", {"designation": "Member"})
-        self.assertEqual(self.sink.calls, [])
+        self.assertEqual(self.sink.writes(), [])
         self.answer_ok(item.id)  # no pick needed
-        self.assertEqual(self.sink.writes()[0][2]["Designation"], "Advisor")
+        self.assertEqual(self.sink.writes()[0][2][0][DESIGNATION], "Advisor")
 
     def test_two_assignments_need_a_pick_before_any_call(self) -> None:
         self.ready()
@@ -546,12 +615,11 @@ class AddedClickTests(RowsFixture):
         self.refused(item.id, "invalid_data", {"assignment_id": 99999})
         self.assertEqual(self.sink.calls, [])
         self.answer_ok(item.id, data={"assignment_id": b})  # its one Designation needs no pick
-        self.assertEqual(self.sink.writes()[0][2]["Designation"], "Advisor")
-        # The other role of the pair is not listed while it is pending.
+        self.assertEqual(self.sink.writes()[0][2][0][DESIGNATION], "Advisor")
+        self.assertEqual((self.assignment(a).source, self.assignment(b).source), ("manual", "airtable_sync"))
+        # The other role of the pair is not listed: Airtable has the pair now.
         self.sync()
         self.assertEqual(self.items(ADDED), [])
-        self.automation("recNEW1")
-        self.sync()
         self.assertEqual((self.assignment(a).source, self.assignment(b).source), ("manual", "airtable_sync"))
 
     def test_a_hub_change_since_the_run_is_stale(self) -> None:
@@ -582,29 +650,48 @@ class AddedClickTests(RowsFixture):
         self.db.query(AirtableDesignationMappingV2).filter_by(designation="Program Lead").delete()
         self.db.commit()
         self.refused(item.id, "no_designation_mapped")
-        self.assertEqual(self.sink.calls, [])
+        self.assertEqual(self.sink.writes(), [])
 
     def test_a_row_made_in_airtable_meanwhile_refuses_it(self) -> None:
         item, aid = self.added()
         self.switch()
-        self.tables[T_ROLES]["records"].append(phase6.role_row(90, R(3), P2, "Member"))
-        self.refused(item.id, w.AIRTABLE_RECORD_EXISTS)
-        self.row("recAPIr90").clear()
-        self.row("recAPIr90").update({EMP_BRIDGE: R(3), PROG_BRIDGE: P2})  # in transit
+        self.add_row(90, R(3), P2, "Member")
         self.refused(item.id, w.AIRTABLE_RECORD_EXISTS)
         self.assertEqual((self.sink.writes(), self.hub_rec(aid)), ([], None))
+        self.assertEqual(self.assignment(aid).source, "manual")
 
     def test_a_failed_create_commits_nothing(self) -> None:
         item, aid = self.added()
         self.switch()
-        self.sink.fail["create"] = http_error(422, "INVALID")
-        self.refused(item.id, "airtable_write_failed")
+        self.sink.fail["POST"] = 422
+        self.refused(item.id, "invalid_value")
         self.db.expire_all()
         self.assertEqual(self.db.get(AirtableSyncItemV2, item.id).status, "open")
-        self.assertIsNone(self.hub_rec(aid))
+        self.assertIsNone(self.hub_rec(aid))  # the middleware answered: no marker
         self.assertEqual(self.db.query(AirtableSyncLogV2).filter_by(resolution_item_id=item.id).count(), 0)
 
+    def test_the_row_is_linked_after_the_create(self) -> None:
+        item, aid = self.added()
+        self.switch()
+        seen: list = []
+
+        def before_the_write() -> None:
+            db = self.Session()
+            try:
+                seen.append(db.get(RoleAssignmentV2, aid).source)
+            finally:
+                db.close()
+
+        self.sink.on_write = before_the_write
+        self.answer_ok(item.id)
+        self.assertEqual(seen, ["manual"])
+        self.assertEqual(self.assignment(aid).source, "airtable_sync")
+
+    @phase6.unittest.skip(REMOVED_ADOPT)
     def test_a_pending_create_of_the_pair_is_stale(self) -> None:
+        pass  # survives as test_a_second_click_after_the_create_is_stale and SimulatedRowTests
+
+    def test_a_second_click_after_the_create_is_stale(self) -> None:
         item, aid = self.added()
         self.switch()
         self.answer_ok(item.id)
@@ -616,130 +703,213 @@ class AddedClickTests(RowsFixture):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Pending by copy row id, then adopted (§5.7.5, §5.19)
+# A create that is NOT linked: the markers (sent_markers.py)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class SimulatedRowTests(RowsFixture):
+    def test_a_second_simulated_click_is_stale(self) -> None:
+        item, aid = self.added()
+        self.answer_ok(item.id)  # switch off: simulated
+        again = self.db.get(AirtableSyncItemV2, item.id)
+        again.status, again.resolution = "open", None
+        self.db.commit()
+        detail = self.refused(item.id, "item_stale")
+        self.assertEqual(detail["reason"], "already_sent")
+        self.assertEqual(self.sink.writes(), [])
+
+    def test_a_simulated_one_is_sent_once_the_switch_is_on(self) -> None:
+        # D23: it was never sent, so the click may send it now.
+        item, aid = self.added()
+        self.answer_ok(item.id)
+        again = self.db.get(AirtableSyncItemV2, item.id)
+        again.status, again.resolution = "open", None
+        self.db.commit()
+        self.switch()
+        self.answer_ok(item.id)
+        self.assertEqual(len(self.creates()), 1)
+        self.assertIsNone(self.hub_rec(aid))  # linked: the marker went with its record
+        self.assertEqual(self.assignment(aid).source, "airtable_sync")
+
+
+class NotLinkedRowTests(RowsFixture):
+    """The Record ID safety rule: a created row is linked by its id only
+    when one read shows it with a "Record ID" that is empty or that very
+    id. Otherwise the row exists but is NOT linked: an `unknown` marker
+    (cause `not_linked`), and a later run links it by its pair."""
+
+    def assert_not_linked(self, item: AirtableSyncItemV2, aid: int) -> None:
+        self.assertEqual(len(self.creates()), 1)
+        self.assertEqual(self.assignment(aid).source, "manual")
+        self.assertIsNone(self.pair_rec(3, P2))
+        entry = self.marker(aid)
+        self.assertEqual(
+            (entry["outcome"], entry["cause"], entry["kind"], entry["key"]),
+            ("unknown", sent_markers.CAUSE_NOT_LINKED, "added", key(3, P2)),
+        )
+        self.assertNotIn("row_id", entry)
+        self.assertEqual(self.resolution_data(item.id)["linked"], False)
+        self.assertEqual(self.log_rows(item.id, "assignment_adopted"), [])
+
+    def test_a_record_id_that_differs_from_the_row_id_is_not_linked(self) -> None:
+        item, aid = self.added()
+        self.switch()
+        self.sink.created_record_id = OTHER_ID
+        self.answer_ok(item.id)
+        self.assert_not_linked(item, aid)
+
+    def test_a_created_row_the_read_does_not_show_is_not_linked(self) -> None:
+        item, aid = self.added()
+        self.switch()
+        self.sink.hide_created = True
+        self.answer_ok(item.id)
+        self.assert_not_linked(item, aid)
+
+    def test_a_read_back_that_fails_is_not_linked(self) -> None:
+        item, aid = self.added()
+        self.switch()
+        self.sink.fail_at[("GET", 1)] = 500  # GET 0: the pair check; GET 1: the read back
+        self.answer_ok(item.id)
+        self.assert_not_linked(item, aid)
+
+    def test_a_record_id_answered_as_text_links_too(self) -> None:
+        item, aid = self.added()
+        self.switch()
+        self.sink.ids_as_lists = False
+        self.answer_ok(item.id)
+        self.assertEqual(self.assignment(aid).source, "airtable_sync")
+        self.assertIsNone(self.hub_rec(aid))
+
+    def test_a_not_linked_row_is_never_sent_again_by_a_click(self) -> None:
+        item, aid = self.added()
+        self.switch()
+        self.sink.created_record_id = OTHER_ID
+        self.answer_ok(item.id)
+        again = self.db.get(AirtableSyncItemV2, item.id)
+        again.status, again.resolution = "open", None
+        self.db.commit()
+        self.assertEqual(self.refused(item.id, "item_stale")["reason"], "already_sent")
+        self.assertEqual(len(self.creates()), 1)
+
+
+class OutcomeUnknownRowTests(RowsFixture):
+    """The POST's answer never arrived: the row may exist. The click fails
+    and is rolled back; the marker and its log row are written afterwards,
+    in their own commit, and the pair is never sent again by itself."""
+
+    def unknown(self, failure=None) -> tuple[AirtableSyncItemV2, int, dict]:
+        item, aid = self.added()
+        self.switch()
+        self.sink.fail["POST"] = failure if failure is not None else requests.Timeout("no answer")
+        detail = self.refused(item.id, middleware_sink.OUTCOME_UNKNOWN)
+        self.sink.fail.clear()
+        return item, aid, detail
+
+    def test_the_marker_is_written_after_the_rollback(self) -> None:
+        item, aid, _detail = self.unknown()
+        self.assertEqual(len(self.creates()), 1)  # a POST is never retried
+        # The click itself left nothing: the item is open, nothing linked.
+        self.db.expire_all()
+        fresh = self.db.get(AirtableSyncItemV2, item.id)
+        self.assertEqual((fresh.status, fresh.resolution), ("open", None))
+        self.assertEqual(self.assignment(aid).source, "manual")
+        self.assertIsNone(self.pair_rec(3, P2))
+        # ... but the marker and its log row are there.
+        entry = self.marker(aid)
+        self.assertEqual(
+            (entry["outcome"], entry["cause"], entry["kind"], entry["key"], entry["designation"], entry["assignment_id"], entry["item_id"]),
+            ("unknown", "timeout", "added", key(3, P2), "Program Lead", aid, item.id),
+        )
+        self.assertEqual(entry["sent"], cells(3, P2, "Program Lead"))
+        self.assertNotIn("row_id", entry)
+        self.assertEqual(self.click_logs(item.id), [sent_markers.ACTION_OUTCOME_UNKNOWN])
+        self.assertEqual(sent_markers.ACTION_OUTCOME_UNKNOWN, "airtable_write_outcome_unknown")
+
+    def test_a_second_click_never_sends_it_again(self) -> None:
+        item, aid, _detail = self.unknown()
+        detail = self.refused(item.id, "item_stale")
+        self.assertEqual((detail["side"], detail["reason"]), ("hub", "already_sent"))
+        self.assertEqual(len(self.creates()), 1)
+        self.assertEqual(self.marker(aid)["outcome"], "unknown")
+
+    def test_a_run_never_sends_it_again(self) -> None:
+        _item, aid, _detail = self.unknown()
+        for _ in range(2):
+            self.sync()
+        self.assertEqual(len(self.creates()), 1)
+        self.assertEqual(self.assignment(aid).source, "manual")
+
+    def test_an_odd_status_is_unknown_too(self) -> None:
+        _item, aid, detail = self.unknown(500)
+        self.assertEqual((detail["cause"], detail["status"]), ("status", 500))
+        self.assertEqual(self.marker(aid)["cause"], "status")
+
+    def test_an_old_entry_without_an_outcome_is_ignored(self) -> None:
+        # Data of the bridge design (a copy row id, a `simulated` flag): new
+        # code does not read it, so the click goes ahead.
+        item, aid = self.added()
+        rec = two_way.hub_record(self.db, "assignment_hub", aid, create=True)
+        rec.hub_sent = {"row": {"key": key(3, P2), "assignment_id": aid, "row_id": "recOLDCOPYROW0001", "simulated": False}}
+        self.db.commit()
+        self.assertEqual(two_way.sent_row_markers(self.db), [])
+        self.switch()
+        self.answer_ok(item.id)
+        self.assertEqual(self.assignment(aid).source, "airtable_sync")
+        self.assertIsNone(self.hub_rec(aid))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# After the create: the runs that follow
 # ─────────────────────────────────────────────────────────────────────────────
 
 
 class PendingRowTests(RowsFixture):
+    @phase6.unittest.skip(REMOVED_ADOPT)
     def test_pending_then_adopted_and_confirmed(self) -> None:
-        aid, row_id = self.sent()
-        for _ in range(2):
-            run = self.sync()
-            self.assertEqual(self.pr(run)["airtable_writes_pending"], 1)
-            self.assertNotIn("skipped", self.pr(run))
-            self.assertEqual(self.logs(run, "skipped_no_record_id"), [])
-            self.assertEqual(len(self.logs(run, "airtable_write_pending", key(3, P2))), 1)
-            self.assertEqual(self.items(ADDED), [])
-        self.automation(row_id)
-        run = self.sync()
-        self.assertEqual(self.pr(run)["airtable_writes_confirmed"], 1)
-        self.assertNotIn("airtable_writes_pending", self.pr(run))
-        self.assertEqual(self.pr(run)["adopted"], 1)
-        self.assertEqual(len(self.logs(run, "airtable_write_confirmed", key(3, P2))), 1)
-        self.assertIsNone(self.hub_rec(aid))
-        self.assertEqual(self.assignment(aid).source, "airtable_sync")
-        rec = self.rec(3, P2)
-        self.assertEqual((rec.managed_assignment_id, rec.base["role_id"], rec.base["designation"]), (aid, self.lead_role, "Program Lead"))
-        # An ordinary synced pair from here.
-        run = self.sync()
-        self.assertEqual(self.items(rid=key(3, P2)), [])
-        self.assertNotIn("airtable_writes_confirmed", self.pr(run))
+        pass  # survives as AddedClickTests.test_linked_at_the_click_and_the_next_runs_are_quiet
 
+    @phase6.unittest.skip(REMOVED_BRIDGE)
     def test_a_half_filled_pair_key_is_still_pending(self) -> None:
-        aid, row_id = self.sent()
-        self.row(row_id)["Employee Record ID"] = R(3)
-        run = self.sync()
-        self.assertEqual(self.pr(run)["airtable_writes_pending"], 1)
-        self.assertNotIn("skipped", self.pr(run))
-        self.assertIsNotNone(self.hub_rec(aid))
+        pass  # gone
 
     def test_a_row_the_hub_did_not_send_is_still_skipped(self) -> None:
         self.ready()
-        self.tables[T_ROLES]["records"].append({"id": "recOTHER", "fields": {"Designation": "Member"}})
+        self.tables[T_ROLES]["records"].append({"id": rowid("recOTHER"), "fields": {"Designation": "Member"}})
         run = self.sync()
         self.assertEqual(self.pr(run)["skipped"], 1)
         self.assertNotIn("airtable_writes_pending", self.pr(run))
 
+    @phase6.unittest.skip(REMOVED_ADOPT)
     def test_one_way_runs_keep_it_pending_and_adopt_it(self) -> None:
-        aid, row_id = self.sent()
-        self.set_mode("one_way")
-        self.assertEqual(self.pr(self.sync())["airtable_writes_pending"], 1)
-        self.automation(row_id)
-        self.assertEqual(self.pr(self.sync())["airtable_writes_confirmed"], 1)
-        self.assertEqual(self.assignment(aid).source, "airtable_sync")
+        pass  # survives as AddedClickTests.test_linked_at_the_click_and_the_next_runs_are_quiet
 
+    @phase6.unittest.skip(REMOVED_ADOPT)
     def test_a_preview_changes_nothing(self) -> None:
-        aid, row_id = self.sent()
-        self.assertEqual(self.pr(self.sync(preview=True))["airtable_writes_pending"], 1)
-        self.automation(row_id)
-        run = self.sync(preview=True)
-        self.assertEqual(self.pr(run)["airtable_writes_confirmed"], 1)
-        self.assertIsNotNone(self.hub_rec(aid))
-        self.assertEqual(self.assignment(aid).source, "manual")
-        self.assertIsNone(self.pair_rec(3, P2))
+        pass  # gone
 
+    @phase6.unittest.skip(REMOVED_ADOPT_BY_ROW_ID)
     def test_a_role_changed_meanwhile_is_adopted_by_row_id_and_asked_about(self) -> None:
-        aid, row_id = self.sent()
-        rbac_assignment_service.update_assignment(self.db, aid, role_id=self.advisor_role, scope_id=None)
-        self.db.commit()
-        self.assertEqual(self.pr(self.sync())["airtable_writes_pending"], 1)
-        self.automation(row_id)
-        self.sync()
-        # THAT assignment (not a second one beside it), its role kept.
-        self.assertEqual(self.roles_of(3, P2), [(self.advisor_role, "airtable_sync")])
-        self.assertEqual(self.rec(3, P2).managed_assignment_id, aid)
-        self.assertEqual(self.rec(3, P2).base["role_id"], self.lead_role)  # Rule 1
-        self.item(CHANGED, key(3, P2))
+        pass  # survives as tests.test_airtable_sync_two_way_settle.RoleSettleTests.test_a_role_changed_meanwhile_is_adopted_by_its_pair_and_asked_about (and ..._after_a_not_linked_row_...)
 
+    @phase6.unittest.skip(REMOVED_ADOPT_BY_ROW_ID)
     def test_a_designation_changed_in_airtable_meanwhile_never_replaces_the_hub_role(self) -> None:
-        aid, row_id = self.sent()
-        self.automation(row_id)
-        self.row(row_id)["Designation"] = "Member"
-        self.sync()
-        self.assertEqual(self.roles_of(3, P2), [(self.lead_role, "airtable_sync")])
-        self.item(CHANGED, key(3, P2))
+        pass  # survives as tests.test_airtable_sync_two_way_settle.RoleSettleTests.test_seen_with_another_designation_ends_it_and_sends_nothing
 
+    @phase6.unittest.skip(REMOVED_ADOPT_BY_ROW_ID)
     def test_the_assignment_deleted_meanwhile_is_not_given_back(self) -> None:
-        aid, row_id = self.sent()
-        rbac_assignment_service.delete_assignment(self.db, aid)
-        self.db.commit()
-        self.assertEqual(self.pr(self.sync())["airtable_writes_pending"], 1)
-        self.automation(row_id)
-        self.sync()
-        self.assertEqual(self.roles_of(3, P2), [])
-        self.assertEqual(self.open_kinds(3, P2), [REMOVED])
-        self.assertIsNone(self.hub_rec(aid))
+        pass  # survives as tests.test_airtable_sync_two_way_settle.RoleSettleTests.test_the_assignment_deleted_meanwhile_is_not_given_back (and test_the_assignment_of_a_not_linked_row_deleted_meanwhile_is_not_given_back)
 
+    @phase6.unittest.skip(REMOVED_ADOPT_BY_ROW_ID)
     def test_deleted_meanwhile_but_held_otherwise_adopts_the_identical_row(self) -> None:
-        aid, row_id = self.sent()
-        rbac_assignment_service.delete_assignment(self.db, aid)
-        self.db.commit()
-        other = self.give_by_hand(3, self.lead_role, P2)
-        self.automation(row_id)
-        self.sync()
-        self.assertEqual(self.assignment(other).source, "airtable_sync")
-        self.assertEqual(self.rec(3, P2).managed_assignment_id, other)
+        pass  # survives as tests.test_airtable_sync_two_way_settle.RoleSettleTests.test_deleted_meanwhile_but_held_otherwise_adopts_the_identical_row
 
+    @phase6.unittest.skip(REMOVED_ADOPT)
     def test_another_pair_than_sent_is_superseded_and_listed_again(self) -> None:
-        aid, row_id = self.sent()
-        self.automation(row_id, program=P1)
-        self.drop_row("recAPIr3")  # Cy's own row on P1, so the pair isn't there twice
-        run = self.sync()
-        self.assertEqual(len(self.logs(run, "airtable_write_superseded", key(3, P2))), 1)
-        self.assertIsNone(self.hub_rec(aid))
-        self.assertNotIn("airtable_writes_confirmed", self.pr(run))
-        self.assertEqual(self.assignment(aid).source, "manual")
-        self.item(ADDED, key(3, P2))  # the remembered Accept Hub is spent
-        self.assertEqual(len(self.logs(run, "accept_hub_spent", key(3, P2))), 1)
+        pass  # gone
 
+    @phase6.unittest.skip(REMOVED_ROW_NOT_SEEN)
     def test_the_row_gone_again_stays_pending(self) -> None:
-        aid, row_id = self.sent()
-        self.drop_row(row_id)
-        run = self.sync()
-        self.assertEqual(self.pr(run)["airtable_writes_pending"], 1)
-        self.assertEqual(self.logs(run, "airtable_write_pending", key(3, P2))[0].old_value, "row_not_seen")
-        self.assertEqual(self.items(ADDED), [])
-        self.assertIsNotNone(self.hub_rec(aid))
+        pass  # gone
 
     def test_a_simulated_create_is_pending_until_the_assignment_changes(self) -> None:
         aid, _row = self.sent(live=False)
@@ -749,15 +919,15 @@ class PendingRowTests(RowsFixture):
         self.db.commit()
         run = self.sync()
         self.assertNotIn("airtable_writes_pending", self.pr(run))
-        self.assertIsNone(self.hub_rec(aid))
+        self.assertIsNone(self.marker(aid))
         self.item(ADDED, key(3, P2))
 
     def test_a_simulated_create_whose_pair_appears_by_itself(self) -> None:
         aid, _row = self.sent(live=False)
-        self.tables[T_ROLES]["records"].append(phase6.role_row(91, R(3), P2, "Program Lead"))
+        self.add_row(91, R(3), P2, "Program Lead")
         run = self.sync()
         self.assertNotIn("airtable_writes_confirmed", self.pr(run))
-        self.assertIsNone(self.hub_rec(aid))
+        self.assertIsNone(self.marker(aid))
         self.assertEqual(self.assignment(aid).source, "airtable_sync")  # the plain first link (A4)
 
     def test_a_simulated_create_of_a_deleted_assignment_is_dropped(self) -> None:
@@ -765,35 +935,20 @@ class PendingRowTests(RowsFixture):
         rbac_assignment_service.delete_assignment(self.db, aid)
         self.db.commit()
         self.sync()
-        self.assertIsNone(self.hub_rec(aid))
+        self.assertIsNone(self.marker(aid))
         self.assertEqual(self.items(ADDED), [])
 
+    @phase6.unittest.skip(REMOVED_ADOPT)
     def test_a_held_person_waits_and_the_entry_stays(self) -> None:
-        aid, row_id = self.sent()
-        self.edit_user(self.user_id(3), first_name="Cyrus")
-        self.air_user(3)["First Name"] = "Cyan"
-        self.automation(row_id)
-        run = self.sync()
-        self.assertEqual(self.pr(run)["airtable_writes_pending"], 1)
-        self.assertEqual(self.assignment(aid).source, "manual")
-        self.answer_fields(R(3), "keep_current")
-        self.sync()
-        self.assertEqual(self.assignment(aid).source, "airtable_sync")
+        pass  # gone
 
+    @phase6.unittest.skip(REMOVED_ADOPT)
     def test_a_moved_assignment_in_transit_is_not_listed_on_the_new_program(self) -> None:
-        self.tables[T_PROGRAMS]["records"].append({"id": "recAPIp3", "fields": {"Name": "Third", "Record ID": P3, "Cluster Record Id": C1}})
-        aid, _row_id = self.sent()
-        rbac_assignment_service.update_assignment(self.db, aid, role_id=None, scope_id=self.scope_of(P3))
-        self.db.commit()
-        self.sync()
-        self.assertEqual(self.items(ADDED), [])
+        pass  # gone
 
+    @phase6.unittest.skip(REMOVED_ADOPT)
     def test_the_last_row_created_never_reaches_the_deleted_check(self) -> None:
-        aid, _row_id = self.sent()
-        run = self.sync()
-        self.assertEqual(self.items("assignment_removed"), [])
-        self.assertNotIn("retired", self.pr(run))
-        self.assertIsNotNone(self.hub_rec(aid))
+        pass  # gone
 
     def test_runs_make_no_sink_call(self) -> None:
         self.sent()
@@ -862,13 +1017,18 @@ class PutBackTests(PutBackFixture):
         base, managed = dict(before.base), before.managed_assignment_id
         self.switch()
         out = self.answer_ok(item.id)
-        self.assertEqual(self.sink.writes(), [("create", T_ROLES, {"Designation": "Advisor", EMP_BRIDGE: R(1), PROG_BRIDGE: P2})])
+        self.assertEqual(self.sink.writes(), [("POST", ROLES, [cells(1, P2, "Advisor")])])
         self.assertEqual(out["outcome"]["airtable"]["put_back"], True)
+        row_id = out["outcome"]["airtable"]["row_id"]
+        # Linked at the click: the record keeps its base and its assignment,
+        # takes the new row's id, and nothing waits.
         rec = self.rec(1, P2)
-        self.assertEqual((rec.base, rec.managed_assignment_id), (base, managed))
-        self.assertEqual(rec.hub_sent["row"]["row_id"], "recNEW1")
+        self.assertEqual((rec.base, rec.managed_assignment_id, rec.hub_sent), (base, managed, None))
+        self.assertEqual(rec.latest_airtable[sent_markers.ROW_IDS], [row_id])
+        self.assertIsNone(self.hub_rec(managed))
         self.assertEqual(self.roles_of(1, P2), [(self.advisor_role, "airtable_sync")])
         self.assertEqual(self.click_logs(item.id), ["airtable_written"])
+        self.assertEqual(self.resolution_data(item.id)["linked"], True)
 
     def test_the_designation_of_a_role_changed_since(self) -> None:
         self.ready()
@@ -881,7 +1041,7 @@ class PutBackTests(PutBackFixture):
         self.assertEqual(item.payload["designations"], ["Program Lead"])
         self.switch()
         self.answer_ok(item.id)
-        self.assertEqual(self.sink.writes()[0][2]["Designation"], "Program Lead")
+        self.assertEqual(self.sink.writes()[0][2][0][DESIGNATION], "Program Lead")
 
     def test_a_changed_role_refuses_another_roles_designation(self) -> None:
         self.ready()
@@ -896,7 +1056,7 @@ class PutBackTests(PutBackFixture):
         self.refused(item.id, "invalid_data", {"designation": "Senior Advisor"})
         self.assertEqual(self.sink.calls, [])
         self.answer_ok(item.id)  # no pick needed
-        self.assertEqual(self.sink.writes()[0][2]["Designation"], "Advisor")
+        self.assertEqual(self.sink.writes()[0][2][0][DESIGNATION], "Advisor")
 
     def test_a_changed_role_with_no_designation_offers_no_put_back(self) -> None:
         self.ready()
@@ -920,27 +1080,69 @@ class PutBackTests(PutBackFixture):
     def test_a_row_back_in_airtable_meanwhile_refuses_it(self) -> None:
         item = self.gone()
         self.switch()
-        self.tables[T_ROLES]["records"].append(phase6.role_row(92, R(1), P2, "Advisor"))
+        self.add_row(92, R(1), P2, "Advisor")
         self.refused(item.id, w.AIRTABLE_RECORD_EXISTS)
         self.assertIsNone(self.rec(1, P2).hub_sent)
+        self.assertEqual(self.sink.writes(), [])
 
+    @phase6.unittest.skip(REMOVED_ADOPT)
     def test_while_pending_nothing_is_asked_retired_or_removed(self) -> None:
-        aid, row_id = self.put_back()
+        pass  # survives as test_after_the_put_back_nothing_is_asked_retired_or_removed
+
+    def test_after_the_put_back_nothing_is_asked_retired_or_removed(self) -> None:
+        aid, _row_id = self.put_back()
         for mode in ("two_way", "one_way", "two_way"):
             self.set_mode(mode)
             run = self.sync()
-            self.assertEqual(self.pr(run)["airtable_writes_pending"], 1)
+            self.assertNotIn("airtable_writes_pending", self.pr(run))
             self.assertEqual(self.items(rid=key(1, P2)), [])
-            for word in ("retired", "removed", "kept_manual", "skipped"):
+            for word in ("retired", "removed", "kept_manual", "skipped", "adopted"):
                 self.assertNotIn(word, self.pr(run))
             self.assertEqual(self.rec(1, P2).managed_assignment_id, aid)
             self.assertEqual(self.assignment(aid).source, "airtable_sync")
-        self.automation(row_id)
-        run = self.sync()
-        self.assertEqual(self.pr(run)["airtable_writes_confirmed"], 1)
-        self.assertNotIn("adopted", self.pr(run))  # unchanged: the record was kept
-        self.assertIsNone((self.rec(1, P2).hub_sent or {}).get("row"))
-        self.assertEqual(self.items(rid=key(1, P2)), [])
+        self.assertEqual(len(self.sink.writes()), 1)
+
+    def test_a_simulated_put_back_leaves_its_marker_on_the_assignments_hub_record(self) -> None:
+        aid, _row = self.put_back(live=False)
+        self.assertEqual(self.sink.writes(), [])
+        entry = self.marker(aid)
+        self.assertEqual((entry["outcome"], entry["kind"], entry["key"], entry["designation"]), ("simulated", "put_back", key(1, P2), "Advisor"))
+        self.assertNotIn("row_id", entry)
+        rec = self.rec(1, P2)
+        self.assertEqual((rec.managed_assignment_id, rec.hub_sent), (aid, None))  # the pair's record is left as it is
+        self.assertEqual(self.assignment(aid).source, "airtable_sync")
+
+    def test_a_put_back_whose_answer_never_came_leaves_its_marker_after_the_rollback(self) -> None:
+        item = self.gone()
+        aid = self.rec(1, P2).managed_assignment_id
+        self.switch()
+        self.sink.fail["POST"] = requests.Timeout("no answer")
+        self.refused(item.id, middleware_sink.OUTCOME_UNKNOWN)
+        self.sink.fail.clear()
+        self.db.expire_all()
+        self.assertEqual(self.db.get(AirtableSyncItemV2, item.id).status, "open")
+        entry = self.marker(aid)
+        self.assertEqual((entry["outcome"], entry["cause"], entry["kind"], entry["key"]), ("unknown", "timeout", "put_back", key(1, P2)))
+        self.assertEqual(self.click_logs(item.id), [sent_markers.ACTION_OUTCOME_UNKNOWN])
+        # Never sent again by itself.
+        self.assertEqual(self.refused(item.id, "item_stale")["reason"], "already_sent")
+        self.assertEqual(len(self.creates()), 1)
+
+    def test_a_put_back_row_that_is_not_linkable_leaves_an_unknown_marker(self) -> None:
+        item = self.gone()
+        aid = self.rec(1, P2).managed_assignment_id
+        self.switch()
+        self.sink.created_record_id = OTHER_ID
+        self.answer_ok(item.id)
+        entry = self.marker(aid)
+        self.assertEqual((entry["outcome"], entry["cause"], entry["kind"]), ("unknown", sent_markers.CAUSE_NOT_LINKED, "put_back"))
+        # (Rewritten by C-2's second half: the record now carries `row_ids`
+        # from the runs that read the pair. The click records no id for a
+        # row it could not link: the list is what the last read left.)
+        new_ids = {r["id"] for r in self.tables[T_ROLES]["records"]} | {OTHER_ID}
+        kept = (self.rec(1, P2).latest_airtable or {}).get(sent_markers.ROW_IDS) or []
+        self.assertEqual(kept, [rowid("recAPIr1b")])
+        self.assertFalse(new_ids & set(kept))
 
     def test_a_simulated_put_back_is_pending_until_the_hub_row_changes(self) -> None:
         aid, _row = self.put_back(live=False)
@@ -958,8 +1160,7 @@ class PutBackTests(PutBackFixture):
 
     def test_a_remembered_accept_hub_is_never_keep_never_remove(self) -> None:
         aid, _row = self.put_back(live=False)
-        rec = self.rec(1, P2)
-        rec.hub_sent = None  # the entry gone (2W-9A's "Stop waiting"), same fingerprint
+        two_way.drop_hub_record(self.db, "assignment_hub", aid)  # the entry gone, same fingerprint
         self.db.commit()
         for mode in ("one_way", "two_way"):
             self.set_mode(mode)
@@ -970,33 +1171,17 @@ class PutBackTests(PutBackFixture):
             self.assertEqual(self.assignment(aid).source, "airtable_sync")
         self.assertEqual(self.sink.writes(), [])
 
+    @phase6.unittest.skip(REMOVED_ROW_NOT_SEEN)
     def test_the_row_gone_again_stays_pending(self) -> None:
-        aid, row_id = self.put_back()
-        self.drop_row(row_id)
-        run = self.sync()
-        self.assertEqual(self.pr(run)["airtable_writes_pending"], 1)
-        self.assertEqual(self.items(GONE), [])
-        self.assertEqual(self.assignment(aid).source, "airtable_sync")
+        pass  # gone (an ordinary synced pair: asked again as assignment_removed)
 
+    @phase6.unittest.skip(REMOVED_ADOPT)
     def test_another_pair_than_sent_asks_again(self) -> None:
-        aid, row_id = self.put_back()
-        self.drop_row("recAPIr1")
-        self.automation(row_id, program=P1)
-        run = self.sync()
-        self.assertEqual(len(self.logs(run, "airtable_write_superseded", key(1, P2))), 1)
-        self.item(GONE, key(1, P2))
+        pass  # gone
 
+    @phase6.unittest.skip(REMOVED_ADOPT_BY_ROW_ID)
     def test_the_hub_row_removed_while_pending_is_not_given_back(self) -> None:
-        aid, row_id = self.put_back()
-        rbac_assignment_service.delete_assignment(self.db, aid)
-        self.db.commit()
-        run = self.sync()
-        self.assertEqual(self.pr(run)["airtable_writes_pending"], 1)
-        self.assertNotIn("retired", self.pr(run))
-        self.automation(row_id)
-        self.sync()
-        self.assertEqual(self.roles_of(1, P2), [])
-        self.assertEqual(self.open_kinds(1, P2), [REMOVED])
+        pass  # survives as tests.test_airtable_sync_two_way_settle.PutBackSettleTests.test_the_hub_row_removed_meanwhile_is_not_given_back
 
 
 class KeptMarkerTests(PutBackFixture):
@@ -1012,7 +1197,7 @@ class KeptMarkerTests(PutBackFixture):
             self.assertEqual(self.items(ADDED), [])
         self.assertIn("kept_after_airtable_delete", self.rec(1, P2).hub_sent)
         # Back in Airtable: a first link (adopted), the marker is over.
-        self.tables[T_ROLES]["records"].append(phase6.role_row(93, R(1), P2, "Advisor"))
+        self.add_row(93, R(1), P2, "Advisor")
         self.sync()
         self.assertIsNone(self.rec(1, P2).hub_sent)
         self.assertEqual(self.roles_of(1, P2), [(self.advisor_role, "airtable_sync")])
@@ -1069,15 +1254,14 @@ class MoveFixture(RowsFixture):
         self.sink.calls.clear()
         return self.item(MOVED, key(1)), aid
 
-    def by_update(self, on: bool) -> None:
-        self.settings.AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_MOVE_BY_UPDATE = on
-
-    def click(self, *, live: bool = True, update: bool = True, role_id: int | None = None, data: dict | None = None) -> tuple[int, dict]:
+    def click(self, *, live: bool = True, role_id: int | None = None, data: dict | None = None) -> tuple[int, dict]:
         item, aid = self.moved(role_id)
         self.switch(live)
-        self.by_update(update)
         out = self.answer_ok(item.id, data={**CONFIRM, **(data or {})})
         return aid, out["outcome"]["airtable"]
+
+    def old_row(self) -> str:
+        return rowid("recAPIr1")
 
     def assert_not_given_back(self) -> None:
         self.assertEqual(self.roles_of(1, P1), [])
@@ -1118,7 +1302,7 @@ class MoveOfferTests(MoveFixture):
     def test_not_offered_when_airtable_has_a_row_there_the_sync_never_agreed(self) -> None:
         self.ready()
         # An unmapped Designation: the pair is in Airtable with no agreed base.
-        self.tables[T_ROLES]["records"].append(phase6.role_row(96, R(1), P3, "Chief"))
+        self.add_row(96, R(1), P3, "Chief")
         self.move_to(self.scope_of(P3))
         self.assert_only_counted()
 
@@ -1167,20 +1351,46 @@ class MoveClickTests(MoveFixture):
         self.assertEqual((detail["op"], detail["from_program"], detail["to_program"]), ("move", "Space Science", "Third"))
         self.assertEqual(self.sink.calls, [])
 
-    def test_one_update_of_the_program_bridge(self) -> None:
-        aid, part = self.click()
-        self.assertEqual(self.sink.writes(), [("update", T_ROLES, "recAPIr1", {PROG_BRIDGE: P3})])
-        self.assertEqual((part["write"], part["op"], part["row_id"], part["to_program"]), ("written", "move", "recAPIr1", "Third"))
-        self.assertEqual(self.assignment(aid).source, "manual")  # Rule 1
-        rec = self.rec(1)
-        self.assertIsNotNone(rec.base)  # not retired at the click
-        self.assertIsNone(rec.managed_assignment_id)
-        self.assertEqual((rec.hub_sent["move"]["to_key"], rec.hub_sent["move"]["row_id"]), (key(1, P3), "recAPIr1"))
-        self.assertEqual((self.sent_row(aid)["key"], self.sent_row(aid)["from_key"]), (key(1, P3), key(1)))
+    def test_a_new_pair_that_is_agreed_with_something_else_is_refused_before_any_call(self) -> None:
+        # As for a new row (send_assignment_added): the new pair's record
+        # already manages ANOTHER assignment, or is another person's.
+        item, aid = self.moved()
+        self.switch()
+        other = self.rec(1, P2).managed_assignment_id
+        self.assertNotIn(other, (None, aid))
+        taken = AirtableSyncRecordV2(
+            entity="program_role", airtable_record_id=key(1, P3), hub_id=self.rec(1).hub_id,
+            base={"role_id": self.member_role, "designation": "Member"}, managed_assignment_id=other,
+        )
+        self.db.add(taken)
+        self.db.commit()
+        ada = self.rec(1).hub_id
+        for hub_id, managed in ((ada, other), (ada + 100000, None)):
+            taken.hub_id, taken.managed_assignment_id = hub_id, managed
+            self.db.commit()
+            detail = self.refused(item.id, "item_stale", CONFIRM)
+            self.assertEqual(detail["side"], "hub")
+            self.assertEqual(self.sink.calls, [])
+            taken = self.pair_rec(1, P3)
+            self.assertEqual(self.assignment(aid).source, "airtable_sync")
+            self.assertEqual(self.rec(1).managed_assignment_id, aid)
+        # Agreed, but with this very assignment (or none yet): not refused.
+        taken.hub_id, taken.managed_assignment_id = ada, None
+        self.db.commit()
+        self.answer_ok(item.id, data=CONFIRM)
+        self.assertEqual(self.rec(1, P3).managed_assignment_id, aid)
 
+    @phase6.unittest.skip(REMOVED_MOVE_UPDATE)
+    def test_one_update_of_the_program_bridge(self) -> None:
+        pass  # survives as MoveByCreateTests.test_create_then_delete
+
+    @phase6.unittest.skip(REMOVED_MOVE_UPDATE)
     def test_the_designation_goes_in_the_same_update_when_the_role_changed(self) -> None:
+        pass  # survives as test_the_new_row_carries_the_new_designation_when_the_role_changed
+
+    def test_the_new_row_carries_the_new_designation_when_the_role_changed(self) -> None:
         self.click(role_id=self.lead_role)
-        self.assertEqual(self.sink.writes(), [("update", T_ROLES, "recAPIr1", {PROG_BRIDGE: P3, "Designation": "Program Lead"})])
+        self.assertEqual(self.sink.writes(), [("POST", ROLES, [cells(1, P3, "Program Lead")]), ("DELETE", ROLES, self.old_row())])
 
     def test_a_changed_role_refuses_another_roles_designation(self) -> None:
         item, _aid = self.moved(self.advisor_role)
@@ -1188,35 +1398,22 @@ class MoveClickTests(MoveFixture):
         self.refused(item.id, "invalid_data", {**CONFIRM, "designation": "Senior Advisor"})
         self.assertEqual(self.sink.calls, [])
         self.answer_ok(item.id, data=CONFIRM)  # no pick needed
-        self.assertEqual(self.sink.writes()[0][3]["Designation"], "Advisor")
+        self.assertEqual(self.sink.writes()[0][2][0][DESIGNATION], "Advisor")
 
+    @phase6.unittest.skip(REMOVED_BRIDGE)
     def test_a_program_bridge_in_use_is_stale(self) -> None:
-        item, _aid = self.moved()
-        self.switch()
-        self.row("recAPIr1")[PROG_BRIDGE] = P2
-        detail = self.refused(item.id, "item_stale", CONFIRM)
-        self.assertEqual((detail["side"], detail["reason"]), ("airtable", "bridge_in_use"))
-        self.assertEqual(self.sink.writes(), [])
+        pass  # gone
 
+    @phase6.unittest.skip(REMOVED_BRIDGE)
     def test_the_hubs_own_last_text_is_accepted(self) -> None:
-        item, _aid = self.moved()
-        self.switch()
-        rec = self.rec(1)
-        rec.hub_sent = {"program_bridge": {"text": P1}}
-        self.db.commit()
-        self.row("recAPIr1")[PROG_BRIDGE] = P1
-        self.answer_ok(item.id, data=CONFIRM)
-        self.assertEqual(self.row("recAPIr1")[PROG_BRIDGE], P3)
+        pass  # gone
 
     def test_an_airtable_designation_change_since_the_run_is_stale(self) -> None:
         item, _aid = self.moved()
         self.switch()
         self.set_air(1, "Advisor")
-        for update in (True, False):
-            with self.subTest(update=update):
-                self.by_update(update)
-                self.assertEqual(self.refused(item.id, "item_stale", CONFIRM)["side"], "airtable")
-                self.assertEqual(self.sink.writes(), [])
+        self.assertEqual(self.refused(item.id, "item_stale", CONFIRM)["side"], "airtable")
+        self.assertEqual(self.sink.writes(), [])
 
     def test_a_hub_change_since_the_run_is_stale(self) -> None:
         item, aid = self.moved()
@@ -1226,21 +1423,34 @@ class MoveClickTests(MoveFixture):
         self.assertEqual(self.refused(item.id, "item_stale", CONFIRM)["side"], "hub")
         self.assertEqual(self.sink.calls, [])
 
+    @phase6.unittest.skip(REMOVED_MOVE_UPDATE)
     def test_a_row_made_there_meanwhile_refuses_the_update(self) -> None:
-        item, _aid = self.moved()
-        self.switch()
-        self.tables[T_ROLES]["records"].append(phase6.role_row(94, R(1), P3, "Member"))
-        self.refused(item.id, w.AIRTABLE_RECORD_EXISTS, CONFIRM)
-        self.assertEqual(self.sink.writes(), [])
+        pass  # survives as test_a_row_there_with_another_designation_is_never_taken_over
 
-    def test_a_failed_update_commits_nothing(self) -> None:
+    def test_a_row_there_with_another_designation_is_never_taken_over(self) -> None:
+        # A row of the new pair that is not provably the one an earlier
+        # click made: nothing is created, nothing is deleted.
         item, aid = self.moved()
         self.switch()
-        self.sink.fail["update"] = http_error(403, "NO")
-        self.refused(item.id, "airtable_token_refused", CONFIRM)
+        self.add_row(94, R(1), P3, "Advisor")
+        detail = self.refused(item.id, "item_stale", CONFIRM)
+        self.assertEqual((detail["side"], detail["now"]), ("airtable", "Advisor"))
+        # The UI words this one apart from "the Designation changed".
+        self.assertEqual(detail["reason"], "new_row_differs")
+        self.assertEqual(self.sink.writes(), [])
         self.assertEqual(self.assignment(aid).source, "airtable_sync")
-        self.assertEqual((self.rec(1).managed_assignment_id, self.rec(1).hub_sent, self.hub_rec(aid)), (aid, None, None))
-        self.assertEqual(self.db.get(AirtableSyncItemV2, item.id).status, "open")
+
+    def test_two_rows_there_are_ambiguous(self) -> None:
+        item, _aid = self.moved()
+        self.switch()
+        self.add_row(94, R(1), P3, "Member")
+        self.add_row(97, R(1), P3, "Member")
+        self.refused(item.id, w.AIRTABLE_RECORD_AMBIGUOUS, CONFIRM)
+        self.assertEqual(self.sink.writes(), [])
+
+    @phase6.unittest.skip(REMOVED_MOVE_UPDATE)
+    def test_a_failed_update_commits_nothing(self) -> None:
+        pass  # survives as MoveByCreateTests.test_a_failed_create_deletes_nothing
 
     def test_one_way_never_accepts_it(self) -> None:
         item, _aid = self.moved()
@@ -1249,81 +1459,52 @@ class MoveClickTests(MoveFixture):
 
 
 class MoveTransitTests(MoveFixture):
+    @phase6.unittest.skip(REMOVED_MOVE_UPDATE)
     def test_in_transit_then_confirmed_and_adopted(self) -> None:
-        aid, _part = self.click()
-        for mode in ("two_way", "one_way", "two_way"):
-            self.set_mode(mode)
-            run = self.sync()
-            self.assertEqual(self.pr(run)["airtable_writes_pending"], 1)
-            self.assertEqual(self.items(rid=key(1)) + self.items(rid=key(1, P3)), [])
-            self.assert_not_given_back()
-            self.assertIsNotNone(self.rec(1).base)
-        self.automation("recAPIr1")
-        run = self.sync()
-        self.assertEqual(self.pr(run)["airtable_writes_confirmed"], 1)
-        self.assertNotIn("airtable_writes_pending", self.pr(run))
-        self.assertEqual(self.items(GONE), [])
-        self.assertEqual(self.roles_of(1, P3), [(self.member_role, "airtable_sync")])
-        self.assertEqual(self.rec(1, P3).managed_assignment_id, aid)
-        old = self.rec(1)
-        self.assertEqual((old.base, old.managed_assignment_id, old.hub_sent), (None, None, None))
-        self.assertIsNone(self.hub_rec(aid))
-        self.sync()
-        self.assertEqual(self.items(rid=key(1, P3)) + self.items(rid=key(1)), [])
-        self.assert_not_given_back()
+        pass  # survives as MoveByCreateTests.test_create_then_delete
 
+    @phase6.unittest.skip(REMOVED_MOVE_UPDATE)
     def test_in_transit_whatever_the_old_row_says(self) -> None:
-        self.click()
-        self.set_air(1, "Program Lead")  # would be a conflict
-        self.sync()
-        self.assertEqual(self.items(rid=key(1)), [])
-        self.map_designation("Skip me", None, action="dont_sync")
-        self.set_air(1, "Skip me")  # would retire the pair, then give it back
-        self.sync()
-        self.assertIsNotNone(self.rec(1).base)
-        self.set_air(1, "Member")
-        self.sync()
-        self.assert_not_given_back()
+        pass  # gone (the old row is deleted at the click)
 
+    @phase6.unittest.skip(REMOVED_BRIDGE)
     def test_a_half_filled_row_is_pending_and_the_old_pair_retires_quietly(self) -> None:
-        aid, _part = self.click()
-        self.row("recAPIr1").pop("Original Program Record ID")
-        run = self.sync()
-        self.assertEqual(self.pr(run)["airtable_writes_pending"], 1)
-        self.assertEqual(self.pr(run)["retired"], 1)
-        self.assertEqual(self.items(GONE) + self.items(ADDED), [])
-        self.assert_not_given_back()
-        # A stale copy showing the old pair again gives nothing back.
-        self.row("recAPIr1")["Original Program Record ID"] = P1
-        self.sync()
-        self.assert_not_given_back()
-        self.assertEqual(self.items(rid=key(1)), [])
+        pass  # gone
 
     def test_a_new_row_for_the_old_pair_is_a_first_link(self) -> None:
         self.click()
-        self.automation("recAPIr1")
-        self.tables[T_ROLES]["records"].append(phase6.role_row(95, R(1), P1, "Member"))
+        self.add_row(95, R(1), P1, "Member")
         self.sync()
         self.assertEqual(self.roles_of(1, P1), [(self.member_role, "airtable_sync")])
         self.assertEqual(len(self.roles_of(1, P3)), 1)
 
-    def test_a_simulated_move_behaves_the_same(self) -> None:
+    def test_a_simulated_move_behaves_as_before(self) -> None:
+        # (Was "a simulated move behaves the same".) Nothing was sent: the
+        # assignment is hand-made, the old pair keeps its base, and the
+        # marker says `simulated`.
         aid, part = self.click(live=False)
         self.assertEqual((part["write"], self.sink.writes()), ("simulated", []))
         self.assertEqual(self.assignment(aid).source, "manual")
+        old = self.rec(1)
+        self.assertIsNotNone(old.base)
+        self.assertIsNone(old.managed_assignment_id)
+        self.assertEqual(old.hub_sent["move"]["to_key"], key(1, P3))
+        self.assertNotIn("row_id", old.hub_sent["move"])
+        entry = self.marker(aid)
+        self.assertEqual((entry["outcome"], entry["kind"], entry["key"], entry["from_key"]), ("simulated", "move", key(1, P3), key(1)))
         for _ in range(2):
             run = self.sync()
-            self.assertEqual(self.pr(run)["airtable_writes_pending"], 1)
+            self.assertIn("airtable_writes_pending", self.pr(run))
             self.assertEqual(self.items(rid=key(1)) + self.items(rid=key(1, P3)), [])
             self.assert_not_given_back()
 
+    @phase6.unittest.skip(REMOVED_MOVE_UPDATE)
+    def test_a_simulated_move_behaves_the_same(self) -> None:
+        pass  # survives as test_a_simulated_move_behaves_as_before
+
+    @phase6.unittest.skip(REMOVED_MOVE_UPDATE)
     def test_a_simulated_create_and_delete_is_in_transit_too(self) -> None:
-        aid, part = self.click(live=False, update=False)
-        self.assertEqual((part["write"], self.sink.writes()), ("simulated", []))
-        for _ in range(2):
-            self.sync()
-            self.assertEqual(self.items(rid=key(1)) + self.items(rid=key(1, P3)), [])
-            self.assert_not_given_back()
+        pass  # survives as test_a_simulated_move_behaves_as_before (one way to move now)
 
     def test_a_simulated_move_undone_in_the_hub_is_the_pairs_row_again(self) -> None:
         aid, _part = self.click(live=False)
@@ -1335,158 +1516,171 @@ class MoveTransitTests(MoveFixture):
         self.assertEqual((self.rec(1).managed_assignment_id, self.hub_rec(aid)), (aid, None))
         self.assertEqual(self.items(rid=key(1)), [])
 
+    @phase6.unittest.skip(REMOVED_ADOPT_BY_ROW_ID + " (the in-transit move by update is gone: a move is a create and then a delete)")
     def test_the_moved_row_deleted_in_the_hub_in_transit(self) -> None:
-        aid, _part = self.click()
-        rbac_assignment_service.delete_assignment(self.db, aid)
-        self.db.commit()
-        self.sync()
-        self.assertEqual(self.items(rid=key(1)), [])
-        self.automation("recAPIr1")
-        self.sync()
-        self.assertEqual(self.roles_of(1, P3), [])
-        self.assertEqual(self.open_kinds(1, P3), [REMOVED])
+        pass  # survives as tests.test_airtable_sync_two_way_settle.MoveSettleTests.test_the_moved_assignment_deleted_meanwhile_is_not_given_back (and test_the_moved_assignment_of_a_not_linked_row_deleted_meanwhile_is_not_given_back)
 
+    @phase6.unittest.skip(REMOVED_MOVE_UPDATE)
     def test_a_preview_changes_nothing(self) -> None:
-        aid, _part = self.click()
-        self.assertEqual(self.pr(self.sync(preview=True))["airtable_writes_pending"], 1)
-        self.automation("recAPIr1")
-        run = self.sync(preview=True)
-        self.assertEqual(self.logs(run, f"would_raise_{GONE}"), [])
-        self.assertIsNotNone(self.hub_rec(aid))
-        self.assertIsNotNone(self.rec(1).base)
+        pass  # gone
 
+    @phase6.unittest.skip(REMOVED_MOVE_UPDATE)
     def test_an_unlinked_person_drops_the_move(self) -> None:
-        self.click()
-        rec = self.rec(1)
-        rec.hub_id = None
-        rec.base = None
-        self.db.commit()
-        self.db.query(AirtableSyncRecordV2).filter_by(entity="assignment_hub").delete()
-        self.db.commit()
-        self.sync()
-        self.assertEqual(self.roles_of(1, P1), [(self.member_role, "airtable_sync")])  # a first link again
+        pass  # gone
 
     def test_runs_make_no_sink_call(self) -> None:
         self.click()
         self.sink.calls.clear()
         for preview in (False, True):
             self.sync(preview=preview)
-        self.automation("recAPIr1")
-        self.sync()
         self.set_mode("one_way")
         self.sync()
         self.assertEqual(self.sink.calls, [])
 
 
 class MoveByCreateTests(MoveFixture):
-    """The setting off: create, then delete."""
+    """A move: create the new pair's row, then delete the old one."""
 
     def test_create_then_delete(self) -> None:
-        aid, part = self.click(update=False)
-        self.assertEqual(
-            self.sink.writes(),
-            [("create", T_ROLES, {"Designation": "Member", EMP_BRIDGE: R(1), PROG_BRIDGE: P3}), ("delete", T_ROLES, "recAPIr1")],
-        )
-        self.assertEqual((part["created"], part["deleted"], part["row_id"]), (True, True, "recNEW1"))
-        run = self.sync()
-        self.assertEqual(self.pr(run)["airtable_writes_pending"], 1)
-        self.assertEqual(self.items(GONE) + self.items(ADDED) + self.items(REMOVED), [])
-        self.assert_not_given_back()
-        self.automation("recNEW1")
-        run = self.sync()
-        self.assertEqual(self.pr(run)["airtable_writes_confirmed"], 1)
+        aid, part = self.click()
+        new_row = self.air_rows(1, P3)[0]["id"]
+        self.assertEqual(self.sink.writes(), [("POST", ROLES, [cells(1, P3, "Member")]), ("DELETE", ROLES, self.old_row())])
+        self.assertEqual((part["write"], part["created"], part["deleted"], part["row_id"]), ("written", True, True, new_row))
+        # Linked at the click: the new pair's record with the assignment
+        # (still the sync's), the old pair's record retired, no marker.
         self.assertEqual(self.roles_of(1, P3), [(self.member_role, "airtable_sync")])
+        new = self.rec(1, P3)
+        self.assertEqual((new.managed_assignment_id, new.base["role_id"], new.base["designation"]), (aid, self.member_role, "Member"))
+        self.assertEqual(new.latest_airtable[sent_markers.ROW_IDS], [new_row])
+        old = self.rec(1)
+        self.assertEqual((old.base, old.managed_assignment_id, old.hub_sent), (None, None, None))
+        self.assertIsNone(self.hub_rec(aid))
+        for _ in range(2):
+            run = self.sync()
+            self.assertNotIn("airtable_writes_pending", self.pr(run))
+            self.assertEqual(self.items(GONE) + self.items(ADDED) + self.items(REMOVED) + self.items(MOVED), [])
+            self.assert_not_given_back()
+            self.assertEqual(self.roles_of(1, P3), [(self.member_role, "airtable_sync")])
 
-    def test_a_copy_that_still_shows_the_old_row_gives_nothing_back(self) -> None:
-        saved = None
-        self.moved()
-        saved = {"id": "recAPIr1", "fields": dict(self.row("recAPIr1"))}
-        item = self.item(MOVED, key(1))
+    def test_the_click_logs_the_create_the_delete_and_the_retired_pair(self) -> None:
+        item, _aid = self.moved()
         self.switch()
-        self.by_update(False)
         self.answer_ok(item.id, data=CONFIRM)
-        self.tables[T_ROLES]["records"].append(saved)
-        self.sync()
-        self.assertEqual(self.items(rid=key(1)), [])
-        self.assert_not_given_back()
-        self.assertIsNotNone(self.rec(1).base)
-        self.drop_row("recAPIr1")
-        run = self.sync()
-        self.assertEqual(self.pr(run)["retired"], 1)
-        self.assertEqual(self.items(GONE), [])
+        self.assertEqual(self.click_logs(item.id), ["airtable_written", "airtable_written"])
+        self.assertEqual([r.airtable_record_id for r in self.log_rows(item.id, "pair_retired")], [key(1)])
+
+    @phase6.unittest.skip(REMOVED_COPY)
+    def test_a_copy_that_still_shows_the_old_row_gives_nothing_back(self) -> None:
+        pass  # gone
 
     def half(self) -> tuple[AirtableSyncItemV2, int]:
         item, aid = self.moved()
         self.switch()
-        self.by_update(False)
-        self.sink.fail["delete"] = http_error(403, "NO")
+        self.sink.fail["DELETE"] = 401
         detail = self.refused(item.id, "move_delete_failed", CONFIRM)
-        self.assertEqual((detail["row_id"], detail["cause"]), ("recNEW1", "airtable_token_refused"))
-        del self.sink.fail["delete"]
+        self.assertEqual((detail["row_id"], detail["cause"]), (self.air_rows(1, P3)[0]["id"], middleware_sink.MIDDLEWARE_KEY_REFUSED))
+        del self.sink.fail["DELETE"]
         return item, aid
 
+    @phase6.unittest.skip(REMOVED_ADOPT)
     def test_a_failed_delete_rolls_back_but_keeps_the_row_id(self) -> None:
+        pass  # survives as test_a_failed_delete_rolls_back_and_remembers_no_row_id
+
+    def test_a_failed_delete_rolls_back_and_remembers_no_row_id(self) -> None:
         item, aid = self.half()
         self.assertEqual(self.db.get(AirtableSyncItemV2, item.id).status, "open")
         self.assertEqual(self.assignment(aid).source, "airtable_sync")
         self.assertEqual(self.rec(1).managed_assignment_id, aid)
-        self.assertEqual((self.sent_row(aid)["row_id"], self.sent_row(aid)["partial"]), ("recNEW1", True))
+        self.assertIsNone(self.hub_rec(aid))  # the middleware answered the create: no marker
+        self.assertIsNone(self.pair_rec(1, P3))
         self.assertEqual(self.db.query(AirtableSyncLogV2).filter_by(resolution_item_id=item.id).count(), 0)
+        self.assertEqual((len(self.air_rows(1, P1)), len(self.air_rows(1, P3))), (1, 1))  # both rows are in Airtable
 
     def assert_retry(self, item: AirtableSyncItemV2, aid: int) -> None:
         self.sink.calls.clear()
+        new_row = self.air_rows(1, P3)[0]["id"]
         out = self.answer_ok(item.id, data=CONFIRM)
-        self.assertEqual(self.sink.writes(), [("delete", T_ROLES, "recAPIr1")])  # never a second create
+        self.assertEqual(self.sink.writes(), [("DELETE", ROLES, self.old_row())])  # never a second create
         part = out["outcome"]["airtable"]
-        self.assertEqual((part["created"], part["deleted"], part["row_id"]), (False, True, "recNEW1"))
-        self.assertNotIn("partial", self.sent_row(aid))
+        self.assertEqual((part["created"], part["deleted"], part["row_id"]), (False, True, new_row))
+        self.assertIsNone(self.hub_rec(aid))
+        self.assertEqual(self.rec(1, P3).managed_assignment_id, aid)
+        self.assertEqual(self.roles_of(1, P3), [(self.member_role, "airtable_sync")])
 
+    @phase6.unittest.skip(REMOVED_BRIDGE)
     def test_the_retry_finds_the_row_by_its_bridges(self) -> None:
-        item, aid = self.half()
-        rec = self.hub_rec(aid)
-        self.db.delete(rec)
-        self.db.commit()
-        self.assert_retry(item, aid)
+        pass  # survives as test_the_retry_finds_the_row_by_its_pair
 
     def test_the_retry_finds_the_row_by_its_pair(self) -> None:
         item, aid = self.half()
-        self.db.delete(self.hub_rec(aid))
-        self.db.commit()
-        self.automation("recNEW1")
         self.assert_retry(item, aid)
 
+    @phase6.unittest.skip(REMOVED_BRIDGE)
     def test_the_retry_finds_the_row_by_hub_sent_when_the_bridges_are_cleared(self) -> None:
-        item, aid = self.half()
-        for bridge in (EMP_BRIDGE, PROG_BRIDGE):
-            self.row("recNEW1").pop(bridge)
-        self.assert_retry(item, aid)
-
-    def test_the_retry_is_still_offered_after_a_run_and_whatever_the_setting(self) -> None:
-        item, aid = self.half()
-        run = self.sync()
-        self.assertEqual(self.pr(run)["airtable_writes_pending"], 1)
-        self.assertEqual(self.item(MOVED, key(1)).id, item.id)
-        self.by_update(True)
-        self.assert_retry(item, aid)
-
-    def test_never_retried_the_old_row_becomes_a_removal(self) -> None:
-        _item, aid = self.half()
-        self.automation("recNEW1")
-        self.sync()
-        self.sync()
-        self.assertEqual(self.roles_of(1, P3), [(self.member_role, "airtable_sync")])
-        self.assertEqual(self.rec(1, P3).managed_assignment_id, aid)
-        self.assertEqual(self.open_kinds(1, P1), [REMOVED])
-        self.assertEqual(self.roles_of(1, P1), [])
+        pass  # gone
 
     def test_a_failed_create_deletes_nothing(self) -> None:
         item, aid = self.moved()
         self.switch()
-        self.by_update(False)
-        self.sink.fail["create"] = http_error(422, "NO")
-        self.refused(item.id, "airtable_write_failed", CONFIRM)
-        self.assertEqual([c[0] for c in self.sink.writes()], ["create"])
+        self.sink.fail["POST"] = 422
+        self.refused(item.id, "invalid_value", CONFIRM)
+        self.assertEqual([c[0] for c in self.sink.writes()], ["POST"])
         self.assertIsNone(self.hub_rec(aid))
+        self.assertEqual(len(self.air_rows(1, P1)), 1)
+
+    def test_a_create_whose_answer_never_came_deletes_nothing_and_leaves_its_marker(self) -> None:
+        item, aid = self.moved()
+        self.switch()
+        self.sink.fail["POST"] = requests.Timeout("no answer")
+        self.refused(item.id, middleware_sink.OUTCOME_UNKNOWN, CONFIRM)
+        self.sink.fail.clear()
+        self.assertEqual([c[0] for c in self.sink.writes()], ["POST"])  # the old row is NOT deleted
+        self.assertEqual(len(self.air_rows(1, P1)), 1)
+        self.db.expire_all()
+        self.assertEqual(self.db.get(AirtableSyncItemV2, item.id).status, "open")
+        self.assertEqual((self.assignment(aid).source, self.rec(1).managed_assignment_id), ("airtable_sync", aid))
+        entry = self.marker(aid)
+        self.assertEqual(
+            (entry["outcome"], entry["cause"], entry["kind"], entry["key"], entry["from_key"]),
+            ("unknown", "timeout", "move", key(1, P3), key(1)),
+        )
+        self.assertEqual(self.click_logs(item.id), [sent_markers.ACTION_OUTCOME_UNKNOWN])
+        # Never sent again by itself.
+        self.assertEqual(self.refused(item.id, "item_stale", CONFIRM)["reason"], "already_sent")
+        self.assertEqual(len(self.creates()), 1)
+
+    def test_a_new_row_that_is_not_linkable_retires_the_old_pair_and_leaves_an_unknown_marker(self) -> None:
+        item, aid = self.moved()
+        self.switch()
+        self.sink.created_record_id = OTHER_ID
+        self.answer_ok(item.id, data=CONFIRM)
+        self.assertEqual([c[0] for c in self.sink.writes()], ["POST", "DELETE"])
+        entry = self.marker(aid)
+        self.assertEqual((entry["outcome"], entry["cause"], entry["kind"]), ("unknown", sent_markers.CAUSE_NOT_LINKED, "move"))
+        self.assertEqual(self.assignment(aid).source, "manual")
+        self.assertIsNone(self.pair_rec(1, P3))
+        self.assertEqual((self.rec(1).base, self.rec(1).managed_assignment_id), (None, None))
+
+    def test_a_delete_that_finds_the_old_row_changed_fails_the_move(self) -> None:
+        item, aid = self.moved()
+        self.switch()
+        state = {"posted": False, "reads": 0}
+
+        def on_write() -> None:
+            state["posted"] = True
+
+        def on_get(entity: str, n: int) -> None:
+            if entity == ROLES and state["posted"]:
+                state["reads"] += 1
+                if state["reads"] == 2:  # 1: the new row read back; 2: the sink's own read before the delete
+                    self.set_air(1, "Advisor")
+
+        self.sink.on_write = on_write
+        self.sink.on_get = on_get
+        detail = self.refused(item.id, "move_delete_failed", CONFIRM)
+        self.assertEqual(detail["cause"], "item_stale")
+        self.assertEqual([c[0] for c in self.sink.writes()], ["POST"])
+        self.assertEqual(len(self.air_rows(1, P1)), 1)
 
     def test_the_old_row_already_gone_at_the_retry(self) -> None:
         item, aid = self.half()
@@ -1495,6 +1689,26 @@ class MoveByCreateTests(MoveFixture):
         out = self.answer_ok(item.id, data=CONFIRM)
         self.assertEqual(self.sink.writes(), [])
         self.assertEqual(out["outcome"]["airtable"]["deleted"], False)
+        self.assertEqual(self.rec(1, P3).managed_assignment_id, aid)
+
+    @phase6.unittest.skip(REMOVED_MOVE_UPDATE)
+    def test_the_retry_is_still_offered_after_a_run_and_whatever_the_setting(self) -> None:
+        pass  # survives as test_never_retried_the_old_row_becomes_a_removal (no row id is kept: a run finishes it)
+
+    def test_never_retried_the_old_row_becomes_a_removal(self) -> None:
+        _item, aid = self.half()
+        self.sync()
+        self.sync()
+        self.assertEqual(self.roles_of(1, P3), [(self.member_role, "airtable_sync")])
+        self.assertEqual(self.rec(1, P3).managed_assignment_id, aid)
+        self.assertEqual(self.open_kinds(1, P1), [REMOVED])
+        self.assertEqual(self.roles_of(1, P1), [])
+        self.assertEqual(self.items(MOVED), [])
+        # ... and its Accept Hub finishes the move: the old row is deleted.
+        self.sink.calls.clear()
+        self.answer_ok(self.item(REMOVED, key(1)).id, data={"confirm_delete": True})
+        self.assertEqual(self.sink.writes(), [("DELETE", ROLES, self.old_row())])
+        self.assertEqual(self.air_rows(1, P1), [])
 
 
 class MovedConflictTests(MoveFixture):
@@ -1516,14 +1730,21 @@ class MovedConflictTests(MoveFixture):
         self.switch()
         self.refused(item.id, "confirm_needed")
         self.answer_ok(item.id, data=CONFIRM)
-        self.assertEqual(self.sink.writes(), [("update", T_ROLES, "recAPIr1", {PROG_BRIDGE: P3, "Designation": "Member"})])
-        self.assertEqual(self.base_role(1), self.lead_role)  # Rule 1: Airtable's current pair
-        self.sync()
-        self.assertEqual(self.items(rid=key(1)), [])
-        self.assert_not_given_back()
-        self.automation("recAPIr1")
-        self.sync()
+        self.assertEqual(self.sink.writes(), [("POST", ROLES, [cells(1, P3, "Member")]), ("DELETE", ROLES, self.old_row())])
+        # The old pair's row is deleted: its record is retired, not agreed
+        # on Airtable's last value.
+        self.assertEqual((self.rec(1).base, self.rec(1).managed_assignment_id), (None, None))
         self.assertEqual(self.roles_of(1, P3), [(self.member_role, "airtable_sync")])
+        self.sync()
+        self.assertEqual(self.items(rid=key(1)) + self.items(rid=key(1, P3)), [])
+        self.assert_not_given_back()
+        self.assertEqual(self.roles_of(1, P3), [(self.member_role, "airtable_sync")])
+
+    def test_a_simulated_accept_hub_moves_the_base_as_keep_current(self) -> None:
+        item, aid = self.conflict()
+        self.answer_ok(item.id, data=CONFIRM)  # switch off
+        self.assertEqual(self.sink.writes(), [])
+        self.assertEqual(self.base_role(1), self.lead_role)  # Rule 1: Airtable's current pair
 
     def test_one_way_offers_no_move(self) -> None:
         item, _aid = self.conflict()

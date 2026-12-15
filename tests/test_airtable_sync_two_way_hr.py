@@ -22,15 +22,20 @@ fields.
   - the `hub:` records: their own entities, never seen by the Users step
 
 Reuses phase 6's fixture (real runner and steps, a fake Airtable reader, the
-real router). The Airtable WRITE side is a fake sink that evaluates the
-writer's filter formulas against the same tables the fake reader serves, so a
-live write is what the next run reads. Airtable is never called.
+real router). The Airtable WRITE side is the real middleware sink over an
+in-memory middleware (tests/airtable_sync_fake_middleware.py) that serves the
+same tables the fake reader serves, so a live write is what the next run
+reads. Nothing is ever sent.
+
+C-2 (middleware plan §5): Accept Hub on HR fields is WITHDRAWN (the middleware
+has no update for the Users table). The click is refused up front and no
+longer offered: `HrAcceptHubWithdrawnTests`. The tests that pinned the HR
+click itself are skipped, not deleted, each with the rule it pinned.
 """
 
 from __future__ import annotations
 
 import logging
-import re
 from datetime import date
 
 # First: phase 6 sets the test environment before importing the app.
@@ -46,110 +51,13 @@ from app.db_v2.models.airtable_sync import (  # noqa: E402
     AirtableSyncRecordV2,
 )
 from app.services.airtable_sync import two_way  # noqa: E402
-from app.services.airtable_sync.airtable_writer import FieldInfo, TableRef  # noqa: E402
-from app.services.airtable_sync.settings_service import get_settings_row  # noqa: E402
+from app.services.airtable_sync.settings_service import AirtableSyncError, get_settings_row  # noqa: E402
 from scripts import migrate_airtable_sync_two_way as migration  # noqa: E402
-
-USERS_REF = TableRef(BASE, T_USERS)
-
+from tests.airtable_sync_fake_middleware import install  # noqa: E402
 
 def R(n: int) -> str:
     """A Users "Record ID" the writer accepts (`^rec[A-Za-z0-9]{14}$`)."""
     return f"recUSER{n:010d}"
-
-
-def _text(name: str, kind: str = "singleLineText") -> FieldInfo:
-    return FieldInfo(name, kind)
-
-
-USERS_SCHEMA = {
-    "Name": _text("Name", "multilineText"),
-    "Record ID": _text("Record ID", "formula"),
-    "Work Email": _text("Work Email", "email"),
-    "Alias Email": _text("Alias Email", "email"),
-    "First Name": _text("First Name"),
-    "Employment Type": FieldInfo("Employment Type", "multipleSelects", ("Full-time US", "Fellow", "Part-time")),
-    "Personal Email": _text("Personal Email", "email"),
-    "Birthday Shout-Out Opt-Out": _text("Birthday Shout-Out Opt-Out", "checkbox"),
-    "Headshot": _text("Headshot", "multipleAttachments"),
-    "Add to Website Date": _text("Add to Website Date", "dateTime"),
-    "StartDate": _text("StartDate", "date"),
-    "Manager Tech Stack Selections": FieldInfo(
-        "Manager Tech Stack Selections", "multipleSelects", ("Slack", "Notion", "Figma")
-    ),
-}
-
-_EQUALS = re.compile(r"^\{(?P<field>[^}]+)\} = '(?P<value>.*)'$")
-_EMAIL = re.compile(
-    r"^OR\(LOWER\(TRIM\(\{(?P<f1>[^}]+)\} & ''\)\) = '(?P<v1>.*)', LOWER\(TRIM\(\{(?P<f2>[^}]+)\} & ''\)\) = '(?P<v2>.*)'\)$"
-)
-
-
-class TablesSink:
-    """The write side of the fake Airtable: reads and writes the SAME rows
-    the fake reader serves. `find` evaluates the two formulas the HR click
-    uses (Record ID equality, the email OR); `update` sets the cells
-    (Airtable leaves empty cells out). `fail[op]` raises; `on_update` runs
-    first (to look at the database at the moment of the write)."""
-
-    def __init__(self, tables: dict):
-        self.tables = tables
-        self.calls: list[tuple] = []
-        self.fail: dict[str, Exception] = {}
-        self.on_update = None
-
-    def _rows(self, table: TableRef) -> list[dict]:
-        return self.tables[table.table_id]["records"]
-
-    def find(self, table, formula):
-        self.calls.append(("find", table.table_id, formula))
-        if "find" in self.fail:
-            raise self.fail["find"]
-        m = _EQUALS.match(formula)
-        if m:
-            hits = [r for r in self._rows(table) if r["fields"].get(m["field"]) == m["value"]]
-        else:
-            m = _EMAIL.match(formula)
-            if m is None:
-                raise AssertionError(f"unexpected formula {formula!r}")
-
-            def norm(v):
-                return str(v or "").strip().lower()
-
-            hits = [
-                r for r in self._rows(table)
-                if norm(r["fields"].get(m["f1"])) == m["v1"] or norm(r["fields"].get(m["f2"])) == m["v2"]
-            ]
-        return [{"id": r["id"], "fields": dict(r["fields"])} for r in hits]
-
-    def update(self, table, row_id, fields):
-        self.calls.append(("update", table.table_id, row_id, dict(fields)))
-        if self.on_update is not None:
-            self.on_update()
-        if "update" in self.fail:
-            raise self.fail["update"]
-        for r in self._rows(table):
-            if r["id"] == row_id:
-                for k, v in fields.items():
-                    if v is None or v == [] or v is False:
-                        r["fields"].pop(k, None)
-                    else:
-                        r["fields"][k] = v
-                return {"id": row_id, "fields": dict(r["fields"])}
-        raise AssertionError(f"no row {row_id}")
-
-    def create(self, table, fields):  # pragma: no cover - 2W-3 never creates
-        raise AssertionError("2W-3 never creates rows")
-
-    def delete(self, table, row_id):  # pragma: no cover
-        raise AssertionError("2W-3 never deletes rows")
-
-    def field_schema(self, table):
-        self.calls.append(("schema", table.table_id))
-        return dict(USERS_SCHEMA)
-
-    def writes(self) -> list[tuple]:
-        return [c for c in self.calls if c[0] in ("update", "create", "delete")]
 
 
 def http_error(status: int, text: str = "") -> requests.HTTPError:
@@ -162,7 +70,8 @@ def http_error(status: int, text: str = "") -> requests.HTTPError:
 class TwoWayHrFixture(phase6.SyncFixture):
     """Phase 6's people (Ada signed in and agreeing, Bo differing on First
     Name and StartDate, Cy new), with record ids the writer accepts, the
-    TablesSink as the write side, and the mode set per test."""
+    in-memory middleware as the write side (`self.sink`), and the mode set
+    per test."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -171,10 +80,7 @@ class TwoWayHrFixture(phase6.SyncFixture):
             r["fields"]["Record ID"] = remap[r["fields"]["Record ID"]]
         for r in self.tables[T_ROLES]["records"]:
             r["fields"]["Employee Record ID"] = remap[r["fields"]["Employee Record ID"]]
-        self.sink = TablesSink(self.tables)
-        previous = two_way.SINK_FACTORY
-        two_way.SINK_FACTORY = lambda _config: self.sink
-        self.addCleanup(setattr, two_way, "SINK_FACTORY", previous)
+        self.sink = install(self, self.tables, self.settings)
 
     # ── helpers ──────────────────────────────────────────────────────────
 
@@ -255,19 +161,19 @@ class OfferRuleTests(phase6.unittest.TestCase):
     def item(self, kind: str, field: str = "", hub="h") -> AirtableSyncItemV2:
         return AirtableSyncItemV2(kind=kind, field=field, payload={"hub": hub, "airtable": "a"})
 
-    def test_field_conflicts_except_the_excluded_fields(self) -> None:
-        for field in ("first_name", "start_date", "employment_type", "birthday_shoutout_opt_out", "personal_email", "work_email"):
-            self.assertTrue(two_way.offers_accept_hub(self.item("field_conflict", field)), field)
-        for field in ("headshot", "is_fellow", "name"):
+    def test_no_hr_field_conflict_is_offered(self) -> None:
+        # C-2: the Hub can't change an HR field in Airtable, whatever the field.
+        for field in ("first_name", "start_date", "employment_type", "birthday_shoutout_opt_out", "personal_email", "work_email",
+                      "headshot", "is_fellow", "name", "not_an_hr_field"):
             self.assertFalse(two_way.offers_accept_hub(self.item("field_conflict", field)), field)
-        self.assertFalse(two_way.offers_accept_hub(self.item("field_conflict", "not_an_hr_field")))
+            self.assertFalse(two_way.offers_accept_hub(self.item("field_conflict", field, hub=None)), field)
 
-    def test_work_email_with_a_blank_hub_side_is_never_offered(self) -> None:
-        self.assertFalse(two_way.offers_accept_hub(self.item("field_conflict", "work_email", hub=None)))
+    def test_a_work_email_change_is_never_offered(self) -> None:
         self.assertFalse(two_way.offers_accept_hub(self.item("work_email_change_signed_in", hub=None)))
-        self.assertTrue(two_way.offers_accept_hub(self.item("work_email_change_signed_in")))
-        # A blank Hub value on any other field is offered (with confirm_clear).
-        self.assertTrue(two_way.offers_accept_hub(self.item("field_conflict", "first_name", hub=None)))
+        self.assertFalse(two_way.offers_accept_hub(self.item("work_email_change_signed_in")))
+        # The item is still known as an HR item (for the refusal's text).
+        self.assertEqual(two_way.hr_field_of(self.item("work_email_change_signed_in")), "work_email")
+        self.assertEqual(two_way.hr_field_of(self.item("field_conflict", "first_name")), "first_name")
 
     def test_other_kinds_are_not_offered_in_2w3(self) -> None:
         # Scope names are offered from 2W-4 (test_airtable_sync_two_way_scopes).
@@ -284,17 +190,17 @@ class ModeTests(TwoWayHrFixture):
         self.assertEqual(self.sink.calls, [])
         self.assert_nothing_committed(item.id, R(2))
 
-    def test_two_way_offers_it_at_read_time_and_loses_it_with_the_mode(self) -> None:
+    def test_two_way_does_not_offer_it_on_an_hr_item_either(self) -> None:
         self.run_sync()
         item = self.item("field_conflict", R(2), "first_name")
         self.set_mode("two_way")
-        self.assertEqual(self.listed_choices(item.id), ["accept_airtable", "keep_current", "accept_hub"])
-        # The stored payload is untouched: the choice comes from the mode.
+        self.assertEqual(self.listed_choices(item.id), ["accept_airtable", "keep_current"])
         self.assertEqual(self.item("field_conflict", R(2), "first_name").payload["choices"], ["accept_airtable", "keep_current"])
         self.set_mode("one_way")
         self.assertEqual(self.listed_choices(item.id), ["accept_airtable", "keep_current"])
         self.accept_hub_refused(item.id, "invalid_choice")
 
+    @phase6.unittest.skip("C-2 removed: Accept Hub on an HR item (the resolve answer listing accept_hub on the person's other open HR items); survives as HrAcceptHubWithdrawnTests")
     def test_the_resolve_answer_lists_accept_hub_on_the_other_open_items(self) -> None:
         self.first_run_two_way()
         first = self.item("field_conflict", R(2), "first_name")
@@ -317,6 +223,62 @@ class ModeTests(TwoWayHrFixture):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+class HrAcceptHubWithdrawnTests(TwoWayHrFixture):
+    """C-2: the click refuses up front, with the approved text, before any
+    read; nothing is offered, nothing is committed."""
+
+    TEXT = "The Hub can't change HR fields in Airtable. Use Accept Airtable, or change the field in Airtable."
+
+    def test_the_text(self) -> None:
+        self.assertEqual(two_way.HR_ACCEPT_HUB_WITHDRAWN, self.TEXT)
+        self.assertNotIn("\u2014", self.TEXT)
+
+    def test_a_field_conflict_refuses_accept_hub_in_two_way(self) -> None:
+        self.first_run_two_way()
+        for live in (False, True):
+            self.switch_users(live)
+            for field in ("first_name", "start_date"):
+                item = self.item("field_conflict", R(2), field)
+                self.assertNotIn("accept_hub", self.listed_choices(item.id))
+                detail = self.accept_hub_refused(item.id, "invalid_choice")
+                self.assertEqual(detail["message"], self.TEXT)
+                self.assertEqual(detail["choices"], ["accept_airtable", "keep_current"])
+                self.assert_nothing_committed(item.id, R(2))
+        self.assertEqual(self.sink.calls, [])  # not even a read
+        self.assertEqual(self.at(2)["First Name"], "Bo")  # Airtable untouched
+        self.assertEqual(self.user(self.bo).first_name, "Robert")
+
+    def test_a_work_email_change_refuses_accept_hub_in_two_way(self) -> None:
+        self.linked_and_agreed()
+        self.at(1)["Work Email"] = "ada.new@renphil.org"
+        self.run_sync()
+        item = self.item("work_email_change_signed_in", R(1))
+        self.assertEqual(self.listed_choices(item.id), ["apply_keep_alias", "apply_drop_old", "skip"])
+        self.switch_users(True)
+        detail = self.accept_hub_refused(item.id, "invalid_choice")
+        self.assertEqual(detail["message"], self.TEXT)
+        self.assertEqual(self.sink.calls, [])
+        self.assertEqual(self.at(1)["Work Email"], "ada.new@renphil.org")
+        self.assertEqual(self.item("work_email_change_signed_in", R(1)).status, "open")
+
+    def test_the_core_refuses_whatever_calls_it(self) -> None:
+        self.first_run_two_way()
+        self.switch_users(True)
+        item = self.item("field_conflict", R(2), "first_name")
+        with self.assertRaises(AirtableSyncError) as ctx:
+            two_way.accept_hub_hr(self.db, item, {}, settings=self.settings, log=lambda *a, **k: None, actor_email=ADMIN_EMAIL)
+        self.assertEqual((ctx.exception.code, ctx.exception.message), ("invalid_choice", self.TEXT))
+        self.assertEqual(self.sink.calls, [])
+
+    def test_the_other_choices_still_work_in_two_way(self) -> None:
+        self.first_run_two_way()
+        self.resolved_ok(self.item("field_conflict", R(2), "first_name").id, "accept_airtable")
+        self.resolved_ok(self.item("field_conflict", R(2), "start_date").id, "keep_current")
+        self.assertEqual(self.user(self.bo).first_name, "Bo")
+        self.assertEqual(self.sink.calls, [])
+
+
+@phase6.unittest.skip("C-2 removed: the Accept Hub click on an HR field (fresh Hub state, the live Users read, the write or its simulation, hub_sent); survives as HrAcceptHubWithdrawnTests (the click is refused)")
 class ClickTests(TwoWayHrFixture):
     def test_switch_off_simulates_and_records_hub_sent(self) -> None:
         self.first_run_two_way()
@@ -466,6 +428,7 @@ class ClickTests(TwoWayHrFixture):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+@phase6.unittest.skip("C-2 removed: HR values sent by Accept Hub (confirm_clear, conversion by the live field type, the Work Email duplicate check, E1); survives as HrAcceptHubWithdrawnTests (the click is refused)")
 class HrFieldTests(TwoWayHrFixture):
     def test_blank_hub_value_needs_confirm_clear(self) -> None:
         self.edit_user(self.bo, first_name=None)
@@ -589,6 +552,7 @@ class HrFieldTests(TwoWayHrFixture):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+@phase6.unittest.skip("C-2 removed: the runs after an HR Accept Hub (Rule 1 and Rule 2 for an HR field). No click can make such an entry any more; users_step still reads an OLD remembered accept_hub as keep_current, untested here: gone")
 class NextRunTests(TwoWayHrFixture):
     def answer_bo(self, *, live: bool) -> None:
         self.first_run_two_way()
@@ -703,6 +667,7 @@ class BulkAndStatusTests(TwoWayHrFixture):
         self.assertEqual(writeback(), {"scopes": "simulated", "users": "live", "program_roles": "simulated"})
 
 
+@phase6.unittest.skip("C-2 removed: the direct writer's token scrubbing on an HR click; the sink's key scrubbing is in tests.test_airtable_sync_middleware_sink: gone")
 class SecretTests(TwoWayHrFixture):
     def test_the_token_never_reaches_the_answer_the_log_or_the_server_log(self) -> None:
         self.first_run_two_way()

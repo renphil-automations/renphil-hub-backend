@@ -172,13 +172,17 @@ class WriteSwitchTests(unittest.TestCase):
             w.simulated_reasons(off),
             {"scopes": "environment_switch", "users": "environment_switch", "program_roles": "environment_switch"},
         )
-        self.assertFalse(any(t.live for t in w.build_write_config(off).targets()))
+        # (C-2: the direct writer's config is gone; the sink's says the same.)
+        self.assertFalse(any(ms.build_sink_config(off).is_live(entity) for entity in ms.ENTITIES))
 
         on = settings(AIRTABLE_SYNC_WRITE_USERS=False)
         self.assertEqual(w.write_modes(on), {"scopes": "live", "users": "simulated", "program_roles": "live"})
         self.assertEqual(w.simulated_reasons(on), {"scopes": None, "users": "table_switch", "program_roles": None})
-        config = w.build_write_config(on)
-        self.assertEqual([t.live for t in config.targets()], [True, True, False, True])
+        config = ms.build_sink_config(on)
+        self.assertEqual(
+            {entity: config.is_live(entity) for entity in ms.ENTITIES},
+            {"clusters": True, "programs": True, "users": False, "program_roles": True},
+        )
 
     def test_the_environment_switch_wins_when_both_are_off(self) -> None:
         both_off = settings(AIRTABLE_MIDDLEWARE_WRITES=None, AIRTABLE_SYNC_WRITE_SCOPES=False)
@@ -201,7 +205,7 @@ class WriteSwitchTests(unittest.TestCase):
     def test_an_unreadable_source_is_never_live(self) -> None:
         s = settings(AIRTABLE_SYNC_SOURCE="copies")
         self.assertEqual(w.write_modes(s), {"scopes": "simulated", "users": "simulated", "program_roles": "simulated"})
-        self.assertFalse(any(t.live for t in w.build_write_config(s).targets()))
+        self.assertFalse(any(w.is_live(s, switch) for switch in ms.ENTITY_SWITCHES.values()))
         self.assertEqual(w.simulated_reason(s, w.SWITCH_SCOPES), "environment_switch")
 
     def test_additions_follow_the_switch(self) -> None:
@@ -1955,26 +1959,17 @@ class SecretTests(CallCase):
 # ---------------------------------------------------------
 
 
+WIRED = "C-2 removed: the sink not being wired in (C-2 wires the 2-way writer to it, on purpose)"
+
+
 class NotWiredTests(unittest.TestCase):
+    @unittest.skip(WIRED)
     def test_nothing_imports_the_sink_yet(self) -> None:
-        import pathlib
+        pass  # survives as WiredTests.test_only_these_modules_of_the_app_name_the_sink
 
-        folder = pathlib.Path(ms.__file__).parent
-        for name in ("two_way.py", "additions.py", "bulk_jobs.py", "resolutions.py"):
-            source = (folder / name).read_text(encoding="utf-8")
-            self.assertNotIn("middleware_sink", source, name)
-            self.assertNotIn("MiddlewareSink", source, name)
-
+    @unittest.skip(WIRED)
     def test_no_module_of_the_app_imports_the_sink(self) -> None:
-        import pathlib
-
-        app = pathlib.Path(ms.__file__).parents[2]
-        users = [
-            str(path.relative_to(app))
-            for path in app.rglob("*.py")
-            if path.name != "middleware_sink.py" and "middleware_sink" in path.read_text(encoding="utf-8")
-        ]
-        self.assertEqual(users, [])
+        pass  # survives as WiredTests.test_only_these_modules_of_the_app_name_the_sink
 
     def test_the_source_guard_is_unchanged(self) -> None:
         from app.services.airtable_sync import two_way
@@ -1982,6 +1977,52 @@ class NotWiredTests(unittest.TestCase):
         with self.assertRaises(AirtableSyncError) as ctx:
             two_way.make_writer(settings())
         self.assertEqual(ctx.exception.code, airtable_reader.TWO_WAY_SOURCE_CODE)
+
+
+class WiredTests(unittest.TestCase):
+    """Since C-2 the 2-way writer goes through the sink. Who names it, and
+    where one is built, is pinned on purpose."""
+
+    @staticmethod
+    def app_sources() -> dict[str, str]:
+        import pathlib
+
+        app = pathlib.Path(ms.__file__).parents[2]
+        return {
+            path.relative_to(app).as_posix(): path.read_text(encoding="utf-8")
+            for path in app.rglob("*.py")
+            if path.name != "middleware_sink.py"
+        }
+
+    def test_only_these_modules_of_the_app_name_the_sink(self) -> None:
+        users = sorted(name for name, source in self.app_sources().items() if "middleware_sink" in source)
+        folder = "services/airtable_sync/"
+        self.assertEqual(users, [folder + n for n in ("additions.py", "airtable_writer.py", "runner.py", "two_way.py")])
+
+    def test_a_sink_is_built_in_one_place_only(self) -> None:
+        builders = sorted(name for name, source in self.app_sources().items() if "MiddlewareSink(" in source)
+        self.assertEqual(builders, ["services/airtable_sync/two_way.py"])
+        source = self.app_sources()["services/airtable_sync/two_way.py"]
+        self.assertEqual(source.count("MiddlewareSink("), 1)
+        self.assertEqual(source.count("build_sink_config("), 1)
+
+    def test_the_direct_source_has_no_writer(self) -> None:
+        from app.services.airtable_sync import two_way
+
+        self.assertIsNone(two_way.SINK_FACTORY)  # only a test fixture ever sets it
+        for source in (None, "", "airtable"):
+            with self.assertRaises(AirtableSyncError) as ctx:
+                two_way.make_writer(settings(AIRTABLE_SYNC_SOURCE=source))
+            self.assertEqual(
+                (ctx.exception.code, ctx.exception.message),
+                (airtable_reader.TWO_WAY_SOURCE_CODE, two_way.DIRECT_SOURCE_REFUSAL),
+            )
+
+    def test_creating_programs_and_the_designation_options_stay_off_in_the_source(self) -> None:
+        from app.services.airtable_sync import designations
+
+        self.assertIs(ms.PROGRAM_CREATE_ENABLED, False)
+        self.assertIs(designations.DESIGNATION_OPTIONS_READY, False)
 
 
 if __name__ == "__main__":

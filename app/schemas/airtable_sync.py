@@ -330,8 +330,11 @@ class SyncItemsAPIResponse(BaseModel):
 class ResolveItemRequest(StrictRequestModel):
     """`choice` is one of the item's `choices`. `data` carries the pick for
     "Link to X": `{"user_id": n}` (ambiguous_match) or `{"scope_id": n}`
-    (scope_ambiguous_match), and for 2-way Accept Hub of a blank Hub value
-    `{"confirm_clear": true}` (2-way plan §5.5)."""
+    (scope_ambiguous_match), and what a 2-way Accept Hub needs:
+    `{"confirm_delete": true}` to delete a Program Roles row,
+    `{"confirm_move": true}` to move one to another program, and
+    `{"assignment_id": n}` when the person holds several hand-made roles on
+    the program. No HR value is sent to Airtable, so nothing clears a cell."""
 
     choice: StrictStr = Field(min_length=1, max_length=48)
     data: dict[str, Any] | None = None

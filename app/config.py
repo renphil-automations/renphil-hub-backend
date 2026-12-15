@@ -419,80 +419,23 @@ class Settings(BaseSettings):
     # switch are on (airtable_writer.simulated_reason). Not used in direct mode.
     AIRTABLE_MIDDLEWARE_WRITES: str | None = None
 
-    # ── 2-way sync: writing to Airtable (plan_airtable_two_way_sync §5.2, §5.8) ──
-    # Read by services/airtable_sync/airtable_writer.py only. Dev, Sandbox and
-    # prod read the SAME Airtable bases, so each switch is off unless set to
-    # true: with a switch off, the writer locates, reads and validates but
+    # ── 2-way sync: writing to Airtable (plan_airtable_two_way_sync §5.2;
+    #    on the middleware since plan_airtable_middleware §5) ──
+    # Every write goes through the middleware (the sink module of
+    # services/airtable_sync/); its field names and the Origin value "Hub" are
+    # code constants. Dev, Sandbox and prod reach the SAME Airtable tables, so each
+    # switch is off unless set to true: with a switch off (or
+    # AIRTABLE_MIDDLEWARE_WRITES off) the writer reads and validates but
     # never writes, and reports the operation as simulated.
-    AIRTABLE_SYNC_WRITE_SCOPES: bool = False  # clusters, programs, the cluster bridge cell
-    AIRTABLE_SYNC_WRITE_USERS: bool = False  # Users HR fields and new Users rows
+    AIRTABLE_SYNC_WRITE_SCOPES: bool = False  # clusters, programs, cluster links
+    AIRTABLE_SYNC_WRITE_USERS: bool = False  # new Users rows (HR fields are never written)
     AIRTABLE_SYNC_WRITE_PROGRAM_ROLES: bool = False  # Program Roles cells, new and deleted rows
     # 2W-9A (§5.17): the additions one run may send per table (simulated ones
     # count too); the rest wait for the next run. 0 = a run sends none.
     AIRTABLE_SYNC_AUTO_ADD_MAX: int = 25
-    # The token for writes. Blank → AIRTABLE_API_KEY. A secret: never log it.
-    AIRTABLE_SYNC_WRITE_API_KEY: str | None = None
-    # Scope names are written to the synced COPIES the sync reads, in the
-    # RenPhil Hub base (2-way plan D3; never the Fund & Program Tracker base).
-    # Base blank → RENPHIL_HUB_BASE_ID; table blank → the read setting
-    # (AIRTABLE_SYNC_CLUSTERS_TABLE / AIRTABLE_SYNC_PROGRAMS_TABLE); field
-    # names blank → the sync's read settings (AIRTABLE_SYNC_CLUSTERS_* /
-    # AIRTABLE_SYNC_PROGRAMS_*). Set these only to point at a test base.
-    AIRTABLE_SYNC_WRITE_CLUSTERS_BASE: str | None = None
-    AIRTABLE_SYNC_WRITE_CLUSTERS_TABLE: str | None = None
-    AIRTABLE_SYNC_WRITE_CLUSTERS_RECORD_ID_FIELD: str | None = None
-    AIRTABLE_SYNC_WRITE_CLUSTERS_NAME_FIELD: str | None = None
-    AIRTABLE_SYNC_WRITE_PROGRAMS_BASE: str | None = None
-    AIRTABLE_SYNC_WRITE_PROGRAMS_TABLE: str | None = None
-    AIRTABLE_SYNC_WRITE_PROGRAMS_RECORD_ID_FIELD: str | None = None
-    AIRTABLE_SYNC_WRITE_PROGRAMS_NAME_FIELD: str | None = None
-    # Cluster links (2-way plan §5.6.4, §5.8 "The bridge", D18; 2W-6). The Hub
-    # writes the program's full list of ORIGINAL cluster ids into one text
-    # field of the programs copy (the bridge); the colleague's automation in
-    # the original sets the link and clears the bridge. No link field is
-    # written ("Program Cluster" neither), and only the program side (F18).
-    # The automation REPLACES the link with the list (D27). The read field is
-    # "Cluster Record Id" (blank → AIRTABLE_SYNC_PROGRAMS_CLUSTER_RECORD_ID_FIELD),
-    # read live at the click. The separator: "," until F16. An empty list (a
-    # program's last cluster removed) is written as the clear word, since an
-    # empty bridge does nothing: "empty", "none" or "null" (F17).
-    AIRTABLE_SYNC_WRITE_PROGRAMS_CLUSTER_BRIDGE_FIELD: str = "Bridge Field to Cluster Record Id"
-    AIRTABLE_SYNC_WRITE_PROGRAMS_CLUSTER_RECORD_ID_FIELD: str | None = None
-    AIRTABLE_SYNC_WRITE_BRIDGE_SEPARATOR: str = ","
-    AIRTABLE_SYNC_WRITE_BRIDGE_CLEAR_VALUE: str = "none"
-    # Origin on a row the Hub creates (2-way plan §5.6.3, §5.8; R12, D26).
-    # The programs copy's Origin field (F9): blank → Hub-made programs are
-    # not sent, only counted (`hub_programs_origin_unset`). The value written
-    # there must already be one of the field's choices (no typecast). The
-    # Cluster copy's Origin field (F12): blank → a cluster is created with
-    # its name only. A Cluster Origin, once set, takes the same value.
-    AIRTABLE_SYNC_WRITE_PROGRAMS_ORIGIN_FIELD: str | None = None
-    AIRTABLE_SYNC_WRITE_PROGRAMS_ORIGIN_HUB_VALUE: str = "Hub"
-    AIRTABLE_SYNC_WRITE_CLUSTERS_ORIGIN_FIELD: str | None = None
-    # Users and Program Roles: where Airtable accepts writes is not settled
-    # (plan §4, B-1). Blank → the base and table the sync reads
-    # (RENPHIL_HUB_BASE_ID, USERS_TABLE / AIRTABLE_SYNC_PROGRAM_ROLES_TABLE);
-    # field names blank → the sync's read settings.
-    AIRTABLE_SYNC_WRITE_USERS_BASE: str | None = None
-    AIRTABLE_SYNC_WRITE_USERS_TABLE: str | None = None
-    # Users field names that differ in the write target, as
-    # "logical=Airtable name;logical=Airtable name" (logical names as in
-    # airtable_reader.USERS, e.g. "status=Employee Status;record_id=Record ID").
-    AIRTABLE_SYNC_WRITE_USERS_FIELD_NAMES: str | None = None
-    AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_BASE: str | None = None
-    AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_TABLE: str | None = None
-    AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_EMPLOYEE_RECORD_ID_FIELD: str | None = None
-    AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_PROGRAM_RECORD_ID_FIELD: str | None = None
-    AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_DESIGNATION_FIELD: str | None = None
-    # Program Roles rows (2-way plan §5.7.5, §5.8 "The bridge", D18; 2W-8). A
-    # new row gets the ORIGINAL person and program ids in these two text
-    # fields (plus Designation) and never the pair key, which the colleague's
-    # automation fills through the link. A moved assignment updates the
-    # program bridge of the existing row (default on); off: a new row, then
-    # the old one is deleted (§5.7.1).
-    AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_EMPLOYEE_BRIDGE_FIELD: str = "Bridge Field to Original Employee Record ID"
-    AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_PROGRAM_BRIDGE_FIELD: str = "Bridge Field to Original Program Record ID"
-    AIRTABLE_SYNC_WRITE_PROGRAM_ROLES_MOVE_BY_UPDATE: bool = True
+    # (The write-target, bridge, write-key, Origin and move settings of the
+    # direct 2-way writer are gone: `extra="ignore"` lets an environment that
+    # still sets them boot.)
 
     # ══════════════════════════════════════════════════════════════════
     # Cloudflare R2: headshots copied by the Airtable sync (plan v2 §7)

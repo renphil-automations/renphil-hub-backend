@@ -53,7 +53,7 @@ from app.db_v2.models.airtable_sync import (
     AirtableSyncRunV2,
     AirtableSyncSettingsV2,
 )
-from app.services.airtable_sync import airtable_reader, airtable_writer, designations
+from app.services.airtable_sync import airtable_reader, airtable_writer, designations, middleware_sink
 from app.services.airtable_sync.additions import Additions
 from app.services.airtable_sync.airtable_reader import (
     AirtableReadError,
@@ -327,10 +327,10 @@ class RunContext:
     sync_mode: str = DEFAULT_SYNC_MODE
     review_scopes: bool = False
     review_assignments: bool = False
-    # 2W-5 (2-way plan §5.6.3, §5.8): the Origin a create would write, per
-    # scope type ("cluster" / "program" → the value, or None when that copy's
-    # Origin field is not set). A Hub-made program is listed only when its
-    # entry is set (`hub_programs_origin_unset` otherwise).
+    # 2W-5 (2-way plan §5.6.3): the Origin a create would write, per scope
+    # type ("cluster" / "program" → the value, or None when the Hub creates
+    # no row of that type). A Hub-made program is listed only when its entry
+    # is set (`hub_programs_create_off` otherwise).
     scope_origin: dict[str, str | None] = field(default_factory=dict)
     # 2W-9A (§5.17, D23): what this run may send by itself, and which switches
     # are on. Only in a 2-way run (None in 1-way); a preview's has no writer.
@@ -375,12 +375,12 @@ class RunContext:
 
 
 def _scope_origin(settings: Any) -> dict[str, str | None]:
-    """RunContext.scope_origin, from the run's one settings read."""
-    value = airtable_writer.origin_hub_value(settings)
-    return {
-        "cluster": value if airtable_writer.origin_field(settings, "clusters") else None,
-        "program": value if airtable_writer.origin_field(settings, "programs") else None,
-    }
+    """RunContext.scope_origin: what a create writes to Origin, per scope
+    type, or None when the Hub creates no row of that type. Constants since
+    the middleware (MW5): `Hub` for a cluster; for a program only while the
+    sink allows creating programs. (`settings` is no longer read.)"""
+    value = airtable_writer.ORIGIN_HUB_VALUE
+    return {"cluster": value, "program": value if middleware_sink.PROGRAM_CREATE_ENABLED else None}
 
 
 # Models a preview may write. Anything else in a flush fails the run.
@@ -591,7 +591,7 @@ class SyncRunner:
             # In middleware mode this is the middleware's key (R7).
             secret = config.api_key
             # A 2-way run on the middleware source fails before anything is
-            # read: its writer and its sent-row matching are direct-only.
+            # read, while the guard holds (airtable_reader.two_way_source_problem).
             if started.mode.sync_mode == TWO_WAY and config.source == airtable_reader.SOURCE_MIDDLEWARE:
                 raise AirtableSyncConfigError(airtable_reader.TWO_WAY_SOURCE_MESSAGE)
             # Snapshot first, fail fast: all four tables read and every

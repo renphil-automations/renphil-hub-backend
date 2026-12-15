@@ -43,24 +43,37 @@ changed again; a `kept` entry (Keep current on a 2-way conflict) stops the
 item for that same decision. Only additions are ever written by a run
 (2W-9A, additions.py); edits, deletes and put-backs wait for a click.
 
-2-way, a cluster or program made in the Hub (2-way plan §5.6.3, §5.19, phase
-2W-5): after the step's matching, `hub_added` raises `scope_hub_added` (on
-`hub:<scope id>`, holds nothing; Accept Hub creates the row at the click,
-two_way.accept_hub_scope_added) for every unlinked scope of the step's type,
-programs only once their Origin field is set. The click leaves the copy row
-id on a `scope_hub` record; BEFORE name matching, `adopt_sent_row` links
-THAT scope to the row with that copy row id once its "Record ID" is filled
-(pending and counted until then; never matched by name meanwhile), keeps
-Origin "Hub", and deletes the `hub:` record.
+2-way, a cluster or program made in the Hub (2-way plan §5.6.3, phase 2W-5;
+middleware plan §5.3): after the step's matching, `hub_added` raises
+`scope_hub_added` (on `hub:<scope id>`, holds nothing; Accept Hub creates the
+row at the click, two_way.accept_hub_scope_added) for every unlinked scope of
+the step's type, programs only while the sink allows creating them
+(`hub_programs_create_off` otherwise). A create the middleware answers links
+the scope AT THE WRITE, by the id it returns: nothing waits for a run.
 
-2-way, cluster links (2-way plan §5.6.4, §5.19, phase 2W-6): `_edges` raises
+Only a create that was simulated, or whose outcome is unknown, leaves a
+marker on the scope's `scope_hub` record (sent_markers.py; never a row id; an
+entry without an `outcome` is old data and is ignored):
+  - `simulated` (D23): pending (`airtable_writes_pending`), not asked again,
+    until a row with the scope's name links it by name; with the switch on
+    now it comes back as its item
+  - `unknown`: the row is matched by the NAME THAT WAS SENT (kept in the
+    marker) as well as by the scope's name now, so a Hub rename after the
+    send can't make a second scope. Pending (`airtable_writes_unknown`)
+    until the first real run that STARTED after the send and ran this step:
+    if that run links it, the marker goes with the `hub:` record; if not,
+    `airtable_write_not_created`, the slim `sent_once` marker stays (a run
+    never sends it by itself) and the scope is asked about again. The marker
+    is ended only in the step's LAST commit (`_apply_unknown`), so a step
+    that fails leaves it untouched
+
+2-way, cluster links (2-way plan §5.6.4, phase 2W-6): `_edges` raises
 `cluster_edge_hub_added` (a hand-made cluster → program edge between two
 linked scopes that "Cluster Record Id" doesn't list) and
 `cluster_edge_hub_removed` (where `hub_differs` is logged for an edge), both
 on the program, field = the cluster's Record Id; Accept Hub (two_way.
-accept_hub_cluster_link) writes the program's full list to the bridge. Rule
-2 per cluster on `hub_sent["cluster:<id>"]`; a Hub-made program's create
-carries its linked clusters (D29), handed over at `adopt_sent_row`.
+accept_hub_cluster_link) writes the program's full list. Rule 2 per cluster
+on `hub_sent["cluster:<id>"]`.
 
 Programs, on top: a row with no Cluster Record Id named like a cluster IS
 that cluster (C2: an alias record, no scope). The alias is also REMEMBERED
@@ -110,6 +123,7 @@ from app.db_v2.models.role_assignment import RoleAssignmentV2
 from app.db_v2.models.scope import ORIGIN_AIRTABLE, ORIGIN_HUB, ScopeEdgeV2, ScopeV2
 from app.db_v2.models.user import UserV2
 from app.services import rbac_service
+from app.services.airtable_sync import sent_markers
 from app.services.airtable_sync.items import ItemBook
 from app.services.rbac_graph_service import RbacGraphError, create_scope_edge
 
@@ -131,7 +145,10 @@ HUB_CHANGED = "scope_name_hub_changed"  # 2-way only (2-way plan §5.6.1)
 # are checked per Airtable record: `_ScopeStep.hub_added` checks it.
 HUB_ADDED = "scope_hub_added"
 SCOPE_HUB = "scope_hub"  # the `hub:` records' entity for scopes (§5.3)
-ROW = "row"  # the hub_sent key of a row the Hub created
+ROW = sent_markers.ROW  # the hub_sent key of a row the Hub sent without getting it linked
+# In `base` of a `program` record: the Hub created this row (two_way.
+# _link_created_scope), so it is a program, never a C2 alias.
+HUB_CREATED = "hub_created"
 SCOPE_KINDS = (
     "scope_type_mismatch",
     "scope_ambiguous_match",
@@ -152,11 +169,11 @@ HUB_EDGE_REMOVED = "cluster_edge_hub_removed"
 LINK_KINDS = (EDGE_REMOVED, HUB_EDGE_ADDED, HUB_EDGE_REMOVED)
 EDGE_KINDS = ("unknown_cluster", *LINK_KINDS)
 # hub_sent on the program's `program` record (Rule 2): one entry per cluster
-# under `cluster:<Record Id>` ({op: add / remove, list, text, simulated, at,
-# by, item_id} or {kept: True, ...}), and the bridge text last sent under
-# `cluster_bridge` (the click's stale check).
-LINK_PREFIX = "cluster:"
-BRIDGE_SENT = "cluster_bridge"
+# under `cluster:<Record Id>` ({op: add / remove, list, simulated, at, by,
+# item_id} or {kept: True, ...}). No other key is read. An entry of the
+# bridge design (it holds the bridge `text`) is old data: not read, and left
+# as it is (sent_markers.is_old_link_entry).
+LINK_PREFIX = sent_markers.LINK_PREFIX
 ADD, REMOVE = "add", "remove"
 
 
@@ -165,23 +182,42 @@ def link_key(cluster_record_id: str) -> str:
 
 
 def link_entries(hub_sent: dict | None) -> dict[str, dict]:
-    """The program's per-cluster hub_sent entries, by cluster Record Id."""
+    """The program's per-cluster hub_sent entries, by cluster Record Id.
+    Old entries (the bridge design) are not among them."""
     return {
         k[len(LINK_PREFIX):]: v
         for k, v in (hub_sent or {}).items()
-        if k.startswith(LINK_PREFIX) and isinstance(v, dict)
+        if k.startswith(LINK_PREFIX) and isinstance(v, dict) and not sent_markers.is_old_link_entry(v)
     }
+
+
+def contradicted_links(live: Iterable[str], entries: dict[str, dict]) -> list[str]:
+    """The clusters whose WRITTEN add / remove the live list no longer
+    shows. A written change is in Airtable from the moment it is sent (one
+    update of the list), so this means someone changed the list in Airtable
+    since: it must never be folded back into a later list. (A simulated
+    entry was never sent, a `kept` one sent nothing: neither can be
+    contradicted.)"""
+    now = set(live)
+    out = []
+    for c, e in entries.items():
+        if e.get("kept") or e.get("simulated"):
+            continue
+        op = e.get("op")
+        if (op == ADD and c not in now) or (op == REMOVE and c in now):
+            out.append(c)
+    return sorted(out)
 
 
 def full_link_list(
     live: Iterable[str], entries: dict[str, dict], *, add: str | None = None, remove: str | None = None
 ) -> list[str]:
-    """The program's FULL intended cluster list for the bridge (§5.6.4; the
-    automation replaces, D27): the live "Cluster Record Id" ids, plus the
+    """The program's FULL intended cluster list (§5.6.4; an update replaces
+    the whole list, D27): the live "Cluster Record Id" ids, plus the
     adds already sent and still pending, minus the removals still pending,
     plus or minus this change. Order kept (pending adds by when they were
     sent), no duplicates. `kept` entries sent nothing and count for nothing."""
-    sent = [(e.get("at") or "", c, e) for c, e in entries.items() if not e.get("kept")]
+    sent = [(e.get("at") if isinstance(e.get("at"), str) else "", c, e) for c, e in entries.items() if not e.get("kept")]
     removes = {c for _at, c, e in sent if e.get("op") == REMOVE}
     out = [c for c in dict.fromkeys(live) if c not in removes]
     for _at, c, e in sorted(sent, key=lambda t: (t[0], t[1])):
@@ -224,6 +260,18 @@ def _utc_now() -> datetime:
 def name_key(name: str) -> str:
     """K3's comparison: trimmed, case-insensitive."""
     return name.strip().casefold()
+
+
+def linked_base(name: str, scope_type: str | None, marker: Any) -> dict:
+    """A scope record's base when the scope is linked to a row by name.
+    `marker`: the scope's own row marker, if it has one. A PROGRAM whose
+    create has an unknown outcome is being settled by this link, so the row
+    is the Hub's (`HUB_CREATED`, as a create that links at the click sets
+    it). Never for any other link: a hand-made program is as any row."""
+    base: dict = {"name": name}
+    if scope_type == "program" and sent_markers.is_unknown(marker):
+        base[HUB_CREATED] = True
+    return base
 
 
 def hub_key(scope_id: int) -> str:
@@ -269,10 +317,6 @@ class ScopeIndex:
         self.by_record_id: dict[str, HubScope] = {}
         self._by_name: dict[str, list[HubScope]] = {}
         self.keys: set[str] = set()
-        # Scopes waiting for the row an Accept Hub created (by copy row id,
-        # §5.19): never matched by name meanwhile, so another row with the
-        # name can't take them (it is held as `scope_name_taken`).
-        self.waiting: set[int] = set()
         for hs in scopes:
             self.add(hs)
 
@@ -331,7 +375,7 @@ class ScopeIndex:
         return [
             hs
             for hs in self.named(name)
-            if hs.record_id is None and not hs.reserved and hs.type is not None and hs.id not in self.waiting
+            if hs.record_id is None and not hs.reserved and hs.type is not None
         ]
 
     def unique_key(self, name: str) -> str:
@@ -368,14 +412,14 @@ class _ScopeStep:
         self.book = ItemBook(ctx, entity)
         self.index = ScopeIndex.load(self.db, ctx.state.get(VIRTUAL_SCOPES, ()) if ctx.dry_run else ())
         self._load_records()
+        # `unknown` markers this run ends without a link: scope id → the
+        # entry's `at` (decided in `hub_added`, applied in the last commit).
+        self.not_created: dict[int, Any] = {}
         self._load_sent()
         self.pending_counted: set[int] = set()
-        # 2W-6 (D29): cluster links a Hub-made program's create carried in its
-        # bridge, by the program's Record ID, handed from `adopt_sent_row` to
-        # the Programs step's `_edges` (which writes them onto the program's
-        # record as pending adds), and the bridge text that create sent.
-        self.carried: dict[str, dict[str, dict]] = {}
-        self.carried_bridge: dict[str, dict] = {}
+        # The rows of this step's table this run matched, by name: name key
+        # → Record IDs (`sync_scope`; `_sent_row_is_here`).
+        self.rows_named: dict[str, list[str]] = {}
         # Names that block this step's scopes besides the Hub's own (the
         # Programs step adds the snapshot's cluster names, A-2).
         self.reserved_names: dict[str, str] = {}
@@ -391,108 +435,113 @@ class _ScopeStep:
         }
 
     def _load_sent(self) -> None:
-        """2W-5 (§5.3, §5.19): this type's `hub:` records holding a row an
-        Accept Hub created (or simulated): by scope id, and by the copy row id
-        Airtable returned (none when simulated)."""
+        """This type's markers (sent_markers.py): the `scope_hub` records
+        whose `hub_sent["row"]` has an outcome, by scope id. An entry without
+        one (old data) is not read. `sent_names`: the name each `unknown`
+        marker SENT → its scope ids, for name matching (`_unlinked`).
+        `sent_once`: the scopes (of any type) whose send ended without a
+        link: never sent by a run again."""
         self.sent: dict[int, AirtableSyncRecordV2] = {}
-        self.sent_rows: dict[str, AirtableSyncRecordV2] = {}
-        for r in self.db.query(AirtableSyncRecordV2).filter(AirtableSyncRecordV2.entity == SCOPE_HUB):
-            entry = (r.hub_sent or {}).get(ROW)
-            if r.hub_id is None or not isinstance(entry, dict) or entry.get("type") != self.type:
+        self.sent_names: dict[str, list[int]] = {}
+        self.sent_once: set[int] = set(self.not_created)
+        for r in self.db.query(AirtableSyncRecordV2).filter(AirtableSyncRecordV2.entity == SCOPE_HUB).order_by(AirtableSyncRecordV2.id):
+            if r.hub_id is None:
                 continue
+            if sent_markers.sent_once_of(r.hub_sent) is not None:
+                self.sent_once.add(r.hub_id)
+            entry = sent_markers.marker_of(r.hub_sent)
+            if entry is None or entry.get("type") != self.type:
+                continue
+            if r.hub_id in self.not_created and self.not_created[r.hub_id] == entry.get("at"):
+                continue  # ended by this run already (in memory)
             self.sent[r.hub_id] = r
-            if entry.get("row_id"):
-                self.sent_rows[entry["row_id"]] = r
-        self.index.waiting = {r.hub_id for r in self.sent_rows.values()}
+            value = entry.get("value")
+            if sent_markers.is_unknown(entry) and isinstance(value, str) and value.strip():
+                self.sent_names.setdefault(name_key(value), []).append(r.hub_id)
+
+    def _marker(self, scope_id: int | None) -> dict | None:
+        record = self.sent.get(scope_id) if scope_id is not None else None
+        return sent_markers.marker_of(record.hub_sent) if record is not None else None
 
     def _drop_sent(self, record: AirtableSyncRecordV2) -> None:
         """The scope is linked (or gone): its `hub:` record goes, the normal
         record takes over (§5.3). Real runs only."""
         self.sent.pop(record.hub_id, None)
-        for row_id in [k for k, v in self.sent_rows.items() if v is record]:
-            del self.sent_rows[row_id]
-        self.index.waiting.discard(record.hub_id)
+        for ids in self.sent_names.values():
+            if record.hub_id in ids:
+                ids.remove(record.hub_id)
         if not self.ctx.dry_run:
             self.db.delete(record)
             self.db.flush()
 
-    def _count_pending(self, scope_id: int, name: str | None, row_id: str | None) -> None:
-        """Rule 2: a created row not linked yet is counted once per run, not
-        asked about again and not skipped silently."""
+    def _count_pending(self, scope_id: int, name: str | None, entry: dict) -> None:
+        """Rule 2: a marker that still waits is counted once per run, not
+        asked about again and not skipped silently. A simulated one is
+        `airtable_writes_pending`; an unknown one `airtable_writes_unknown`
+        (the row may exist: a later run tells)."""
         if scope_id in self.pending_counted:
             return
         self.pending_counted.add(scope_id)
-        self.counts["airtable_writes_pending"] += 1
-        self.log("airtable_write_pending", airtable_record_id=hub_key(scope_id), hub_id=scope_id, subject=name, field=ROW, new_value=row_id)
+        self.counts[sent_markers.COUNT_UNKNOWN if sent_markers.is_unknown(entry) else "airtable_writes_pending"] += 1
+        self.log(
+            "airtable_write_pending", airtable_record_id=hub_key(scope_id), hub_id=scope_id, subject=name, field=ROW,
+            old_value=entry.get("outcome"), new_value=entry.get("value"),
+        )
 
-    def adopt_sent_row(self, rec: SnapshotRecord) -> str | None:
-        """Linking a row the Hub created (§5.19, D26), BEFORE name matching:
-        the snapshot row whose copy row id (`api_id`) an Accept Hub recorded.
+    def _run_started_at(self) -> datetime | None:
+        from app.db_v2.models.airtable_sync import AirtableSyncRunV2
 
-          "Record ID" still empty → "pending": counted, the row is consumed
-                                    (not a silent `skipped_no_record_id`)
-          filled                  → "linked": THAT scope gets the Record ID
-                                    (even if either side was renamed since:
-                                    no duplicate, no ambiguous match), keeps
-                                    Origin "Hub", the `hub:` record goes,
-                                    `airtable_write_confirmed`; the record is
-                                    then synced as usual (a first link by
-                                    Record ID, so a rename since is a Hub
-                                    change or a rename, as for any first link)
-          the scope gone, or linked to another record → the entry is spent
-                                    (`hub_record_dropped`), the row is
-                                    matched like any other (None)
-        None when the row is not one the Hub created."""
-        record = self.sent_rows.get(rec.api_id)
-        if record is None:
+        return self.db.query(AirtableSyncRunV2.started_at).filter(AirtableSyncRunV2.id == self.ctx.run_id).scalar()
+
+    def _started(self) -> datetime | None:
+        """When this run started, read once. None in a preview."""
+        if self.ctx.dry_run:
             return None
-        name, rid, sid = rec.fields.get("name"), rec.record_id, record.hub_id
-        if not rid:
-            self._count_pending(sid, name, rec.api_id)
-            return "pending"
-        hs = self.index.by_id.get(sid)
-        owner = self.index.by_record_id.get(rid)
-        if hs is None or hs.type != self.type or hs.record_id not in (None, rid) or owner not in (None, hs):
-            self.log("hub_record_dropped", airtable_record_id=rid, hub_id=sid, subject=name, field=ROW, old_value=rec.api_id)
-            self._drop_sent(record)
-            self.commit()
-            return None
-        if hs.record_id is None:
-            self._set_link(hs, rid)
-            self.counts["linked"] += 1
-            self.log("linked", airtable_record_id=rid, hub_id=hs.id, subject=name, old_value=hs.name, new_value=rid)
-        self.counts["airtable_writes_confirmed"] += 1
-        self.log("airtable_write_confirmed", airtable_record_id=rid, hub_id=hs.id, subject=name, field=ROW, old_value=rec.api_id, new_value=rid)
-        self._carry_links(rid, (record.hub_sent or {}).get(ROW) or {})
-        self._drop_sent(record)
-        self.commit()
-        return "linked"
+        if not hasattr(self, "_started_at"):
+            self._started_at = self._run_started_at()
+        return self._started_at
 
-    def _carry_links(self, rid: str, entry: dict) -> None:
-        """D29 (2W-6): a program created with its linked clusters' ids in the
-        bridge. Once linked, those links are pending adds like any Accept
-        Hub's (confirmed by "Cluster Record Id", never re-asked as
-        `cluster_edge_hub_added`): `_edges` puts them on the program's
-        record."""
-        clusters = [c for c in entry.get("clusters") or [] if isinstance(c, str)]
-        if not clusters:
+    def _apply_unknown(self) -> None:
+        """The step's last write, in its last commit: end the `unknown`
+        markers this run could not link (`hub_added`), so a step that failed
+        before left them untouched. `airtable_write_not_created`; the slim
+        "sent once" marker stays, so a run never sends the scope by itself.
+        The marker must still be the one that was decided on, and the scope
+        still unlinked.
+
+        Also here: a marker of this type whose scope is gone, or was linked
+        some other way (a Record ID set by hand), is over: its `hub:` record
+        goes (`hub_record_dropped`)."""
+        if self.ctx.dry_run:
             return
-        common = {
-            "op": ADD,
-            "list": clusters,
-            "text": entry.get("bridge_text"),
-            "simulated": bool(entry.get("simulated")),
-            "at": entry.get("at"),
-            "by": entry.get("by"),
-            "item_id": entry.get("item_id"),
-            "from_create": True,
-        }
-        self.carried[rid] = {c: dict(common) for c in clusters}
-        if entry.get("bridge_text"):
-            self.carried_bridge[rid] = {
-                "text": entry["bridge_text"], "ids": clusters, "simulated": common["simulated"], "at": common["at"],
-                "by": common["by"], "item_id": common["item_id"],
-            }
+        for sid, record in list(self.sent.items()):
+            hs = self.index.by_id.get(sid)
+            if hs is None or hs.record_id:
+                self.log(
+                    "hub_record_dropped", airtable_record_id=hs.record_id if hs is not None else None, hub_id=sid,
+                    subject=hs.name if hs is not None else None, field=ROW,
+                    old_value=(self._marker(sid) or {}).get("outcome"),
+                )
+                self._drop_sent(record)
+        if not self.not_created:
+            return
+        for record in (
+            self.db.query(AirtableSyncRecordV2)
+            .filter(AirtableSyncRecordV2.entity == SCOPE_HUB, AirtableSyncRecordV2.hub_id.in_(sorted(self.not_created)))
+            .order_by(AirtableSyncRecordV2.id)
+        ):
+            entry = sent_markers.marker_of(record.hub_sent)
+            if entry is None or not sent_markers.is_unknown(entry) or entry.get("at") != self.not_created[record.hub_id]:
+                continue
+            hs = self.index.by_id.get(record.hub_id)
+            if hs is None or hs.record_id:
+                continue
+            self.log(
+                sent_markers.ACTION_NOT_CREATED, airtable_record_id=hub_key(hs.id), hub_id=hs.id, subject=hs.name, field=ROW,
+                old_value=entry.get("value"), new_value=entry.get("cause"),
+            )
+            sent_markers.end_marker(record, sent_markers.REASON_NOT_CREATED)
+        self.db.flush()
 
     # ── transactions ────────────────────────────────────────────────────
 
@@ -593,6 +642,7 @@ class _ScopeStep:
         name taken). One transaction, committed here."""
         book = self.book
         book.evaluate(rid, ("scope_deleted", "scope_type_mismatch", "scope_ambiguous_match"))
+        self.rows_named.setdefault(name_key(name), []).append(rid)
         hs = self.index.by_record_id.get(rid)
         try:
             if hs is not None:
@@ -693,6 +743,13 @@ class _ScopeStep:
     def _unlinked(self, rec: SnapshotRecord, rid: str, name: str) -> HubScope | None:
         book = self.book
         candidates = self.index.unlinked_named(name)
+        # A scope whose create has an unknown outcome is ALSO matched by the
+        # name that was sent (its marker's), whatever the Hub calls it now:
+        # this row may be the one that create made.
+        for sid in self.sent_names.get(name_key(name), ()):
+            hs = self.index.by_id.get(sid)
+            if hs is not None and hs.record_id is None and not hs.reserved and hs.type is not None and hs not in candidates:
+                candidates.append(hs)
         if len(candidates) > 1:
             self.counts["held"] += 1
             book.raise_item(
@@ -720,14 +777,18 @@ class _ScopeStep:
             self.log("linked", airtable_record_id=rid, hub_id=hs.id, subject=name, old_value=hs.name, new_value=rid)
             self.counts["linked"] += 1
             sent = self.sent.get(hs.id)
+            base = linked_base(name, self.type, self._marker(hs.id))
             if sent is not None:
-                # A simulated create (no copy row id): a row made by hand
-                # with the name took over. The `hub:` record is done.
-                self.log("hub_record_dropped", airtable_record_id=rid, hub_id=hs.id, subject=name, field=ROW)
+                # Its marker is over: a simulated create whose name a row
+                # made by hand took, or an unknown one whose row is here.
+                self.log(
+                    "hub_record_dropped", airtable_record_id=rid, hub_id=hs.id, subject=name, field=ROW,
+                    old_value=(self._marker(hs.id) or {}).get("outcome"),
+                )
                 self._drop_sent(sent)
             if hs.name != name:
                 self._hub_changed(rid, hs, name, name)
-            self.save_record(rid, rec, hub_id=hs.id, base={"name": name})
+            self.save_record(rid, rec, hub_id=hs.id, base=base)
             self.commit()
             return hs
 
@@ -853,6 +914,16 @@ class _ScopeStep:
 
     # ── 2-way: a cluster or program made in the Hub (§5.6.3, 2W-5) ──────
 
+    def _sent_row_is_here(self, entry: dict) -> bool:
+        """Whether a row of this run's table carries the name this marker
+        SENT and no scope is linked to it: it may be the very row that
+        create made, held by the matching (several Hub scopes could be its
+        scope, a type mismatch, …). Such a marker is not "not created"."""
+        value = entry.get("value")
+        if not isinstance(value, str) or not value.strip():
+            return False
+        return any(self.index.by_record_id.get(rid) is None for rid in self.rows_named.get(name_key(value), ()))
+
     def hub_added(self, table_names: set[str]) -> None:
         """After the step's normal matching: every live scope of this step's
         type with no Record ID (never a plain Scope, never the universal,
@@ -860,19 +931,30 @@ class _ScopeStep:
         `hub:<scope id>` key, so a run that doesn't raise it (1-way, linked
         meanwhile, …) closes it. In a 2-way run it is raised unless:
 
-          - an Accept Hub already sent it (Rule 2): counted
-            `airtable_writes_pending`, not asked again
+          - a marker waits for it (Rule 2): a simulated create, counted
+            `airtable_writes_pending`; an unknown one that this run can't
+            settle yet (it was sent after the run started, or this is a
+            preview), counted `airtable_writes_unknown`. Not asked again
           - a row of either scope table has its name: the normal matching's
             items (type mismatch, name taken, …) are about it already
-          - a program while the programs copy's Origin field is unset: not
-            listed, only counted (`hub_programs_origin_unset`)
+          - a program while the sink does not create programs: not listed,
+            only counted (`hub_programs_create_off`)
+
+        An `unknown` marker sent BEFORE this run started, on a scope the
+        matching above did not link: the row is not there. It is ended in
+        the step's last commit (`_apply_unknown`) and the scope is asked
+        about again here, never sent by the run. Unless a row with the SENT
+        name is in this run's table and linked to no scope
+        (`_sent_row_is_here`): the row may exist, so the marker keeps
+        waiting (counted, nothing asked, nothing sent) until the matching's
+        own item about that row is answered.
 
         Holds nothing. Keep in Hub only is remembered by the fingerprint
         (scope id + name: a Hub rename asks again, owner 2026-11-22). An
-        Accept Hub is never "remembered": while its row is pending the
-        `hub:` record stops the item; once the record is gone (linked, then
-        kept Hub-only after "Deleted from Airtable") the scope is asked about
-        again (`accept_hub_spent`), never re-created by a run.
+        Accept Hub is never "remembered": while its marker waits the `hub:`
+        record stops the item; once the scope was linked and then kept
+        Hub-only after "Deleted from Airtable", it is asked about again
+        (`accept_hub_spent`), never re-created by a run.
 
         2W-9A (§5.17): one that is automatic (`_automatic_scopes`, no earlier
         answer, no refused write) is handed to `send_additions` instead. D23:
@@ -881,21 +963,34 @@ class _ScopeStep:
         two_way = self.ctx.sync_mode == TWO_WAY
         origin = self.ctx.scope_origin.get(self.type)
         automatic = self._automatic_scopes()
+        started_at = None if self.ctx.dry_run else self._run_started_at()
         for hs in list(self.index.scopes):
-            if hs.id is None or hs.record_id or hs.reserved or hs.type != self.type:
+            if hs.id is None or hs.reserved or hs.type != self.type:
                 continue
             rid = hub_key(hs.id)
             self.book.evaluate(rid, (HUB_ADDED,))
-            sent = self.sent.get(hs.id)
-            entry = ((sent.hub_sent or {}).get(ROW) or {}) if sent is not None else None
+            if hs.record_id:
+                continue  # linked (meanwhile, or by this run): an open item of it closes
+            entry = self._marker(hs.id)
+            if (
+                entry is not None
+                and sent_markers.is_unknown(entry)
+                and sent_markers.sent_before(entry, started_at)
+                and not self._sent_row_is_here(entry)
+            ):
+                # This run's read could have shown the row, and no row
+                # linked the scope: not created. Asked about again below.
+                self.not_created[hs.id] = entry.get("at")
+                self.sent_once.add(hs.id)
+                entry = None
             reopened = entry is not None and self._reopened(entry)
             if entry is not None and not reopened:
-                self._count_pending(hs.id, hs.name, entry.get("row_id"))
+                self._count_pending(hs.id, hs.name, entry)
                 continue
             if not two_way or name_key(hs.name) in table_names:
                 continue
             if self.type == "program" and origin is None:
-                self.counts["hub_programs_origin_unset"] += 1
+                self.counts["hub_programs_create_off"] += 1
                 continue
             inputs = {"scope_id": hs.id, "name": hs.name}
             payload = {
@@ -917,7 +1012,12 @@ class _ScopeStep:
                     self.counts["hub_added"] += 1
                 return outcome
 
-            if not reopened and hs.id in automatic and not self.book.ever_answered(rid, HUB_ADDED):
+            if (
+                not reopened
+                and hs.id in automatic
+                and hs.id not in self.sent_once  # sent once without getting linked: a decision now
+                and not self.book.ever_answered(rid, HUB_ADDED)
+            ):
                 refused = self.additions.refusal(self.book, rid, HUB_ADDED, inputs)
                 if refused is None:
                     self._queue_scope(hs, rid, automatic[hs.id], payload, ask)
@@ -1032,8 +1132,12 @@ class _ScopeStep:
         }
 
     def summary(self) -> dict:
+        finished = self.book.finish()
+        # Last, in the step's last commit: a step that failed before this
+        # line leaves every `unknown` marker as it was.
+        self._apply_unknown()
         out = dict(self.counts)
-        out.update(self.book.finish())
+        out.update(finished)
         self.commit()
         return dict(sorted(out.items()))
 
@@ -1077,8 +1181,6 @@ def clusters_step(ctx: RunContext) -> dict:
     seen: set[str] = set()
     for rec in ctx.snapshot.clusters:
         step.counts["records"] += 1
-        if step.adopt_sent_row(rec) == "pending":
-            continue
         valid = _valid(step, rec, seen)
         if valid is not None:
             step.sync_scope(rec, *valid)
@@ -1125,9 +1227,6 @@ class _ProgramsStep(_ScopeStep):
         aliases: set[str] = set()
         for rec in self.ctx.snapshot.programs:
             self.counts["records"] += 1
-            adopted = self.adopt_sent_row(rec)
-            if adopted == "pending":
-                continue
             valid = _valid(self, rec, seen)
             if valid is None:
                 continue
@@ -1137,8 +1236,8 @@ class _ProgramsStep(_ScopeStep):
                 # Not read through the middleware when it came back empty
                 # for every program (plan §3.2, R3): nothing to compare.
                 self._mismatch(rid, name, rec, air)
-            # A row the Hub created is a program, never a C2 alias (§5.19).
-            same_named = [] if adopted else self.cluster_names.get(name_key(name), [])
+            # A row the Hub created is a program, never a C2 alias.
+            same_named = [] if self._hub_made_program(rid, name) else self.cluster_names.get(name_key(name), [])
             if not air and len(same_named) == 1:
                 aliases.add(rid)
                 self.alias_clusters[rid] = same_named[0]
@@ -1171,6 +1270,29 @@ class _ProgramsStep(_ScopeStep):
         if self.ctx.dry_run:
             self.ctx.state[VIRTUAL_SCOPES] = [replace(hs) for hs in self.index.scopes if hs.virtual]
         return self.summary()
+
+    def _hub_made_program(self, rid: str, name: str) -> bool:
+        """Whether this Programs row is (or may be) one the Hub created, so
+        it is a program whatever it is named like. Only from what a Hub
+        create really leaves, never from the scope's Origin (a hand-made
+        scope a row was linked to by name has Origin "Hub" too, and is
+        compared as any other row, as in 1-way):
+          - its Record ID is linked to a Program scope whose sync record
+            says the Hub created the row (`HUB_CREATED` in its base, put
+            there by the create that linked it)
+          - an unlinked Program scope has an `unknown` marker for this very
+            name: this row may be the one that create made, and the name
+            matching that follows links it"""
+        hs = self.index.by_record_id.get(rid)
+        if hs is not None:
+            record = self.records.get(rid)
+            base = record.base if record is not None and record.hub_id == hs.id else None
+            return hs.type == "program" and isinstance(base, dict) and bool(base.get(HUB_CREATED))
+        for sid in self.sent_names.get(name_key(name), ()):
+            waiting = self.index.by_id.get(sid)
+            if waiting is not None and waiting.record_id is None and waiting.type == "program":
+                return True
+        return False
 
     def _count_unlinked_program_edges(self) -> None:
         """Hand-made edges into a program not linked to Airtable yet (a
@@ -1338,17 +1460,11 @@ class _ProgramsStep(_ScopeStep):
             record = None
         entries = link_entries(record.hub_sent if record is not None else None)
         before_entries = {k: dict(v) for k, v in entries.items()}
-        for crid, entry in self.carried.pop(rid, {}).items():  # D29: a create's links
-            entries.setdefault(crid, entry)
-        bridge_sent = (record.hub_sent or {}).get(BRIDGE_SENT) if record is not None else None
         # 2W-9A: hand-made edges Airtable once listed and then dropped.
         marks = {k: v for k, v in ((record.hub_sent or {}) if record is not None else {}).items() if k.startswith(DROPPED_PREFIX)}
         dropped = {c: marks[DROPPED_PREFIX + c] for c in (k[len(DROPPED_PREFIX):] for k in marks)}
         dropped = {c: m for c, m in dropped.items() if c in m_map and m == edge_mark(m_map[c], made[m_map[c]])}
         reopened: set[str] = set()
-        carried_bridge = self.carried_bridge.pop(rid, None)
-        if carried_bridge is not None and bridge_sent is None:
-            bridge_sent = carried_bridge
 
         a_set, b_set = set(air), set(agreed or [])
         h_set, m_set = set(h_map), set(m_map)
@@ -1368,6 +1484,13 @@ class _ProgramsStep(_ScopeStep):
                 dropped.pop(crid, None)
             elif two_way and in_m and in_b and not in_h:
                 dropped[crid] = edge_mark(m_map[crid], made[m_map[crid]])
+            if state == "contradicted":
+                # A written change Airtable undid: the entry is gone. A
+                # hand-made link Airtable took off again is asked about,
+                # never sent by a run (as one Airtable dropped).
+                if in_m and not in_a:
+                    dropped[crid] = edge_mark(m_map[crid], made[m_map[crid]])
+                state = None
             if not in_a:
                 if in_h:
                     if in_b:
@@ -1432,8 +1555,8 @@ class _ProgramsStep(_ScopeStep):
                 "cluster_scope_id": parent.id if parent else None,
                 "cluster_name": parent.name if parent else self.cluster_name(crid),
                 "cluster_record_ids": air,  # what the click's stale check compares
-                # What Accept Hub would write to the bridge now (the full list,
-                # D27) and every listed cluster's name, for the confirmation.
+                # What Accept Hub would write now (the full list, D27) and
+                # every listed cluster's name, for the confirmation.
                 "would_send": would_send,
                 "cluster_names": names,
                 "choices": choices,
@@ -1487,22 +1610,16 @@ class _ProgramsStep(_ScopeStep):
         if not self.ctx.dry_run and record is not None:
             record.base = {**(record.base or {}), "clusters": sorted(new_base)}
             now_marks = {DROPPED_PREFIX + c: m for c, m in dropped.items()}
-            if (
-                entries != before_entries
-                or now_marks != marks
-                or (bridge_sent is not None and (record.hub_sent or {}).get(BRIDGE_SENT) is None)
-            ):
+            if entries != before_entries or now_marks != marks:
+                # Every other key (the name's entry, old data: an old link
+                # entry too) is kept as it is.
                 kept = {
                     k: v
                     for k, v in (record.hub_sent or {}).items()
-                    if not k.startswith((LINK_PREFIX, DROPPED_PREFIX)) and k != BRIDGE_SENT
+                    if not k.startswith((LINK_PREFIX, DROPPED_PREFIX)) or sent_markers.is_old_link_entry(v)
                 }
                 kept.update({link_key(c): e for c, e in entries.items()})
                 kept.update(now_marks)
-                # The bridge text last sent matters only while a sent link is
-                # still pending (the click's stale check).
-                if bridge_sent is not None and any(not e.get("kept") for e in entries.values()):
-                    kept[BRIDGE_SENT] = bridge_sent
                 record.hub_sent = kept or None
         self.commit()
 
@@ -1532,12 +1649,18 @@ class _ProgramsStep(_ScopeStep):
         return p.name if p is not None else self.cluster_name(crid)
 
     def _link_sent(self, crid: str, cname: str | None, entries: dict[str, dict], *, in_a: bool, in_hub: bool, log: dict) -> str | None:
-        """Rule 2 for one cluster link (§5.3, §5.19): what an Accept Hub sent
+        """Rule 2 for one cluster link (§5.3): what an Accept Hub sent
         (or a Keep kept), against this run's "Cluster Record Id" and the
         Hub's edges. Returns "pending" (sent, the Hub still holds it,
-        Airtable doesn't show it yet), "kept" or None. Confirmed and
-        superseded entries leave `entries` (saved by the caller; a preview
-        saves nothing). Never calls Airtable."""
+        Airtable doesn't show it yet), "kept", "contradicted" or None.
+        Confirmed and superseded entries leave `entries` (saved by the
+        caller; a preview saves nothing). Never calls Airtable.
+
+        "contradicted": a WRITTEN change is in Airtable from the moment it
+        is sent, so one sent before this run started that this run's read
+        does not show was changed in Airtable since. It is over
+        (`airtable_write_superseded`), never pending. A simulated entry was
+        never sent and stays pending as before."""
         entry = entries.get(crid)
         if entry is None:
             return None
@@ -1558,6 +1681,10 @@ class _ProgramsStep(_ScopeStep):
             self.log("airtable_write_confirmed", **log, old_value=entry.get("list"), new_value=value)
         elif hub_holds and self._reopened(entry):  # D23: its item comes back, the entry stays
             return "reopened"
+        elif hub_holds and not entry.get("simulated") and sent_markers.sent_before(entry, self._started()):
+            self.log("airtable_write_superseded", **log, old_value=value, new_value={"changed_in": "airtable"})
+            del entries[crid]
+            return "contradicted"
         elif hub_holds:
             self.counts["airtable_writes_pending"] += 1
             self.log("airtable_write_pending", **log, old_value=entry.get("list"), new_value=value)

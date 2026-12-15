@@ -21,8 +21,16 @@ nothing is listed and nothing written), and in a preview it has no writer.
               (`payload.refused`). A run leaves it alone from then on: only
               Accept Hub retries it, until the thing itself changes (its
               fingerprint), since nothing was sent (owner, 2026-11-25)
-  general     (token refused, unreachable, not configured) stops the run's
-              writes, not the run: `airtable_auto_write_stopped`
+  general     (the middleware unreachable, busy, failing or refusing the
+              key, not configured, writes switched off; 2-way refused for
+              the sync's source) stops the run's writes, not the run:
+              `airtable_auto_write_stopped`
+  unknown     a create whose answer never arrived (`outcome_unknown`): the
+              step's transaction is rolled back, then the marker is written
+              in its own commit (`sent_markers`), so the thing is never sent
+              again by itself. No item is raised for it: it is pending until
+              a later run tells. It stops the run's writes too when the
+              middleware itself did not answer (`middleware_sink.stops_job`)
   D23         `live()` says whether a table's switch is on, so a step can tell
               a simulated entry that must come back as its item
 """
@@ -39,8 +47,8 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy.orm import Session
 
 from app.db_v2.models.airtable_sync import AirtableSyncItemV2
-from app.services.airtable_sync import two_way
-from app.services.airtable_sync.airtable_writer import SIMULATED, WRITTEN, AirtableWriter, is_general_failure, write_modes
+from app.services.airtable_sync import airtable_reader, middleware_sink, sent_markers, two_way
+from app.services.airtable_sync.airtable_writer import SIMULATED, WRITTEN, AirtableWriter, write_modes
 from app.services.airtable_sync.items import NOT_REMEMBERED, fingerprint
 from app.services.airtable_sync.settings_service import AirtableSyncError
 
@@ -58,6 +66,17 @@ def _as_utc(value: datetime | None) -> datetime | None:
     if value is not None and value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value
+
+
+def stops_writes(exc: BaseException) -> bool:
+    """Whether a failed addition stops every further write of the run (once,
+    `airtable_auto_write_stopped`) instead of becoming its own refused item:
+    the sink's rule (a general failure, or a write the middleware did not
+    answer properly), and 2-way refused for the sync's source
+    (`two_way.make_writer`), which holds for every addition alike."""
+    if middleware_sink.stops_job(exc):
+        return True
+    return isinstance(exc, AirtableSyncError) and exc.code == airtable_reader.TWO_WAY_SOURCE_CODE
 
 
 @dataclass
@@ -101,7 +120,7 @@ class Additions:
     def reopened(self, entry: Any, switch: str) -> bool:
         """D23: sent while the switch was off, and it is on now. The entry
         stays (so the thing is never sent by a run) and its item is raised."""
-        return isinstance(entry, dict) and bool(entry.get("simulated")) and not entry.get("kept") and self.live(switch)
+        return isinstance(entry, dict) and sent_markers.is_simulated(entry) and not entry.get("kept") and self.live(switch)
 
     def is_new(self, created_at: datetime | None) -> bool:
         """Made after 2-way was switched on. Older is the backlog."""
@@ -115,11 +134,11 @@ class Additions:
         return refused if isinstance(refused, dict) and item.fingerprint == fingerprint(kind, inputs) else None
 
     def writer(self) -> AirtableWriter:
-        """One writer per run (its schema cache with it)."""
+        """One writer per run, with the run's retry profile."""
         if self.dry_run:
             raise RuntimeError("A preview never writes to Airtable.")
         if self._writer is None:
-            self._writer = two_way.make_writer(self.settings)
+            self._writer = two_way.make_writer(self.settings, profile=middleware_sink.PROFILE_RUN)
         return self._writer
 
     # ── sending ─────────────────────────────────────────────────────────
@@ -174,7 +193,18 @@ class Additions:
         step.commit()
 
     def _failed(self, step: Any, a: Addition, exc: AirtableSyncError) -> None:
-        if is_general_failure(exc):
+        """After `step.reload()` (the addition's transaction is rolled back)."""
+        if exc.code == middleware_sink.OUTCOME_UNKNOWN and exc.after_rollback is not None:
+            # The row may exist. Its marker goes in its own commit; nothing
+            # is asked (it is pending), and it is never sent again by itself.
+            exc.after_rollback(step.ctx.db)
+            step.counts["additions_failed"] += 1
+            if middleware_sink.stops_job(exc):  # the middleware did not answer: no further write this run
+                self.stopped = exc.code
+                self._log(step, a, "airtable_auto_write_stopped", exc.code, exc.message)
+            step.commit()
+            return
+        if stops_writes(exc):
             self._stop(step, a, exc.code, exc.message)
             return
         if exc.code == "item_stale" and exc.details.get("side") != "airtable":
@@ -244,4 +274,6 @@ def asked_assignments(db: Session, *kinds: str) -> set[int]:
     return out
 
 
-__all__ = ["Addition", "Additions", "AUTO_ADD_MAX_SETTING", "DEFAULT_AUTO_ADD_MAX", "asked_assignments", "kept_scopes"]
+__all__ = [
+    "Addition", "Additions", "AUTO_ADD_MAX_SETTING", "DEFAULT_AUTO_ADD_MAX", "asked_assignments", "kept_scopes", "stops_writes",
+]

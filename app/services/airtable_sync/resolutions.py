@@ -52,6 +52,7 @@ from app.db_v2.models.scope import ORIGIN_AIRTABLE, ScopeEdgeV2, ScopeV2
 from app.db_v2.models.user import UserV2
 from app.config import get_settings
 from app.services import rbac_assignment_service, rbac_service, user_admin_service
+from app.services.airtable_sync import sent_markers
 from app.services.airtable_sync import two_way as two_way_service
 from app.services.airtable_sync.hr_fields import Plan
 from app.services.airtable_sync.items import NOT_REMEMBERED, ItemBook
@@ -67,7 +68,7 @@ from app.services.airtable_sync.program_roles_step import (
 from app.services.airtable_sync.bulk_jobs import refuse_if_busy
 from app.services.airtable_sync.runner import _as_text, as_utc
 from app.services.airtable_sync.runs_service import _like_pattern
-from app.services.airtable_sync.scopes_step import SYNC_EDGE, name_key
+from app.services.airtable_sync.scopes_step import SYNC_EDGE, linked_base, name_key
 from app.services.airtable_sync.settings_service import AirtableSyncError
 from app.services.airtable_sync.r2 import R2Config
 from app.services.airtable_sync.users_step import (
@@ -392,8 +393,8 @@ def _scope_name_hub_changed(res: _Res) -> dict:
 def _scope_hub_added(res: _Res) -> dict:
     """A cluster or program made in the Hub (2-way plan §5.6.3). Keep in Hub
     only is remembered by the fingerprint (scope id + name). Accept Hub
-    creates the row now, at the click; the scope is NOT linked (Rule 1): a
-    later run links it by the copy row id (§5.19)."""
+    creates the row now, at the click, and links the scope to it by the id
+    the create returns (two_way.send_scope_added)."""
     if res.choice == "keep_hub":
         return {"applied": True, "scope_id": res.item.hub_id}
     sent = two_way_service.accept_hub_scope_added(
@@ -449,7 +450,8 @@ def _scope_ambiguous_match(res: _Res) -> dict:
         scope.origin = ORIGIN_AIRTABLE
     scope.updated_at = _utc_now()
     record.hub_id = scope.id
-    record.base = {"name": airtable}
+    waiting = two_way_service.hub_record(db, "scope_hub", scope.id)
+    record.base = linked_base(airtable, scope.type, sent_markers.marker_of(waiting.hub_sent) if waiting is not None else None)
     res.write("linked", hub_id=scope.id, old_value=scope.name, new_value=res.rid)
     # A simulated create's `hub:` record (2W-5) is done once linked (§5.3).
     if two_way_service.drop_hub_record(db, "scope_hub", scope.id):
@@ -527,7 +529,8 @@ def _cluster_edge_removed(res: _Res) -> dict:
 
 def _accept_hub_cluster_link(res: _Res) -> dict:
     """2-way Accept Hub on a cluster link (2-way plan §5.4, §5.6.4): the
-    bridge write (or its simulation) happens now, at the click. Returns the
+    write of the program's cluster list (or its simulation) happens now, at
+    the click. Returns the
     outcome's `airtable` part. Nothing is marked agreed (Rule 1)."""
     sent = two_way_service.accept_hub_cluster_link(
         res.db, res.item, res.data, settings=get_settings(), log=res.log, actor_email=res.log.actor_email
@@ -540,8 +543,8 @@ def _accept_hub_cluster_link(res: _Res) -> dict:
 def _cluster_edge_hub_changed(res: _Res) -> dict:
     """`cluster_edge_hub_added` / `_hub_removed` (2-way plan §5.6.4). Keep in
     Hub only is today's behaviour, remembered by the fingerprint (the pair,
-    plus the Hub edge for an add). Accept Hub writes the bridge; the base
-    stays as it was (Rule 1: nothing is agreed at the click)."""
+    plus the Hub edge for an add). Accept Hub writes the program's cluster
+    list; the base stays as it was (Rule 1: nothing is agreed at the click)."""
     out = {"applied": True, "program_scope_id": (res.item.payload or {}).get("program_scope_id")}
     if res.choice == "keep_hub":
         return out
@@ -682,11 +685,10 @@ def _no_program_roles(res: _Res) -> dict:
 
 
 def _accept_hub_hr(res: _Res) -> dict:
-    """2-way Accept Hub on an HR item (2-way plan §5.4, §5.5): the Airtable
-    write (or its simulation) happens NOW, at the click, whatever else holds
-    the person; then the Hub side is exactly Keep current (Rule 1: the base
-    moves to Airtable's OLD value), applied with the person's other answers
-    (C4). A failure anywhere rolls the whole answer back (the router)."""
+    """2-way Accept Hub on an HR item: no longer offered, and refused here.
+    `two_way_service.accept_hub_hr` always raises 409 `invalid_choice` (the
+    middleware has no update for the Users table), so nothing below that
+    call runs. Kept as the backstop for a stale screen or a direct call."""
     sent = two_way_service.accept_hub_hr(
         res.db,
         res.item,
@@ -790,7 +792,11 @@ def _assignment_conflict(res: _Res) -> dict:
         # the base moves to Airtable's CURRENT pair; it agrees with the Hub
         # only once a run reads the Hub's value back.
         airtable_part = _accept_hub_assignment(res)
-        record.base = target.as_base()
+        moved = airtable_part.get("op") == two_way_service.OP_MOVE and airtable_part.get("write") == "written"
+        if not moved:
+            record.base = target.as_base()
+        # (A written move deleted this pair's row and retired its record:
+        # there is nothing left to agree on.)
         return {"applied": True, "airtable": airtable_part}
     if res.choice == "keep_current":
         record.base = target.as_base()  # M3: the Hub is untouched
@@ -877,8 +883,9 @@ def _sent_row_outcome(res: _Res, sent: dict) -> dict:
 def _assignment_hub_added(res: _Res) -> dict:
     """An assignment made by hand in the Hub (2-way plan §5.7.3, 2W-8). Keep
     in Hub only is remembered by the fingerprint (the assignments' ids and
-    roles). Accept Hub creates the Program Roles row now; the assignment
-    stays hand-made (Rule 1) until a run reads the row's pair key."""
+    roles). Accept Hub creates the Program Roles row now and links the
+    assignment to it by the id the create returns
+    (two_way.send_assignment_added)."""
     if res.choice == "keep_hub":
         return {"applied": True}
     sent = two_way_service.accept_hub_assignment_added(
@@ -896,8 +903,8 @@ def _assignment_removed(res: _Res) -> dict:
     record = res.record()
     if res.choice == two_way_service.ACCEPT_HUB:
         # 2W-8 ("put it back", §5.7.4): the row is created again now, at the
-        # click. Hub-side nothing changes (the record and the managed row
-        # stay); the pair waits for the row.
+        # click, and linked by the id the create returns. Hub-side nothing
+        # else changes (the record and the managed row stay).
         sent = two_way_service.accept_hub_put_back(
             res.db,
             res.item,
@@ -979,6 +986,11 @@ def _check_choice(item: AirtableSyncItemV2, choice: str, two_way: bool = False) 
     if item.kind == "ambiguous_match" and choice == "create_new":
         raise AirtableSyncError(
             "email_taken", "A new user can't have these emails: the candidates already have them. Link one, or Skip."
+        )
+    if two_way and choice == two_way_service.ACCEPT_HUB and two_way_service.hr_field_of(item) is not None:
+        # Accept Hub on an HR field is withdrawn: say why, not just "not a choice".
+        raise AirtableSyncError(
+            "invalid_choice", two_way_service.HR_ACCEPT_HUB_WITHDRAWN, choices=allowed_choices(item, two_way)
         )
     raise AirtableSyncError(
         "invalid_choice", f"{choice!r} is not a choice for this item.", choices=allowed_choices(item, two_way)

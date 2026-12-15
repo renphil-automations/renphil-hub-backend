@@ -389,11 +389,12 @@ def sync_source(settings: Any) -> str:
     return value
 
 
-# 2-way still writes to Airtable directly (the synced copies and the bridge
-# fields), and tells the rows it sent apart by the copy's row id. Neither
-# holds once the sync reads through the middleware, so until the writer goes
-# through the middleware too, 2-way and the middleware source are refused
-# together: on the mode switch, at the start of a run, and in the writer.
+# The guard: 2-way and the middleware source are refused together, on the
+# mode switch, at the start of a run, in the status and in the writer. The
+# 2-way writer goes through the middleware sink now (the direct writer, its
+# bridge fields and its matching by copy row id are gone), but each item
+# kind's rules still have to be moved onto that path: the owner lifts this
+# guard when they are.
 TWO_WAY_SOURCE_CODE = "two_way_source_not_supported"
 TWO_WAY_SOURCE_MESSAGE = (
     "2-way sync is not available yet while the sync reads through the middleware. Keep the sync mode on 1-way."

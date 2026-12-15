@@ -545,25 +545,25 @@ class SentMoveTests(rows2w8.MoveFixture):
     """2W-8's own moves still behave (its module tests them fully)."""
 
     def test_a_sent_move_of_a_row_the_old_pair_never_let_go(self) -> None:
+        # (Rewritten for C-2: a move is a create then a delete, linked at
+        # the click; no automation fills the row in later.)
         aid, _part = self.click()
-        self.automation("recAPIr1")
+        self.assertEqual(self.rec(1, P3).managed_assignment_id, aid)
         self.sync()
         self.assertEqual(self.rec(1, P3).managed_assignment_id, aid)
         self.assertIsNone(self.rec(1).managed_assignment_id)
         self.assertEqual(self.items(REMOVED, status=None), [])
 
     def test_a_preview_of_a_half_done_move_asks_nothing_about_the_old_pair(self) -> None:
-        """Path B's create went through, its delete failed, then the old row
-        was deleted by hand: the preview adopts in memory only."""
+        """The move's create went through, its delete failed, then the old
+        row was deleted by hand: the preview adopts in memory only."""
         item, aid = self.moved()
         self.switch()
-        self.by_update(False)
-        self.sink.fail["delete"] = rows2w8.http_error(500)
+        self.sink.fail["DELETE"] = 401
         self.refused(item.id, "move_delete_failed", data=rows2w8.CONFIRM)
         self.sink.fail.clear()
         self.assertEqual(self.rec(1).managed_assignment_id, aid)
-        self.automation("recNEW1")
-        self.drop_row("recAPIr1")
+        self.drop_row(self.old_row())
         run = self.sync(preview=True)
         self.assertEqual(self.logs(run, "would_raise_assignment_removed"), [])
         self.sync()

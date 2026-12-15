@@ -25,18 +25,23 @@ nothing): assignments, the Designation cell and the row delete.
   - D30: `delete` refused outside the Program Roles target, before any call
 
 Reuses phase 6's fixture (real runner, steps and router, a fake reader). The
-write side is a fake sink over the SAME rows the reader serves, so a live
-write (or delete) is what the next run reads. Airtable is never called.
+write side is the real sink over an in-memory middleware serving the SAME
+rows the reader serves, so a live write (or delete) is what the next run
+reads. Airtable is never called.
+
+Since the middleware (phase C-2): the pair's row is found by reading the
+table (no formula), a role has ONE Designation (nothing to pick), and the
+Designation's options are not checked by the Hub (the middleware refuses a
+bad one).
 """
 
 from __future__ import annotations
 
-import re
-
 # First: phase 6 sets the test environment before importing the app.
 from tests import test_airtable_sync_phase6 as phase6  # isort: skip
 from tests.test_airtable_sync_phase6 import ADMIN_EMAIL, T_CLUSTERS, T_PROGRAMS, T_ROLES, T_USERS, U  # noqa: E402
-from tests.test_airtable_sync_two_way_hr import R, TablesSink, http_error  # noqa: E402
+from tests.airtable_sync_fake_middleware import install  # noqa: E402
+from tests.test_airtable_sync_two_way_hr import R  # noqa: E402
 
 from app.db_v2.models.airtable_sync import (  # noqa: E402
     AirtableDesignationMappingV2,
@@ -48,8 +53,9 @@ from app.db_v2.models.role import RoleV2  # noqa: E402
 from app.db_v2.models.role_assignment import RoleAssignmentV2  # noqa: E402
 from app.db_v2.models.scope import ScopeV2  # noqa: E402
 from app.services import rbac_assignment_service  # noqa: E402
-from app.services.airtable_sync import airtable_writer as w, notifications, two_way  # noqa: E402
-from app.services.airtable_sync.airtable_writer import AirtableWriter, FieldInfo, Locator, build_write_config  # noqa: E402
+import requests  # noqa: E402
+
+from app.services.airtable_sync import airtable_writer as w, designations, middleware_sink, notifications, two_way  # noqa: E402
 from app.services.airtable_sync.program_roles_step import designations_by_role  # noqa: E402
 from app.services.airtable_sync.settings_service import AirtableSyncError, get_settings_row  # noqa: E402
 
@@ -63,52 +69,21 @@ P1 = "recPROGSPACESCI01"  # program "Space Science"
 P2 = "recPROGOCEANLAB01"  # program "Ocean Lab"
 DESIGNATIONS = ("Member", "Program Lead", "Advisor", "Senior Advisor")
 
-ROLES_SCHEMA = {
-    "Employee Record ID": FieldInfo("Employee Record ID", "multipleLookupValues"),
-    "Original Program Record ID": FieldInfo("Original Program Record ID", "multipleLookupValues"),
-    "Designation": FieldInfo("Designation", "singleSelect", DESIGNATIONS),
-}
-_PAIR = re.compile(
-    r"^AND\(\{(?P<f1>[^}]+)\} = '(?P<v1>[^']*)', \{(?P<f2>[^}]+)\} = '(?P<v2>[^']*)'\)$"
-)
+ROLES = "program_roles"  # the sink's entity of the Program Roles table
+DESIGNATION = w.field_name(ROLES, "designation")  # the middleware's field name
+REMOVED_PICK = "C-2 removed: pick_designation (a role maps to ONE Designation, so there is nothing to pick)"
+REMOVED_OPTIONS = "C-2 removed: the Hub's own check of a select's options against the table schema (invalid_option); the middleware refuses a bad value"
 
 
 def key(n: int, program: str = P1) -> str:
     return f"{R(n)}|{program}"
 
 
-class RolesSink(TablesSink):
-    """TablesSink plus the pair formula, deletes, and the Program Roles
-    schema (Designation a single select)."""
-
-    def find(self, table, formula):
-        m = _PAIR.match(formula)
-        if m is None:
-            return super().find(table, formula)
-        self.calls.append(("find", table.table_id, formula))
-        if "find" in self.fail:
-            raise self.fail["find"]
-        hits = [
-            r for r in self._rows(table)
-            if r["fields"].get(m["f1"]) == m["v1"] and r["fields"].get(m["f2"]) == m["v2"]
-        ]
-        return [{"id": r["id"], "fields": dict(r["fields"])} for r in hits]
-
-    def delete(self, table, row_id):
-        self.calls.append(("delete", table.table_id, row_id))
-        if "delete" in self.fail:
-            raise self.fail["delete"]
-        rows = self._rows(table)
-        before = len(rows)
-        rows[:] = [r for r in rows if r["id"] != row_id]
-        if len(rows) == before:
-            raise AssertionError(f"no row {row_id}")
-
-    def field_schema(self, table):
-        if table.table_id == T_ROLES:
-            self.calls.append(("schema", table.table_id))
-            return dict(ROLES_SCHEMA)
-        return super().field_schema(table)
+def rowid(short: str) -> str:
+    """A Program Roles row id the sink accepts, from phase 6's short one
+    ("recAPIr1" -> "recAPIr1000000000"). The middleware shows a row's own id,
+    so the fixture's rows carry valid ones from the start."""
+    return short.ljust(17, "0")
 
 
 class AssignmentFixture(phase6.SyncFixture):
@@ -129,13 +104,14 @@ class AssignmentFixture(phase6.SyncFixture):
         ]
         for r in self.tables[T_ROLES]["records"]:
             n = int(r["fields"]["Employee Record ID"][len("recU"):])
+            r["id"] = rowid(r["id"])
             r["fields"]["Employee Record ID"] = R(n)
             r["fields"]["Original Program Record ID"] = P1
         # Ada is also Advisor on Ocean Lab, so deleting her Space Science row
         # doesn't leave her with no Program Roles row (A5's person-level
         # `no_program_roles` would hold her pairs; see DeleteClickTests).
         self.tables[T_ROLES]["records"].append(
-            {"id": "recAPIr1b", "fields": {"Employee Record ID": R(1), "Original Program Record ID": P2, "Designation": "Advisor"}}
+            {"id": rowid("recAPIr1b"), "fields": {"Employee Record ID": R(1), "Original Program Record ID": P2, "Designation": "Advisor"}}
         )
         now = phase6._now()
         self.advisor_role = self._role("advisor", "Advisor")
@@ -146,10 +122,9 @@ class AssignmentFixture(phase6.SyncFixture):
         for designation, role_id in (("Advisor", self.advisor_role), ("Senior Advisor", self.senior_advisor_role)):
             self.db.add(AirtableDesignationMappingV2(designation=designation, action="role", role_id=role_id, updated_at=now))
         self.db.commit()
-        self.sink = RolesSink(self.tables)
-        previous = two_way.SINK_FACTORY
-        two_way.SINK_FACTORY = lambda _config: self.sink
-        self.addCleanup(setattr, two_way, "SINK_FACTORY", previous)
+        # The write side: the real sink over an in-memory middleware serving
+        # these very tables.
+        self.sink = install(self, self.tables, self.settings)
 
     def _role(self, k: str, name: str) -> int:
         row = RoleV2(key=k, name=name, is_public=False, is_system=False, created_at=phase6._now())
@@ -227,6 +202,10 @@ class AssignmentFixture(phase6.SyncFixture):
             r for r in self.tables[T_ROLES]["records"]
             if r["fields"].get("Employee Record ID") == R(n) and r["fields"].get("Original Program Record ID") == program
         ]
+
+    def row_id(self, n: int, program: str = P1) -> str:
+        """The id the middleware shows for the pair's (first) row."""
+        return self.sink.row_id(ROLES, self.air_rows(n, program)[0])
 
     def set_air(self, n: int, designation: str) -> None:
         self.air(n)["Designation"] = designation
@@ -339,23 +318,24 @@ class DesignationLookupTests(AssignmentFixture):
         for role in (self.observer_role, self.admin_role, self.user_role):
             self.assertNotIn(role, by_role)
 
-    def test_pick_designation(self) -> None:
-        self.assertEqual(two_way.pick_designation(["Member"], {}), "Member")
-        self.assertEqual(two_way.pick_designation(["Member"], {"designation": "MEMBER"}), "Member")
-        self.assertEqual(two_way.pick_designation(["Advisor", "Senior Advisor"], {"designation": "senior advisor"}), "Senior Advisor")
-        for designations, data, code in (
-            (["Advisor", "Senior Advisor"], {}, "pick_needed"),
-            (["Advisor", "Senior Advisor"], {"designation": "Member"}, "invalid_data"),
-            (["Member"], {"designation": "Program Lead"}, "invalid_data"),
-            (["Member"], {"designation": 3}, "invalid_data"),
-            ([], {}, "no_designation_mapped"),
-        ):
+    def test_mapped_designation(self) -> None:
+        self.assertEqual(two_way.mapped_designation(["Member"]), "Member")
+        for designations in ([], ["Advisor", "Senior Advisor"]):  # none, or several (old data): never guessed
             with self.assertRaises(AirtableSyncError) as ctx:
-                two_way.pick_designation(designations, data)
-            self.assertEqual(ctx.exception.code, code, (designations, data))
-        with self.assertRaises(AirtableSyncError) as ctx:
-            two_way.pick_designation(["Advisor", "Senior Advisor"], {})
+                two_way.mapped_designation(designations)
+            self.assertEqual(ctx.exception.code, "no_designation_mapped", designations)
         self.assertEqual(ctx.exception.details["designations"], ["Advisor", "Senior Advisor"])
+        # A caller that names one must name the mapped one.
+        self.assertEqual(two_way.mapped_designation(["Member"], {"designation": "MEMBER"}), "Member")
+        for data in ({"designation": "Program Lead"}, {"designation": 3}):
+            with self.assertRaises(AirtableSyncError) as ctx:
+                two_way.mapped_designation(["Member"], data)
+            self.assertEqual(ctx.exception.code, "invalid_data", data)
+        self.assertFalse(hasattr(two_way, "pick_designation"))
+
+    @phase6.unittest.skip(REMOVED_PICK)
+    def test_pick_designation(self) -> None:
+        pass  # survives as test_mapped_designation
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -526,7 +506,8 @@ class DesignationClickTests(AssignmentFixture):
         a = out["outcome"]["airtable"]
         self.assertEqual((a["write"], a["op"], a["sent"], a["table"]), ("simulated", "designation", "Program Lead", "Program Roles"))
         self.assertEqual(self.air(1)["Designation"], "Member")  # nothing written
-        self.assertEqual([c[0] for c in self.sink.calls], ["find", "schema"])
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(len(self.sink.gets(ROLES)), 2)  # read even when simulated (and once more before the "write")
         entry = self.entry(1, "designation")
         self.assertEqual((entry["value"], entry["airtable_before"], entry["simulated"]), ("Program Lead", "Member", True))
         self.assertEqual((entry["role_id"], entry["assignment_id"], entry["item_id"], entry["by"]), (self.lead_role, item.payload["hub"]["assignment_id"], item.id, ADMIN_EMAIL))
@@ -540,10 +521,8 @@ class DesignationClickTests(AssignmentFixture):
         self.assertEqual(out["outcome"]["airtable"]["write"], "written")
         self.assertEqual(self.air(1)["Designation"], "Program Lead")
         self.assertEqual(self.air(2)["Designation"], "Member")  # only the pair's row
-        updates = [c for c in self.writes() if c[0] == "update"]
-        self.assertEqual(updates, [("update", T_ROLES, "recAPIr1", {"Designation": "Program Lead"})])
-        find = next(c for c in self.sink.calls if c[0] == "find")
-        self.assertEqual(find[2], f"AND({{Employee Record ID}} = '{R(1)}', {{Original Program Record ID}} = '{P1}')")
+        self.assertEqual(self.writes(), [("PATCH", ROLES, self.row_id(1), {DESIGNATION: "Program Lead"})])
+        self.assertEqual({c[0] for c in self.sink.calls}, {"GET", "PATCH"})  # the row found by reading the table
         self.assertEqual(self.click_logs(item.id), ["airtable_written"])
         self.assertFalse(self.entry(1, "designation")["simulated"])
 
@@ -572,13 +551,41 @@ class DesignationClickTests(AssignmentFixture):
         self.answer_ok(item.id, data={"designation": "program lead"})
         self.assertEqual(self.entry(1, "designation")["value"], "Program Lead")
 
+    @phase6.unittest.skip(REMOVED_OPTIONS)
     def test_a_designation_not_among_the_field_choices_is_invalid_option(self) -> None:
-        self.map_designation("Observer Plus", self.observer_role)  # mapped, not a choice
+        pass  # survives as test_a_designation_the_middleware_refuses_is_invalid_value
+
+    def test_a_designation_the_middleware_refuses_is_invalid_value(self) -> None:
+        self.assertFalse(designations.DESIGNATION_OPTIONS_READY)  # never switched on here
+        self.map_designation("Observer Plus", self.observer_role)  # mapped, not a choice in Airtable
         item = self.changed_item(role_id=self.observer_role)
         self.switch()
-        self.refused(item.id, "invalid_option")
+        self.sink.fail["PATCH"] = 422
+        self.refused(item.id, "invalid_value")
+        self.assertEqual(self.air(1)["Designation"], "Member")
+        self.assert_nothing_committed(item.id)
+
+    def test_a_row_that_changes_between_the_two_reads_is_stale_and_not_written(self) -> None:
+        item = self.changed_item()
+        self.switch()
+
+        def change(entity: str, n: int) -> None:
+            if entity == ROLES and n == 2:  # the sink's own read, just before the write
+                self.set_air(1, "Advisor")
+
+        self.sink.on_get = change
+        detail = self.refused(item.id, "item_stale")
+        self.assertEqual(detail["side"], "airtable")
         self.assertEqual(self.writes(), [])
         self.assert_nothing_committed(item.id)
+
+    def test_a_change_the_hub_cant_confirm_leaves_no_marker(self) -> None:
+        item = self.changed_item()
+        self.switch()
+        self.sink.fail["PATCH"] = requests.Timeout("no answer")
+        self.refused(item.id, middleware_sink.WRITE_UNCONFIRMED)
+        self.assert_nothing_committed(item.id)
+        self.assertEqual(self.db.query(AirtableSyncRecordV2).filter_by(entity="assignment_hub").count(), 0)
 
     def test_the_mapping_removed_since_the_run(self) -> None:
         item = self.changed_item()
@@ -642,15 +649,16 @@ class DesignationClickTests(AssignmentFixture):
         rows.append(mine)
         rows.append({"id": "recAPIdup", "fields": dict(mine["fields"])})
         detail = self.refused(item.id, "airtable_record_ambiguous")
-        self.assertEqual(detail["row_ids"], ["recAPIr1", "recAPIdup"])
+        self.assertEqual(sorted(detail["row_ids"]), sorted(self.sink.row_id(ROLES, r) for r in self.air_rows(1)))
+        self.assertEqual(len(detail["row_ids"]), 2)
         self.assertEqual(self.writes(), [])
         self.assert_nothing_committed(item.id)
 
     def test_a_failed_write_commits_nothing(self) -> None:
         item = self.changed_item()
         self.switch()
-        self.sink.fail["update"] = http_error(422, "INVALID_VALUE_FOR_COLUMN")
-        self.refused(item.id, "airtable_write_failed")
+        self.sink.fail["PATCH"] = 422
+        self.refused(item.id, "invalid_value")
         self.assert_nothing_committed(item.id)
 
     def test_the_write_happens_before_the_commit(self) -> None:
@@ -659,7 +667,7 @@ class DesignationClickTests(AssignmentFixture):
         item = self.changed_item()
         self.switch()
         events: list[str] = []
-        self.sink.on_update = lambda: events.append("airtable_write")
+        self.sink.on_write = lambda: events.append("airtable_write")
         listener = lambda _conn: events.append("db_commit")  # noqa: E731
         phase6.event.listen(self.engine, "commit", listener)
         self.addCleanup(phase6.event.remove, self.engine, "commit", listener)
@@ -697,20 +705,22 @@ class DeleteClickTests(AssignmentFixture):
         self.assertEqual((a["write"], a["op"], a["deleted"]), ("simulated", "delete", True))
         self.assertEqual(len(self.air_rows(1)), 1)  # still there
         entry = self.entry(1, "delete")
-        self.assertEqual((entry["designation"], entry["simulated"], entry["row_id"]), ("Member", True, "recAPIr1"))
-        self.assertEqual(entry["airtable_before"]["Designation"], "Member")
+        self.assertEqual((entry["designation"], entry["simulated"], entry["row_id"]), ("Member", True, self.row_id(1)))
+        self.assertEqual(entry["airtable_before"][DESIGNATION], "Member")
+        self.assertEqual(self.writes(), [])
         self.assertEqual(self.click_logs(item.id), ["airtable_write_simulated"])
 
     def test_written_deletes_the_one_row_and_logs_its_fields(self) -> None:
         item = self.removed_item()
         self.switch()
+        row_id = self.row_id(1)
         self.answer_ok(item.id, data={"confirm_delete": True})
         self.assertEqual(self.air_rows(1), [])
         self.assertEqual(len(self.air_rows(2)), 1)
-        self.assertEqual([c[:3] for c in self.writes()], [("delete", T_ROLES, "recAPIr1")])
+        self.assertEqual(self.writes(), [("DELETE", ROLES, row_id)])
         self.db.expire_all()
         written = self.db.query(AirtableSyncLogV2).filter_by(resolution_item_id=item.id, action="airtable_written").one()
-        self.assertIn("Designation", written.old_value)
+        self.assertIn(DESIGNATION, written.old_value)
         self.assertEqual(written.field, "row")
         self.assertEqual(self.base_role(1), self.member_role)  # Rule 1: the base stays
 
@@ -810,10 +820,31 @@ class DeleteClickTests(AssignmentFixture):
     def test_a_failed_delete_commits_nothing(self) -> None:
         item = self.removed_item()
         self.switch()
-        self.sink.fail["delete"] = http_error(403, "INVALID_PERMISSIONS")
-        self.refused(item.id, "airtable_token_refused", {"confirm_delete": True})
+        self.sink.fail["DELETE"] = 401
+        self.refused(item.id, middleware_sink.MIDDLEWARE_KEY_REFUSED, {"confirm_delete": True})
         self.assert_nothing_committed(item.id)
         self.assertEqual(len(self.air_rows(1)), 1)
+
+    def test_a_row_that_changes_between_the_two_reads_is_stale_and_not_deleted(self) -> None:
+        item = self.removed_item()
+        self.switch()
+
+        def change(entity: str, n: int) -> None:
+            if entity == ROLES and n == 2:
+                self.set_air(1, "Advisor")
+
+        self.sink.on_get = change
+        self.assertEqual(self.refused(item.id, "item_stale", {"confirm_delete": True})["side"], "airtable")
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(len(self.air_rows(1)), 1)
+        self.assert_nothing_committed(item.id)
+
+    def test_a_delete_the_hub_cant_confirm_leaves_no_marker(self) -> None:
+        item = self.removed_item()
+        self.switch()
+        self.sink.fail["DELETE"] = requests.Timeout("no answer")
+        self.refused(item.id, middleware_sink.WRITE_UNCONFIRMED, {"confirm_delete": True})
+        self.assert_nothing_committed(item.id)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1056,24 +1087,17 @@ class RunsAndWriterTests(AssignmentFixture):
         self.assertEqual(self.sink.calls, [])
 
     def test_d30_delete_is_refused_outside_program_roles_before_any_call(self) -> None:
-        settings = phase6.SimpleNamespace(**phase6.SETTINGS)
-        config = build_write_config(settings)
-        writer = AirtableWriter(config, self.sink)
-        for target, locator in (
-            (config.users, Locator.record_id(R(1))),
-            (config.clusters, Locator.record_id(C1)),
-            (config.programs, Locator.record_id(P1)),
-        ):
+        # (Rewritten for C-2 on the sink-backed writer.)
+        writer = two_way.make_writer(self.settings)
+        for entity, rid in (("users", R(1)), ("clusters", C1), ("programs", P1)):
             with self.assertRaises(AirtableSyncError) as ctx:
-                writer.delete(target, locator)
-            self.assertEqual(ctx.exception.code, w.DELETE_NOT_ALLOWED)
-            with self.assertRaises(AirtableSyncError) as ctx:
-                writer.delete_located(target, w.LocatedRow("recAPIu1", {}))
+                writer.delete_located(w.LocatedRow(entity, rid, {}))
             self.assertEqual(ctx.exception.code, w.DELETE_NOT_ALLOWED)
         self.assertEqual(self.sink.calls, [])
-        # Program Roles is the one target a row is deleted in.
-        result = writer.delete(config.program_roles, Locator.pair(R(1), P1))
-        self.assertEqual((result.status, result.row_id), ("simulated", "recAPIr1"))
+        # Program Roles is the one table a row is deleted in.
+        result = writer.delete_located(writer.locate_pair(R(1), P1))
+        self.assertEqual((result.status, result.row_id), ("simulated", self.row_id(1)))
+        self.assertEqual(self.writes(), [])
 
 
 if __name__ == "__main__":

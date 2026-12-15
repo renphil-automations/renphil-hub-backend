@@ -29,12 +29,13 @@ from __future__ import annotations
 # First: phase 6 sets the test environment before importing the app.
 from tests import test_airtable_sync_phase6 as phase6  # isort: skip
 from tests.test_airtable_sync_phase6 import ADMIN_EMAIL, T_CLUSTERS, T_PROGRAMS  # noqa: E402
-from tests.test_airtable_sync_two_way_hr import TablesSink, http_error  # noqa: E402
+from tests.airtable_sync_fake_middleware import install  # noqa: E402
 
 from app.db_v2.models.airtable_sync import AirtableSyncItemV2, AirtableSyncLogV2, AirtableSyncRecordV2  # noqa: E402
 from app.db_v2.models.scope import ScopeV2  # noqa: E402
+import requests  # noqa: E402
+
 from app.services.airtable_sync import notifications, two_way  # noqa: E402
-from app.services.airtable_sync.airtable_writer import FieldInfo  # noqa: E402
 from app.services.airtable_sync.settings_service import get_settings_row  # noqa: E402
 
 STEPS = ("clusters", "programs")
@@ -46,39 +47,6 @@ C_SPACE = "recCLUSTERSPACE01"  # cluster "Space"
 P_ALIAS = "recPROGALIAS00001"  # program row "AI for Science", no cluster: the alias
 P_SCI = "recPROGSPACESCI01"  # program "Space Science", in Space
 P_OCEAN = "recPROGOCEANLAB01"  # program "Ocean Lab", in Space
-
-SCHEMA = {
-    T_CLUSTERS: {"Name": FieldInfo("Name", "singleLineText"), "Record Id": FieldInfo("Record Id", "formula")},
-    T_PROGRAMS: {
-        "Name": FieldInfo("Name", "singleLineText"),
-        "Record ID": FieldInfo("Record ID", "formula"),
-        "Cluster Record Id": FieldInfo("Cluster Record Id", "multipleLookupValues"),
-        "Program Cluster": FieldInfo("Program Cluster", "multipleRecordLinks"),
-    },
-}
-
-
-class ScopeSink(TablesSink):
-    """TablesSink with the scope tables' schemas; `fail_on_update[n]` makes
-    the n-th update (0-based) of this sink raise."""
-
-    def __init__(self, tables: dict):
-        super().__init__(tables)
-        self.fail_on_update: dict[int, Exception] = {}
-        self._updates = 0
-
-    def update(self, table, row_id, fields):
-        n = self._updates
-        self._updates += 1
-        if n in self.fail_on_update:
-            self.calls.append(("update_failed", table.table_id, row_id, dict(fields)))
-            raise self.fail_on_update[n]
-        return super().update(table, row_id, fields)
-
-    def field_schema(self, table):
-        self.calls.append(("schema", table.table_id))
-        return dict(SCHEMA[table.table_id])
-
 
 def _cluster(api: str, rid: str, name: str) -> dict:
     return {"id": api, "fields": {"Name": name, "Record Id": rid}}
@@ -103,10 +71,9 @@ class ScopeFixture(phase6.SyncFixture):
             _program("recAPIpsc", P_SCI, "Space Science", C_SPACE),
             _program("recAPIpoc", P_OCEAN, "Ocean Lab", C_SPACE),
         ]
-        self.sink = ScopeSink(self.tables)
-        previous = two_way.SINK_FACTORY
-        two_way.SINK_FACTORY = lambda _config: self.sink
-        self.addCleanup(setattr, two_way, "SINK_FACTORY", previous)
+        # The write side: the real sink over an in-memory middleware that
+        # serves these very tables (a row's id there is its Record ID).
+        self.sink = install(self, self.tables, self.settings)
 
     # ── setup helpers ────────────────────────────────────────────────────
 
@@ -200,7 +167,8 @@ class ScopeFixture(phase6.SyncFixture):
         self.assertEqual(self.db.query(AirtableSyncLogV2).filter_by(resolution_item_id=item_id).count(), 0)
 
     def updates(self) -> list[tuple]:
-        return [c for c in self.sink.calls if c[0] in ("update", "update_failed")]
+        """Every PATCH that reached the middleware (a failed one included)."""
+        return [c for c in self.sink.calls if c[0] == "PATCH"]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -320,7 +288,8 @@ class ClickTests(ScopeFixture):
         item = self.hub_changed_on(P_SCI, "Space Sciences")
         out = self.answer_ok(item.id)
         self.assertEqual(out["outcome"]["airtable"]["write"], "simulated")
-        self.assertEqual([c[0] for c in self.sink.calls], ["find", "schema"])
+        # The writer's read, then the sink's own read before the (simulated) write.
+        self.assertEqual(self.sink.calls, [("GET", "programs", ("Name", "Record ID"))] * 2)
         self.assertEqual(self.air(T_PROGRAMS, P_SCI)["Name"], "Space Science")
         entry = self.rec("program", P_SCI).hub_sent["name"]
         self.assertEqual((entry["value"], entry["airtable_before"], entry["simulated"]), ("Space Sciences", "Space Science", True))
@@ -350,7 +319,7 @@ class ClickTests(ScopeFixture):
         out = self.answer_ok(item.id)
         self.assertEqual(out["outcome"]["airtable"]["write"], "written")
         self.assertEqual(
-            self.updates(), [("update", T_PROGRAMS, "recAPIpsc", {"Name": "Space Sciences"})]
+            self.updates(), [("PATCH", "programs", P_SCI, {"Name": "Space Sciences"})]
         )
         self.assertEqual(self.air(T_PROGRAMS, P_SCI)["Name"], "Space Sciences")
         # Rule 1: the base did not move.
@@ -393,9 +362,38 @@ class ClickTests(ScopeFixture):
     def test_a_writer_error_commits_nothing(self) -> None:
         item = self.hub_changed_on(C_SPACE, "Space Tech")
         self.switch_scopes()
-        self.sink.fail_on_update[0] = http_error(422, "INVALID_VALUE")
-        self.refused(item.id, "airtable_write_failed")
+        self.sink.fail_at[("PATCH", 0)] = 422
+        self.refused(item.id, "invalid_value")
         self.assert_nothing_committed(item.id, ("cluster", C_SPACE))
+
+    def test_a_row_that_changes_between_the_two_reads_is_stale_and_not_written(self) -> None:
+        # The writer read "Space" (what the item showed); the sink reads the
+        # row again just before the write and finds another name: its
+        # `airtable_changed` is the click's `item_stale`, as before.
+        item = self.hub_changed_on(C_SPACE, "Space Tech")
+        self.switch_scopes()
+
+        def change(entity: str, n: int) -> None:
+            if n == 2:
+                self.air(T_CLUSTERS, C_SPACE)["Name"] = "Space Lab"
+
+        self.sink.on_get = change
+        detail = self.refused(item.id, "item_stale")
+        self.assertEqual((detail["side"], detail["field"], detail["shown"]), ("airtable", "name", "Space"))
+        self.assertEqual(self.updates(), [])
+        self.assert_nothing_committed(item.id, ("cluster", C_SPACE))
+
+    def test_a_change_the_hub_cant_confirm_leaves_no_marker(self) -> None:
+        # The PATCH may have been applied (no answer): `write_unconfirmed`.
+        # The click rolls back, the item stays open, nothing is remembered.
+        item = self.hub_changed_on(C_SPACE, "Space Tech")
+        self.switch_scopes()
+        self.sink.fail["PATCH"] = requests.exceptions.ReadTimeout("no answer")
+        detail = self.refused(item.id, "write_unconfirmed")
+        self.assertEqual(detail["cause"], "timeout")
+        self.assertEqual(len(self.updates()), 1)  # sent once, never repeated
+        self.assert_nothing_committed(item.id, ("cluster", C_SPACE))
+        self.assertEqual(self.db.query(AirtableSyncRecordV2).filter(AirtableSyncRecordV2.entity.like("%_hub")).count(), 0)
 
     def test_a_name_another_airtable_row_has_is_refused(self) -> None:
         self.synced()
@@ -539,8 +537,8 @@ class AliasTests(ScopeFixture):
         self.assertEqual(
             self.updates(),
             [
-                ("update", T_CLUSTERS, "recAPIcai", {"Name": "AI4Science"}),
-                ("update", T_PROGRAMS, "recAPIpal", {"Name": "AI4Science"}),
+                ("PATCH", "clusters", C_AI, {"Name": "AI4Science"}),
+                ("PATCH", "programs", P_ALIAS, {"Name": "AI4Science"}),
             ],
         )
         rows = out["outcome"]["airtable"]["rows"]
@@ -566,18 +564,18 @@ class AliasTests(ScopeFixture):
     def test_second_write_failing_fails_the_click_and_the_retry_writes_only_the_alias(self) -> None:
         item = self.renamed_ai()
         self.switch_scopes()
-        self.sink.fail_on_update[1] = http_error(503, "UNAVAILABLE")
+        self.sink.fail_at[("PATCH", 1)] = 500
         detail = self.refused(item.id, "alias_write_failed")
         self.assertEqual(
             (detail["cause"], detail["airtable_record_id"], detail["written"], detail["first_write"], detail["status"]),
-            ("airtable_write_failed", P_ALIAS, [C_AI], "written", 503),
+            ("middleware_failed", P_ALIAS, [C_AI], "written", 500),
         )
         self.assertEqual(self.air(T_CLUSTERS, C_AI)["Name"], "AI4Science")  # Airtable has the first write
         self.assertEqual(self.air(T_PROGRAMS, P_ALIAS)["Name"], "AI for Science")
         self.assert_nothing_committed(item.id, ("cluster", C_AI), ("program", P_ALIAS))
         self.sink.calls.clear()
         out = self.answer_ok(item.id)
-        self.assertEqual(self.updates(), [("update", T_PROGRAMS, "recAPIpal", {"Name": "AI4Science"})])
+        self.assertEqual(self.updates(), [("PATCH", "programs", P_ALIAS, {"Name": "AI4Science"})])
         self.assertEqual([r["write"] for r in out["outcome"]["airtable"]["rows"]], ["already_equal", "written"])
         self.assertIsNone(self.rec("cluster", C_AI).hub_sent)
         self.assertEqual(self.air(T_PROGRAMS, P_ALIAS)["Name"], "AI4Science")
@@ -585,7 +583,7 @@ class AliasTests(ScopeFixture):
     def test_a_run_between_keeps_the_alias_and_raises_the_alias_rows_item(self) -> None:
         item = self.renamed_ai()
         self.switch_scopes()
-        self.sink.fail_on_update[1] = http_error(503, "UNAVAILABLE")
+        self.sink.fail_at[("PATCH", 1)] = 500
         self.refused(item.id, "alias_write_failed")
         before = self.program_scopes()
         run = self.sync()  # cluster row "AI4Science", alias row still "AI for Science"
@@ -598,7 +596,7 @@ class AliasTests(ScopeFixture):
         self.assertEqual((alias_item.entity, alias_item.hub_id, alias_item.payload["alias_of"]), ("program", self.scope(C_AI).id, C_AI))
         self.sink.calls.clear()
         out = self.answer_ok(alias_item.id)
-        self.assertEqual(self.updates(), [("update", T_PROGRAMS, "recAPIpal", {"Name": "AI4Science"})])
+        self.assertEqual(self.updates(), [("PATCH", "programs", P_ALIAS, {"Name": "AI4Science"})])
         self.assertEqual([(r["airtable_record_id"], r["alias"]) for r in out["outcome"]["airtable"]["rows"]], [(P_ALIAS, True)])
         run = self.sync()
         self.assertEqual(run.summary["steps"]["programs"].get("aliases_remembered", 0), 0)  # found by name again

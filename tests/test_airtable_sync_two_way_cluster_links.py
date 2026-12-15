@@ -22,9 +22,12 @@ Keep on `cluster_edge_removed` in 2-way is remembered): cluster links.
     program is linked they are pending, then confirmed, never re-asked
 
 Reuses 2W-4/2W-5's fixture (real runner, steps and router, a fake reader;
-the write side is a fake sink over the SAME tables the reader serves). The
-test plays the colleague's automation (`automation`): it sets "Cluster
-Record Id" from the bridge and clears the bridge. Airtable is never called.
+the write side is the real sink over an in-memory middleware serving the
+SAME tables the reader serves). Airtable is never called.
+
+Since the middleware (phase C-2): there is no bridge field, no clear word and
+no automation. A link is ONE update of the program's "Cluster Record ID" with
+the full list (an empty list empties it), so the next run reads it.
 """
 
 from __future__ import annotations
@@ -32,47 +35,30 @@ from __future__ import annotations
 # First: phase 6 sets the test environment before importing the app.
 from tests import test_airtable_sync_phase6 as phase6  # isort: skip
 from tests.test_airtable_sync_phase6 import T_CLUSTERS, T_PROGRAMS  # noqa: E402
-from tests.test_airtable_sync_two_way_hr import http_error  # noqa: E402
-from tests.test_airtable_sync_two_way_new_scopes import (  # noqa: E402
-    NEW_SCHEMA,
-    ORIGIN_FIELD,
-    CreatingSink,
-    NewScopeFixture,
-)
+from tests.test_airtable_sync_two_way_new_scopes import NAME, ORIGIN, ORIGIN_HUB_VALUE, NewScopeFixture  # noqa: E402
 from tests.test_airtable_sync_two_way_scopes import C_AI, C_SPACE, P_ALIAS, P_OCEAN, P_SCI, _cluster  # noqa: E402
 
 from app.db_v2.models.airtable_sync import AirtableSyncItemV2, AirtableSyncLogV2  # noqa: E402
 from app.db_v2.models.scope import ScopeEdgeV2, ScopeV2  # noqa: E402
-from app.services.airtable_sync import notifications, two_way  # noqa: E402
-from app.services.airtable_sync.airtable_writer import FieldInfo  # noqa: E402
-from app.services.airtable_sync.scopes_step import full_link_list  # noqa: E402
+import requests  # noqa: E402
+
+from app.services.airtable_sync import airtable_writer, middleware_sink, notifications, two_way  # noqa: E402
+from app.services.airtable_sync.scopes_step import contradicted_links, full_link_list  # noqa: E402
 from app.services.rbac_graph_service import create_scope_edge  # noqa: E402
 
 ADDED = "cluster_edge_hub_added"
 REMOVED_HUB = "cluster_edge_hub_removed"
 REMOVED_AT = "cluster_edge_removed"
-BRIDGE = "Bridge Field to Cluster Record Id"
-CRI = "Cluster Record Id"
+CRI = "Cluster Record Id"  # the fixture tables' (direct) name
+CLUSTER_IDS = airtable_writer.field_name("programs", "cluster_record_ids")  # the middleware's
 C_CLIMATE = "recCLUSTERCLIMA01"
-API = {P_SCI: "recAPIpsc", P_OCEAN: "recAPIpoc"}
-
-LINK_SCHEMA = {
-    T_CLUSTERS: NEW_SCHEMA[T_CLUSTERS],
-    T_PROGRAMS: {**NEW_SCHEMA[T_PROGRAMS], BRIDGE: FieldInfo(BRIDGE, "singleLineText")},
-}
-
-
-class LinkSink(CreatingSink):
-    def field_schema(self, table):
-        self.calls.append(("schema", table.table_id))
-        return dict(LINK_SCHEMA[table.table_id])
+REMOVED_BRIDGE = "C-2 removed: the bridge field, its clear word and the automation that copied it (the list is written to Cluster Record ID directly)"
 
 
 class LinkFixture(NewScopeFixture):
     def setUp(self) -> None:
         super().setUp()
         self.tables[T_CLUSTERS]["records"].append(_cluster("recAPIccl", C_CLIMATE, "Climate"))
-        self.sink = LinkSink(self.tables)
 
     # ── the Hub's edges ──────────────────────────────────────────────────
 
@@ -110,20 +96,9 @@ class LinkFixture(NewScopeFixture):
         else:
             f.pop(CRI, None)
 
-    def bridge(self, program: str) -> str | None:
-        return self.air(T_PROGRAMS, program).get(BRIDGE)
-
-    def automation(self, program: str) -> None:
-        """The colleague's automation (D27): replaces the link with the
-        bridge's ids (a clear word unlinks all), then clears the bridge."""
-        f = self.air(T_PROGRAMS, program)
-        text = f.pop(BRIDGE, None)
-        if text is None:
-            return
-        if text.strip().lower() in ("none", "null", "empty"):
-            f.pop(CRI, None)
-        else:
-            f[CRI] = [t.strip() for t in text.split(",") if t.strip()]
+    def cri(self, program: str) -> list[str]:
+        """The program row's cluster ids, as Airtable holds them now."""
+        return airtable_writer.record_ids(self.air(T_PROGRAMS, program).get(CRI))
 
     # ── items ────────────────────────────────────────────────────────────
 
@@ -140,8 +115,12 @@ class LinkFixture(NewScopeFixture):
     def base_clusters(self, program: str) -> list[str]:
         return self.rec("program", program).base["clusters"]
 
-    def bridge_updates(self) -> list[tuple]:
-        return [c for c in self.updates() if c[0] == "update"]
+    def list_updates(self) -> list[tuple]:
+        """Every PATCH that reached the middleware."""
+        return self.updates()
+
+    def sent_lists(self) -> list[list[str]]:
+        return [c[3][CLUSTER_IDS] for c in self.list_updates()]
 
     def ready(self) -> None:  # type: ignore[override]
         """Synced in 1-way (Space Science and Ocean Lab under Space), then 2-way."""
@@ -302,49 +281,57 @@ class ClickTests(LinkFixture):
         self.assertEqual((item.status, item.resolution), ("open", None))
         self.assertIsNone(self.rec("program", program).hub_sent)
         self.assertEqual(self.db.query(AirtableSyncLogV2).filter_by(resolution_item_id=item_id).count(), 0)
-        self.assertEqual(self.bridge_updates(), [])
+        self.assertEqual(self.list_updates(), [])
 
     def test_simulated_with_the_switch_off(self) -> None:
         item = self.added()
         out = self.answer_ok(item.id)
         air = out["outcome"]["airtable"]
         self.assertEqual((air["write"], air["op"], air["sent"], air["cluster"]), ("simulated", "add", [C_SPACE, C_AI], C_AI))
-        self.assertEqual(self.bridge_updates(), [])
-        self.assertIn(("find", T_PROGRAMS, f"{{Record ID}} = '{P_OCEAN}'"), self.sink.calls)  # read even when simulated
+        self.assertEqual(self.sink.writes(), [])
+        self.assertEqual(len(self.sink.gets("programs")), 2)  # read even when simulated (and once more before the "write")
         entry = self.entry(P_OCEAN, C_AI)
-        self.assertEqual((entry["op"], entry["list"], entry["simulated"], entry["text"]), ("add", [C_SPACE, C_AI], True, f"{C_SPACE},{C_AI}"))
+        self.assertEqual((entry["op"], entry["list"], entry["simulated"]), ("add", [C_SPACE, C_AI], True))
+        self.assertNotIn("text", entry)  # no bridge text any more
         self.assertEqual(self.click_logs(item.id), [("airtable_write_simulated", "program", P_OCEAN)])
 
-    def test_written_then_the_automation_then_confirmed(self) -> None:
+    def test_written_then_confirmed_by_the_next_run(self) -> None:
+        # (Rewritten for C-2: was "written, then the automation, then
+        # confirmed"; nothing lags now.)
         item = self.added()
         self.switch_scopes()
         self.answer_ok(item.id)
-        self.assertEqual(self.bridge_updates(), [("update", T_PROGRAMS, API[P_OCEAN], {BRIDGE: f"{C_SPACE},{C_AI}"})])
+        self.assertEqual(self.sink.writes(), [("PATCH", "programs", P_OCEAN, {CLUSTER_IDS: [C_SPACE, C_AI]})])  # ONE update, the full list
+        self.assertEqual(self.cri(P_OCEAN), [C_SPACE, C_AI])
         # Rule 1: nothing agreed at the click.
         self.assertEqual(self.base_clusters(P_OCEAN), [C_SPACE])
         log = self.db.query(AirtableSyncLogV2).filter_by(resolution_item_id=item.id, action="airtable_written").one()
         self.assertIn(f'"list": ["{C_SPACE}", "{C_AI}"]', log.new_value)  # F19: the full list kept
-        # Pending: counted, not asked again, while the automation lags.
-        run = self.sync()
-        self.assertEqual(self.links(), [])
-        self.assertEqual(self.step(run, "programs")["airtable_writes_pending"], 1)
-        self.automation(P_OCEAN)
         run = self.sync()
         self.assertEqual(self.step(run, "programs")["airtable_writes_confirmed"], 1)
         self.assertEqual([l.field for l in self.logs(run, "airtable_write_confirmed", P_OCEAN)], ["cluster"])
         self.assertIsNone(self.entry(P_OCEAN, C_AI))
-        self.assertIsNone(self.rec("program", P_OCEAN).hub_sent)  # the bridge text goes too
+        self.assertIsNone(self.rec("program", P_OCEAN).hub_sent)
         self.assertEqual(self.base_clusters(P_OCEAN), sorted([C_SPACE, C_AI]))
         self.assertEqual(self.edges(P_OCEAN), {C_SPACE: "airtable_sync", C_AI: "manual"})
         self.assertEqual(self.links(), [])
 
-    def test_program_cluster_is_never_written(self) -> None:
+    def test_pending_while_airtable_does_not_show_it_yet(self) -> None:
+        # Rule 2 still holds for a write the next read doesn't show (here: a
+        # simulated one).
+        item = self.added()
+        self.answer_ok(item.id)
+        run = self.sync()
+        self.assertEqual(self.links(), [])
+        self.assertEqual(self.step(run, "programs")["airtable_writes_pending"], 1)
+
+    def test_only_the_programs_cluster_list_is_written(self) -> None:
+        # (Was "Program Cluster is never written": still only the program
+        # side, and only the one field.)
         item = self.added()
         self.switch_scopes()
         self.answer_ok(item.id)
-        for call in self.bridge_updates():
-            self.assertEqual(set(call[3]), {BRIDGE})
-        self.assertNotIn(T_CLUSTERS, {c[1] for c in self.bridge_updates()})  # only the program side (F18)
+        self.assertEqual([(c[0], c[1], set(c[3])) for c in self.sink.writes()], [("PATCH", "programs", {CLUSTER_IDS})])
 
     def test_the_full_list_with_pending_adds_and_removes_no_duplicates(self) -> None:
         self.ready()
@@ -353,20 +340,153 @@ class ClickTests(LinkFixture):
         self.sync()
         self.switch_scopes()
         self.answer_ok(self.link(ADDED, P_SCI, C_AI).id)
-        self.answer_ok(self.link(ADDED, P_SCI, C_CLIMATE).id)  # the bridge holds the Hub's last list: allowed
-        self.assertEqual(self.bridge(P_SCI), f"{C_SPACE},{C_AI},{C_CLIMATE}")
+        # The row now holds what the Hub itself just sent: not stale.
+        self.answer_ok(self.link(ADDED, P_SCI, C_CLIMATE).id)
+        self.assertEqual(self.cri(P_SCI), [C_SPACE, C_AI, C_CLIMATE])
         self.drop_edge(C_SPACE, P_SCI)
         self.sync()
         self.answer_ok(self.link(REMOVED_HUB, P_SCI, C_SPACE).id)
-        self.assertEqual(self.bridge(P_SCI), f"{C_AI},{C_CLIMATE}")
-        self.assertEqual([c[3][BRIDGE] for c in self.bridge_updates()], [
-            f"{C_SPACE},{C_AI}", f"{C_SPACE},{C_AI},{C_CLIMATE}", f"{C_AI},{C_CLIMATE}",
-        ])
-        self.automation(P_SCI)
+        self.assertEqual(self.cri(P_SCI), [C_AI, C_CLIMATE])
+        self.assertEqual(self.sent_lists(), [[C_SPACE, C_AI], [C_SPACE, C_AI, C_CLIMATE], [C_AI, C_CLIMATE]])
         run = self.sync()
-        self.assertEqual(self.step(run, "programs")["airtable_writes_confirmed"], 3)
+        self.assertEqual(self.step(run, "programs")["airtable_writes_confirmed"], 1)  # the two adds were confirmed by the run between
         self.assertEqual(self.base_clusters(P_SCI), sorted([C_AI, C_CLIMATE]))
         self.assertEqual(self.links(), [])
+
+    def test_a_second_click_is_stale_when_someone_else_changed_the_list(self) -> None:
+        self.ready()
+        self.put_under(C_AI, P_SCI)
+        self.put_under(C_CLIMATE, P_SCI)
+        self.sync()
+        self.switch_scopes()
+        self.answer_ok(self.link(ADDED, P_SCI, C_AI).id)
+        self.set_cri(P_SCI, [C_AI])  # not the Hub's doing: Space went
+        detail = self.refused(self.link(ADDED, P_SCI, C_CLIMATE).id, "item_stale")
+        self.assertEqual(detail["side"], "airtable")
+        self.assertEqual(len(self.list_updates()), 1)
+
+    def two_asked(self, first: str, second: str, program: str = P_SCI) -> AirtableSyncItemV2:
+        """Two hand-made links of one program raised, the first one written.
+        Returns the second one's item."""
+        self.ready()
+        self.put_under(first, program)
+        self.put_under(second, program)
+        self.sync()
+        self.switch_scopes()
+        self.answer_ok(self.link(ADDED, program, first).id)
+        return self.link(ADDED, program, second)
+
+    def test_a_written_link_airtable_took_away_again_is_never_sent_again(self) -> None:
+        # The Hub wrote AI; before the next run someone took AI off the list
+        # in Airtable (the list is again what the second item showed). The
+        # click on Climate must not put AI back.
+        item = self.two_asked(C_AI, C_CLIMATE)
+        self.assertEqual(self.cri(P_SCI), [C_SPACE, C_AI])
+        self.set_cri(P_SCI, [C_SPACE])
+        detail = self.refused(item.id, "item_stale")
+        self.assertEqual((detail["side"], detail["reason"], detail["clusters"]), ("airtable", "sent_link_changed", [C_AI]))
+        self.assertEqual(self.sent_lists(), [[C_SPACE, C_AI]])  # nothing more was sent
+        self.assertEqual(self.cri(P_SCI), [C_SPACE])
+        # The refused click still dropped the entry Airtable contradicted.
+        self.assertIsNone(self.entry(P_SCI, C_AI))
+        log = self.db.query(AirtableSyncLogV2).filter_by(resolution_item_id=item.id, action="airtable_write_superseded").one()
+        self.assertEqual((log.entity, log.airtable_record_id, log.field), ("program", P_SCI, "cluster"))
+        self.assertEqual(self.db.get(AirtableSyncItemV2, item.id).status, "open")
+        # The next run asks about AI again, and the click on Climate sends
+        # Airtable's list plus Climate only.
+        run = self.sync()
+        self.assertNotIn("airtable_writes_pending", self.step(run, "programs"))
+        self.assertEqual(sorted(i.payload["cluster_record_id"] for i in self.links(ADDED)), sorted([C_AI, C_CLIMATE]))
+        self.answer_ok(self.link(ADDED, P_SCI, C_CLIMATE).id)
+        self.assertEqual(self.sent_lists()[-1], [C_SPACE, C_CLIMATE])
+
+    def test_a_written_removal_airtable_put_back_is_never_removed_again(self) -> None:
+        self.ready()
+        self.put_under(C_AI, P_OCEAN)
+        self.sync()
+        add = self.link(ADDED, P_OCEAN, C_AI)
+        self.drop_edge(C_SPACE, P_SCI)  # another program, to keep this one's list simple
+        self.drop_edge(C_SPACE, P_OCEAN)
+        self.switch_scopes()
+        self.sync()
+        self.answer_ok(self.link(REMOVED_HUB, P_OCEAN, C_SPACE).id)
+        self.assertEqual(self.cri(P_OCEAN), [])
+        self.set_cri(P_OCEAN, [C_SPACE])  # put back in Airtable: again what the add showed
+        detail = self.refused(add.id, "item_stale")
+        self.assertEqual((detail["reason"], detail["clusters"]), ("sent_link_changed", [C_SPACE]))
+        self.assertEqual(self.cri(P_OCEAN), [C_SPACE])
+        self.assertIsNone(self.entry(P_OCEAN, C_SPACE))
+
+    def test_a_written_removal_airtable_put_back_is_asked_about_by_the_next_run(self) -> None:
+        self.ready()
+        self.drop_edge(C_SPACE, P_SCI)
+        self.sync()
+        self.switch_scopes()
+        self.answer_ok(self.link(REMOVED_HUB, P_SCI, C_SPACE).id)
+        self.assertEqual(self.cri(P_SCI), [])
+        self.set_cri(P_SCI, [C_SPACE])  # put back in Airtable
+        self.sink.calls.clear()
+        for n in range(2):
+            run = self.sync()
+            self.assertNotIn("airtable_writes_pending", self.step(run, "programs"))
+            self.assertIsNone(self.entry(P_SCI, C_SPACE))
+            self.assertEqual([l.field for l in self.logs(run, "airtable_write_superseded", P_SCI)], ["cluster"] if n == 0 else [])
+            self.link(REMOVED_HUB, P_SCI, C_SPACE)  # asked about again
+            self.assertEqual(self.edges(P_SCI), {})  # nothing re-added, nothing sent
+            self.assertEqual(self.list_updates(), [])
+
+    def test_a_simulated_link_is_still_folded_into_a_simulated_list(self) -> None:
+        # Nothing was sent, so Airtable can't contradict it: as before.
+        self.ready()
+        self.put_under(C_AI, P_SCI)
+        self.put_under(C_CLIMATE, P_SCI)
+        self.sync()
+        self.answer_ok(self.link(ADDED, P_SCI, C_AI).id)
+        out = self.answer_ok(self.link(ADDED, P_SCI, C_CLIMATE).id)
+        self.assertEqual((out["outcome"]["airtable"]["write"], out["outcome"]["airtable"]["sent"]), ("simulated", [C_SPACE, C_AI, C_CLIMATE]))
+        self.assertEqual(self.sink.writes(), [])
+
+    def test_contradicted_links(self) -> None:
+        entries = {
+            C_AI: {"op": "add"}, C_SPACE: {"op": "remove"},
+            C_CLIMATE: {"op": "add", "simulated": True}, "recKEPTKEPTKEPT01": {"kept": True, "op": "add"},
+        }
+        self.assertEqual(contradicted_links([C_AI], entries), [])  # both written ones are shown
+        self.assertEqual(contradicted_links([C_SPACE], entries), sorted([C_AI, C_SPACE]))
+        self.assertEqual(contradicted_links([], entries), [C_AI])
+
+    def test_a_link_entry_of_the_old_design_is_ignored_and_left_alone(self) -> None:
+        # Before the middleware an entry carried the bridge text ("text").
+        # It is no pending write of this design: the link is asked about.
+        self.ready()
+        old = {"op": "add", "text": f"{C_SPACE}, {C_AI}", "list": [C_SPACE, C_AI], "at": "2026-11-20T10:00:00+00:00"}
+        rec = self.rec("program", P_OCEAN)
+        rec.hub_sent = {f"cluster:{C_AI}": dict(old)}
+        self.db.commit()
+        self.put_under(C_AI, P_OCEAN)
+        run = self.sync()
+        self.assertNotIn("airtable_writes_pending", self.step(run, "programs"))
+        item = self.link(ADDED, P_OCEAN, C_AI)
+        self.assertEqual(self.entry(P_OCEAN, C_AI), old)
+        self.switch_scopes()
+        self.answer_ok(item.id)
+        self.assertEqual(self.sent_lists(), [[C_SPACE, C_AI]])
+        self.assertNotIn("text", self.entry(P_OCEAN, C_AI))  # replaced by this design's entry
+
+    def test_both_forms_of_the_record_id_field_are_read_alike(self) -> None:
+        for as_lists in (True, False):
+            with self.subTest(ids_as_lists=as_lists):
+                self.sink.ids_as_lists = as_lists
+                cluster = C_AI if as_lists else C_CLIMATE
+                self.set_mode("one_way")
+                self.ready()
+                self.put_under(cluster, P_SCI)
+                self.sync()
+                self.switch_scopes()
+                before = self.cri(P_SCI)
+                self.answer_ok(self.link(ADDED, P_SCI, cluster).id)
+                self.assertEqual(self.cri(P_SCI), [*before, cluster])
+                self.sync()
 
     def test_full_link_list(self) -> None:
         entries = {
@@ -383,8 +503,12 @@ class ClickTests(LinkFixture):
         rec = self.rec("program", P_OCEAN)
         rec.hub_sent = {"cluster:recBAD": {"op": "add", "at": "1"}}
         self.db.commit()
-        self.refused(item.id, "invalid_value")
-        self.assertEqual(self.bridge_updates(), [])
+        # (Rewritten for the C-2 fix: a written add the live list doesn't
+        # show is refused as changed in Airtable, before the id check could
+        # see it. Either way nothing is written.)
+        detail = self.refused(item.id, "item_stale")
+        self.assertEqual((detail["reason"], detail["clusters"]), ("sent_link_changed", ["recBAD"]))
+        self.assertEqual(self.list_updates(), [])
 
     def test_stale_hub_edge(self) -> None:
         item = self.added()
@@ -400,32 +524,54 @@ class ClickTests(LinkFixture):
         self.assertEqual(detail["side"], "airtable")
         self.assert_nothing_sent(item.id, P_OCEAN)
 
+    @phase6.unittest.skip(REMOVED_BRIDGE)
     def test_stale_bridge(self) -> None:
+        pass  # survives as test_a_list_that_changes_between_the_two_reads_is_stale_and_not_written
+
+    def test_a_list_that_changes_between_the_two_reads_is_stale_and_not_written(self) -> None:
         item = self.added()
-        self.air(T_PROGRAMS, P_OCEAN)[BRIDGE] = C_CLIMATE  # someone else's write
+        self.switch_scopes()
+
+        def change(entity: str, n: int) -> None:
+            if entity == "programs" and n == 2:  # the sink's own read, just before the write
+                self.set_cri(P_OCEAN, [C_SPACE, C_CLIMATE])
+
+        self.sink.on_get = change
         detail = self.refused(item.id, "item_stale")
-        self.assertEqual((detail["side"], detail["reason"]), ("airtable", "bridge_in_use"))
+        self.assertEqual(detail["side"], "airtable")
         self.assert_nothing_sent(item.id, P_OCEAN)
 
-    def test_the_last_cluster_writes_the_clear_word_and_the_stale_check_accepts_it(self) -> None:
+    def test_a_change_the_hub_cant_confirm_leaves_no_marker(self) -> None:
+        item = self.added()
+        self.switch_scopes()
+        self.sink.fail["PATCH"] = requests.Timeout("no answer")
+        self.refused(item.id, middleware_sink.WRITE_UNCONFIRMED)
+        self.db.expire_all()
+        self.assertEqual(self.db.get(AirtableSyncItemV2, item.id).status, "open")
+        self.assertIsNone(self.rec("program", P_OCEAN).hub_sent)
+        self.assertEqual(self.db.query(AirtableSyncLogV2).filter_by(resolution_item_id=item.id).count(), 0)
+
+    def test_the_last_cluster_is_sent_as_an_empty_list(self) -> None:
+        # (Rewritten for C-2: was "... writes the clear word and the stale
+        # check accepts it".)
         self.ready()
         self.drop_edge(C_SPACE, P_OCEAN)
         self.sync()
         self.switch_scopes()
         out = self.answer_ok(self.link(REMOVED_HUB, P_OCEAN, C_SPACE).id)
         self.assertEqual(out["outcome"]["airtable"]["sent"], [])
-        self.assertEqual(self.bridge(P_OCEAN), "none")  # never an empty cell (D27)
-        # Before the automation: a new link; the bridge holds the Hub's last clear word.
+        self.assertEqual(self.sent_lists(), [[]])
+        self.assertEqual(self.cri(P_OCEAN), [])
+        # Before the next run: a new link. The row holds what the Hub sent.
         self.put_under(C_AI, P_OCEAN)
         run = self.sync()
-        self.assertEqual(self.step(run, "programs")["airtable_writes_pending"], 1)
+        self.assertEqual(self.step(run, "programs")["airtable_writes_confirmed"], 1)
         item = self.link(ADDED, P_OCEAN, C_AI)
         self.assertEqual(item.payload["would_send"], [C_AI])
         self.answer_ok(item.id)
-        self.assertEqual(self.bridge(P_OCEAN), C_AI)
-        self.automation(P_OCEAN)
+        self.assertEqual(self.cri(P_OCEAN), [C_AI])
         run = self.sync()
-        self.assertEqual(self.step(run, "programs")["airtable_writes_confirmed"], 2)
+        self.assertEqual(self.step(run, "programs")["airtable_writes_confirmed"], 1)
         self.assertEqual(self.base_clusters(P_OCEAN), [C_AI])
 
     def test_a_removal_down_to_none_is_confirmed_by_an_empty_cluster_record_id(self) -> None:
@@ -435,20 +581,14 @@ class ClickTests(LinkFixture):
         self.switch_scopes()
         self.answer_ok(self.link(REMOVED_HUB, P_OCEAN, C_SPACE).id)
         self.assertEqual(self.base_clusters(P_OCEAN), [C_SPACE])  # Rule 1
-        self.automation(P_OCEAN)
         run = self.sync()
         self.assertEqual(self.step(run, "programs")["airtable_writes_confirmed"], 1)
         self.assertEqual(self.base_clusters(P_OCEAN), [])
         self.assertIsNone(self.rec("program", P_OCEAN).hub_sent)
 
+    @phase6.unittest.skip(REMOVED_BRIDGE)
     def test_the_clear_word_setting(self) -> None:
-        self.ready()
-        self.drop_edge(C_SPACE, P_OCEAN)
-        self.sync()
-        self.switch_scopes()
-        self.settings.AIRTABLE_SYNC_WRITE_BRIDGE_CLEAR_VALUE = "null"
-        self.answer_ok(self.link(REMOVED_HUB, P_OCEAN, C_SPACE).id)
-        self.assertEqual(self.bridge(P_OCEAN), "null")
+        pass  # gone
 
     def test_already_equal_writes_nothing(self) -> None:
         item = self.added()
@@ -458,14 +598,15 @@ class ClickTests(LinkFixture):
         self.db.commit()
         out = self.answer_ok(item.id)
         self.assertEqual(out["outcome"]["airtable"]["write"], "already_equal")
-        self.assertEqual(self.bridge_updates(), [])
+        self.assertEqual(self.list_updates(), [])
         self.assertIsNone(self.entry(P_OCEAN, C_AI))
 
     def test_a_writer_error_commits_nothing(self) -> None:
         item = self.added()
         self.switch_scopes()
-        self.sink.fail["update"] = http_error(500)
-        self.refused(item.id, "airtable_write_failed")
+        self.sink.fail["PATCH"] = 403
+        res = self.resolve_with(item.id, "accept_hub")
+        self.assertEqual(res.status_code, 409, res.text)
         self.db.expire_all()
         self.assertEqual(self.db.get(AirtableSyncItemV2, item.id).status, "open")
         self.assertIsNone(self.rec("program", P_OCEAN).hub_sent)
@@ -525,15 +666,12 @@ class DroppedByAirtableTests(LinkFixture):
         self.switch_scopes()
         out = self.answer_ok(item.id)
         self.assertEqual(out["outcome"]["airtable"]["sent"], [C_SPACE])
-        self.assertEqual(self.bridge(P_SCI), C_SPACE)
+        self.assertEqual(self.cri(P_SCI), [C_SPACE])
         # Rule 1: the Hub keeps its SYNC edge; the base as Keep leaves it.
         self.assertEqual(self.edges(P_SCI), {C_SPACE: "airtable_sync"})
         self.assertEqual(self.base_clusters(P_SCI), [])
         run = self.sync()
-        self.assertEqual(self.links(), [])  # pending: not asked again
-        self.assertEqual(self.step(run, "programs")["airtable_writes_pending"], 1)
-        self.automation(P_SCI)
-        run = self.sync()
+        self.assertEqual(self.links(), [])
         self.assertEqual(self.step(run, "programs")["airtable_writes_confirmed"], 1)
         self.assertEqual(self.base_clusters(P_SCI), [C_SPACE])
         self.assertEqual(self.edges(P_SCI), {C_SPACE: "airtable_sync"})
@@ -565,19 +703,17 @@ class DroppedByAirtableTests(LinkFixture):
 
 
 class HubMadeProgramTests(LinkFixture):
+    """Creating a program is off in the source; these patch it on."""
+
     def made(self) -> int:
         self.ready()
-        self.origin_on()
+        self.programs_on()
         pid = self.make_scope("Lunar Lab", "program")
         return pid
 
-    def adopt(self, pid: int) -> str:
-        """The created row gets its Record ID (the test base fills it)."""
-        api = self.hub_rec(pid).hub_sent["row"]["row_id"]
-        self.fill_record_id(T_PROGRAMS, api, "recPROGLUNAR00001")
-        return "recPROGLUNAR00001"
-
-    def test_the_create_carries_its_linked_clusters_then_pending_then_confirmed(self) -> None:
+    def test_the_create_carries_its_linked_clusters_and_is_linked_at_once(self) -> None:
+        # (Rewritten for C-2: was "... then pending, then confirmed": the
+        # program is linked at the click and its row already lists them.)
         pid = self.made()
         self.put_under(C_AI, pid)
         moon = self.make_scope("Moon Base", "cluster")
@@ -586,41 +722,37 @@ class HubMadeProgramTests(LinkFixture):
         self.switch_scopes()
         out = self.answer_ok(self.hub_item(pid).id)
         self.assertEqual(out["outcome"]["airtable"]["write"], "written")
-        self.assertEqual(self.creates(), [("create", T_PROGRAMS, {"Name": "Lunar Lab", ORIGIN_FIELD: "Hub", BRIDGE: C_AI})])
-        self.assertEqual(self.hub_rec(pid).hub_sent["row"]["clusters"], [C_AI])
-        rid = self.adopt(pid)
-        run = self.sync()
+        self.assertEqual(self.creates(), [("POST", "programs", [{NAME: "Lunar Lab", ORIGIN: ORIGIN_HUB_VALUE, CLUSTER_IDS: [C_AI]}])])
+        rid = out["outcome"]["airtable"]["row_id"]
         self.assertEqual(self.get_scope(pid).airtable_record_id, rid)
-        self.assertEqual(self.links(), [])  # pending, never cluster_edge_hub_added
-        self.assertEqual(self.entry(rid, C_AI)["op"], "add")
-        self.assertGreaterEqual(self.step(run, "programs")["airtable_writes_pending"], 1)
-        self.assertEqual(self.step(run, "programs")["cluster_edges_not_listed"], 1)  # Moon Base
-        self.automation(rid)
+        self.assertIsNone(self.hub_rec(pid))
+        self.assertEqual(self.rec("program", rid).latest_airtable["cluster_record_ids"], [C_AI])
         run = self.sync()
+        self.assertEqual(self.links(), [])  # never cluster_edge_hub_added
         self.assertIsNone(self.entry(rid, C_AI))
         self.assertEqual(self.base_clusters(rid), [C_AI])
-        self.assertEqual(self.links(), [])
+        self.assertEqual(self.step(run, "programs")["cluster_edges_not_listed"], 1)  # Moon Base
+        self.assertEqual(self.sink.writes(), self.creates())  # the run sent nothing
 
-    def test_a_create_without_linked_clusters_writes_no_bridge(self) -> None:
+    def test_a_create_without_linked_clusters_sends_no_list(self) -> None:
         pid = self.made()
         self.sync()
         self.switch_scopes()
         self.answer_ok(self.hub_item(pid).id)
-        self.assertEqual(self.creates(), [("create", T_PROGRAMS, {"Name": "Lunar Lab", ORIGIN_FIELD: "Hub"})])
+        self.assertEqual(self.creates(), [("POST", "programs", [{NAME: "Lunar Lab", ORIGIN: ORIGIN_HUB_VALUE}])])
 
     def test_its_first_link_once_both_are_linked(self) -> None:
         pid = self.made()
         self.sync()
         self.switch_scopes()
-        self.answer_ok(self.hub_item(pid).id)
-        rid = self.adopt(pid)
+        rid = self.answer_ok(self.hub_item(pid).id)["outcome"]["airtable"]["row_id"]
         self.sync()
         self.put_under(C_AI, pid)
         self.sync()
         item = self.link(ADDED, rid, C_AI)
         self.assertEqual(item.payload["would_send"], [C_AI])
         self.answer_ok(item.id)
-        self.assertEqual(self.bridge(rid), C_AI)
+        self.assertEqual(self.cri(rid), [C_AI])
 
 
 # ─────────────────────────────────────────────────────────────────────────────

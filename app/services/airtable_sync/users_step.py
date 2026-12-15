@@ -78,12 +78,9 @@ from app.db_v2.models.user import UserV2
 from app.services.airtable_sync import r2 as r2_store
 from app.services.airtable_sync.hr_fields import (
     BY_NAME,
-    MISSING,
     Change,
     Plan,
-    airtable_value,
     column_value,
-    hub_value,
     plan_fields,
 )
 from app.services.airtable_sync.items import ItemBook
@@ -371,10 +368,6 @@ class UserWriter:
         # (record id, user id, subject, old URL) to delete after the commit
         self.pending_deletes: list[tuple[str, int, str | None, str]] = []
         self.created_bases: dict[str, dict] = {}  # `create` → `apply`
-        # 2W-9A (D23): the run's switches (a run only), and per person the
-        # fields whose simulated send is asked about again (`plan_for`).
-        self.additions: Any = None
-        self.reopened: dict[str, set[str]] = {}
         self.index = UserIndex.load(db)
         self.counts: Counter[str] = Counter()
         self.load_records()
@@ -435,47 +428,7 @@ class UserWriter:
             r2=self.r2,
             email_owner=self._email_owner(m.user),
         )
-        self._reopen(rid, m.user, row, fields, plan)
         return plan
-
-    def _reopen(self, rid: str, hu: HubUser, row: UserV2, fields: dict, plan: Plan) -> None:
-        """2-way D23 (2W-9A): a value sent while the Users switch was off
-        comes back as its conflict once the switch is on. A run flags the
-        entry (`reopened`), so the conflict stays until it is answered, here
-        and in a resolution; nothing is ever written to Airtable here."""
-        self.reopened[rid] = set()
-        record = self.records.get(rid)
-        if record is None or not record.hub_sent or record.hub_id not in (None, hu.id):
-            return
-        flagged = dict(record.hub_sent)
-        for key, entry in record.hub_sent.items():
-            f = BY_NAME.get(key)
-            a = airtable_value(f, fields) if f is not None and isinstance(entry, dict) and entry.get("simulated") else MISSING
-            if a is MISSING or a == entry.get("value") or hub_value(f, row, self.r2) != entry.get("value"):
-                continue
-            if not entry.get("reopened"):
-                if self.additions is None or not self.additions.reopened(entry, "users"):
-                    continue
-                flagged[key] = {**entry, "reopened": True}
-                self.counts["simulated_writes_reopened"] += 1
-                self.log("simulated_write_reopened", airtable_record_id=rid, hub_id=hu.id, subject=fields.get("name"), field=key)
-            self.reopened[rid].add(key)
-        if flagged != record.hub_sent and not self.dry_run:
-            record.hub_sent = flagged
-        for c in [c for c in plan.hub_differs if c.field in self.reopened[rid]]:
-            plan.hub_differs.remove(c)
-            if c.field == "work_email" and row.has_signed_in:
-                plan.email_change = c
-            else:
-                plan.conflicts.append(c)
-
-    def _forget_reopened(self, rid: str, answered: set[str]) -> None:
-        """A reopened conflict answered another way than Accept Hub: what was
-        simulated is over."""
-        keys = answered & self.reopened.get(rid, set())
-        record = self.records.get(rid)
-        if keys and record is not None and record.hub_sent and not self.dry_run:
-            record.hub_sent = {k: v for k, v in record.hub_sent.items() if k not in keys} or None
 
     def _store_or_fail(self) -> r2_store.HeadshotStore:
         if self._store is None:
@@ -550,41 +503,6 @@ class UserWriter:
             self.counts["headshots_deleted"] += 1
             self.log("headshot_object_deleted", **log, old_value=key)
 
-    def reconcile_hub_sent(self, rid: str, hu: HubUser, row: UserV2 | None, fields: dict, log: dict) -> set[str]:
-        """2-way Rule 2 (plan_airtable_two_way_sync §5.3), in a run only: for
-        each field an Accept Hub sent, Airtable now shows the sent value →
-        `airtable_write_confirmed`, the entry is cleared; the Hub still holds
-        it → pending (counted, kept); the Hub changed since → the entry no
-        longer means anything and is dropped. Returns the pending fields.
-        Nothing here ever calls Airtable, and with no `hub_sent` (every
-        1-way Hub) nothing happens at all."""
-        record = self.records.get(rid)
-        if self.run_id is None or record is None or not record.hub_sent or row is None:
-            return set()
-        if record.hub_id not in (None, hu.id):
-            return set()
-        keep: dict = {}
-        pending: set[str] = set()
-        for key, entry in record.hub_sent.items():
-            f = BY_NAME.get(key)
-            a = airtable_value(f, fields) if f is not None and isinstance(entry, dict) else MISSING
-            if a is MISSING:  # not an HR entry, or the field was not read this run
-                keep[key] = entry
-                continue
-            sent = entry.get("value")
-            if a == sent:
-                self.counts["airtable_writes_confirmed"] += 1
-                self.log("airtable_write_confirmed", **log, field=key, old_value=entry.get("airtable_before"), new_value=sent)
-            elif hub_value(f, row, self.r2) == sent:
-                self.counts["airtable_writes_pending"] += 1
-                pending.add(key)
-                keep[key] = entry
-            else:
-                self.log("airtable_write_superseded", **log, field=key, old_value=sent, new_value=a)
-        if not self.dry_run:
-            record.hub_sent = keep or None
-        return pending
-
     def merge(self, rid: str, hu: HubUser, fields: dict, plan: Plan | None, answers: Answers) -> tuple[dict, bool]:
         """Apply the plan to a linked / matched person, with the answers that
         cleared its items. Returns (the new base, whether anything was
@@ -594,14 +512,10 @@ class UserWriter:
         base = dict(plan.base)
         row = self.db.get(UserV2, hu.id) if hu.id is not None else None
         log = {"airtable_record_id": rid, "hub_id": hu.id, "subject": fields.get("name")}
-        self._forget_reopened(
-            rid, {c.field for c in plan.conflicts if answers.get((FIELD_CONFLICT, c.field), ("",))[0] in ("keep_current", "accept_airtable")}
-        )
-        pending = self.reconcile_hub_sent(rid, hu, row, fields, log)
+        # (The Hub never writes an HR field to Airtable, so nothing was ever
+        # "sent" for one: a `hub_sent` entry under a field's name is old data
+        # of the withdrawn HR Accept Hub and is not read.)
         for c in plan.hub_differs:
-            if c.field in pending:  # Accept Hub sent it; Airtable doesn't show it yet (Rule 2)
-                self.log("airtable_write_pending", **log, field=c.field, old_value=c.airtable, new_value=c.hub)
-                continue
             self.counts["hub_differs"] += 1
             self.log("hub_differs", **log, field=c.field, old_value=c.base, new_value=c.hub)
         for c in plan.invalid:
@@ -893,7 +807,6 @@ class _UsersStep:
         self.db = ctx.db
         self.book = ItemBook(ctx, ENTITY)
         self.writer = UserWriter(ctx.db, ctx.log, dry_run=ctx.dry_run, run_id=ctx.run_id, r2=ctx.config.r2)
-        self.writer.additions = getattr(ctx, "additions", None)
         self.counts = self.writer.counts
         self.held: set[str] = set()
         self.deleted_in_hub: set[str] = set()
@@ -985,11 +898,8 @@ class _UsersStep:
         answers: Answers = {}
 
         def raise_(kind: str, *, inputs: Any, payload: dict, hub_id: int | None = None, field: str = "", legacy: Any = None) -> None:
-            # D23: the Accept Hub that was only simulated is spent.
-            about = field if kind == FIELD_CONFLICT else "work_email" if kind == EMAIL_CHANGE else ""
-            spent = ("accept_hub",) if about in writer.reopened.get(rid, ()) else ()
             outcome = book.raise_item(
-                rid, kind, inputs=inputs, payload=payload, subject=name, hub_id=hub_id, field=field, spent=spent,
+                rid, kind, inputs=inputs, payload=payload, subject=name, hub_id=hub_id, field=field,
                 legacy_inputs=legacy,
             )
             answer = book.answer(rid, kind, field) if outcome == "remembered" else None

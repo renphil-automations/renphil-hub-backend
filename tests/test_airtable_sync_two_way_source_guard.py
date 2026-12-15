@@ -1,9 +1,7 @@
 """2-way sync is refused while the sync reads through the middleware.
 
-Until the 2-way writer goes through the middleware too, it calls Airtable
-directly (even with every write switch off: it still locates the row and
-reads the schema) and tells the rows it sent apart by the copy's row id. So
-2-way and `AIRTABLE_SYNC_SOURCE=middleware` are refused together:
+The guard (`airtable_reader.two_way_source_problem`) is untouched by phase
+C-2: 2-way and `AIRTABLE_SYNC_SOURCE=middleware` are still refused together:
 
   - the writer: `two_way.make_writer` raises before a sink is built, so no
     click and no run addition reaches Airtable;
@@ -11,12 +9,17 @@ reads the schema) and tells the rows it sent apart by the copy's row id. So
   - the mode switch: PUT /mode refuses `two_way`, and still lets 1-way in;
   - the status: `config_error` names the problem when both are already set.
 
-Direct mode (the source blank or `airtable`) is untouched.
+Direct mode (the source blank or `airtable`) passes the guard, but since C-2
+it has no writer at all: `two_way.make_writer` refuses it with the same code
+(the direct 2-way writer is deleted). Only the tests' in-memory sink
+(`two_way.SINK_FACTORY`, set by the fixture) gets past, which is what every
+"direct source" test below that writes relies on.
 """
 from __future__ import annotations
 
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 # First: the assignments module (through phase 6) sets the test environment
 # before importing the app.
@@ -24,11 +27,12 @@ from tests.test_airtable_sync_two_way_assignments import AssignmentFixture  # is
 from tests.test_airtable_sync_phase6 import ADMIN_EMAIL  # noqa: E402
 
 from app.db_v2.models.airtable_sync import AirtableSyncRunV2  # noqa: E402
-from app.services.airtable_sync import airtable_reader, two_way  # noqa: E402
+from app.services.airtable_sync import airtable_reader, middleware_sink, two_way  # noqa: E402
 from app.services.airtable_sync.settings_service import AirtableSyncError, get_settings_row  # noqa: E402
 
 CODE = airtable_reader.TWO_WAY_SOURCE_CODE
 MESSAGE = airtable_reader.TWO_WAY_SOURCE_MESSAGE
+DIRECT = two_way.DIRECT_SOURCE_REFUSAL
 MODE_URL = "/v2/airtable-sync/mode"
 
 
@@ -76,7 +80,7 @@ class WriterTests(GuardFixture):
     def test_no_sink_is_built(self) -> None:
         self.middleware()
 
-        def never(_config):
+        def never(*_args):
             raise AssertionError("a sink was built")
 
         two_way.SINK_FACTORY = never  # the fixture restores it
@@ -90,8 +94,35 @@ class WriterTests(GuardFixture):
             two_way.make_writer(self.settings)
         self.assertEqual(ctx.exception.code, CODE)
 
+    @unittest.skip("C-2 removed: the direct 2-way writer (PyairtableSink); survives as test_the_direct_source_has_no_writer")
     def test_the_direct_source_still_gets_its_writer(self) -> None:
-        self.assertIs(two_way.make_writer(self.settings).sink, self.sink)
+        pass
+
+    def test_the_direct_source_has_no_writer(self) -> None:
+        with mock.patch.object(two_way, "SINK_FACTORY", None):
+            for source in (None, "", "airtable", " Airtable "):
+                self.settings.AIRTABLE_SYNC_SOURCE = source
+                with self.assertRaises(AirtableSyncError) as ctx:
+                    two_way.make_writer(self.settings)
+                self.assertEqual((ctx.exception.code, ctx.exception.message), (CODE, DIRECT), source)
+        self.assertEqual(self.sink.calls, [])
+
+    def test_the_refusal_text_is_plain(self) -> None:
+        self.assertEqual(DIRECT, "2-way sync is not available while the sync reads Airtable directly.")
+        self.assertNotIn("—", DIRECT)
+        self.assertNotIn("§", DIRECT)
+
+    def test_only_the_tests_in_memory_sink_gets_past(self) -> None:
+        sink = two_way.make_writer(self.settings).sink
+        self.assertIsInstance(sink, middleware_sink.MiddlewareSink)
+        self.assertIs(sink._session, self.sink)  # the fake session: nothing leaves the process
+
+    def test_the_guard_comes_before_the_in_memory_sink(self) -> None:
+        self.middleware()
+        with self.assertRaises(AirtableSyncError) as ctx:
+            two_way.make_writer(self.settings, profile=middleware_sink.PROFILE_RUN)
+        self.assertEqual((ctx.exception.code, ctx.exception.message), (CODE, MESSAGE))
+        self.assertEqual(self.sink.profiles, [])
 
 
 class ClickTests(GuardFixture):
@@ -118,7 +149,24 @@ class ClickTests(GuardFixture):
         self.answer_ok(item.id, "keep_hub")
         self.assertEqual(self.sink.calls, [])
 
+    def test_a_click_on_the_direct_source_is_refused_without_the_in_memory_sink(self) -> None:
+        item = self.changed_item()
+        self.switch()
+        with mock.patch.object(two_way, "SINK_FACTORY", None):
+            detail = self.refused(item.id, CODE)
+        self.assertEqual(detail["message"], DIRECT)
+        self.assertEqual(self.sink.calls, [])
+        self.assert_nothing_committed(item.id)
+
+    def test_a_simulated_write_on_the_direct_source_is_refused_too(self) -> None:
+        item = self.changed_item()  # the switch is off
+        with mock.patch.object(two_way, "SINK_FACTORY", None):
+            self.refused(item.id, CODE)
+        self.assertEqual(self.sink.calls, [])
+        self.assert_nothing_committed(item.id)
+
     def test_back_on_the_direct_source_the_click_works(self) -> None:
+        # (Only through the fixture's in-memory sink: see the module note.)
         item = self.changed_item()
         self.switch()
         self.middleware()
