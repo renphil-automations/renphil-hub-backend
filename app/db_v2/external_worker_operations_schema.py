@@ -24,8 +24,16 @@ OPERATIONS_SCHEMA = (
         BEGIN
             IF (NEW.deleted AND NOT OLD.deleted)
                OR (OLD.ingestion_enabled AND NOT NEW.ingestion_enabled) THEN
+                -- A file that a component also links to directly stays live:
+                -- only its access through the folder ends, so its ACL is
+                -- refreshed instead. The Hub marks it deleted later, once its
+                -- last direct link is removed.
                 UPDATE content_links SET deleted = TRUE, deleted_at = NOW(), updated_at = NOW()
-                WHERE folder_parent_id = NEW.id AND NOT deleted;
+                WHERE folder_parent_id = NEW.id AND NOT deleted
+                  AND NOT EXISTS (SELECT 1 FROM component_link_map direct WHERE direct.link_id = content_links.id);
+                UPDATE content_links SET acl_refresh_required = TRUE, updated_at = NOW()
+                WHERE folder_parent_id = NEW.id AND NOT deleted AND ingested
+                  AND EXISTS (SELECT 1 FROM component_link_map direct WHERE direct.link_id = content_links.id);
             END IF;
             RETURN NEW;
         END $$""",
