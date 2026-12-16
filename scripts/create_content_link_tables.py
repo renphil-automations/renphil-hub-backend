@@ -38,7 +38,8 @@ def main() -> None:
         checkfirst=True,
     )
     # `create_all` does not alter existing tables. Every statement is
-    # idempotent and shared with the Alembic revision 0002_external_worker.
+    # idempotent and is also applied by scripts/setup_external_worker_operations.py,
+    # the full External Resources setup (registry plus operational schema).
     # Apply before deploying a worker version that reads these columns.
     with engine_v2.begin() as connection:
         for statement in CONTENT_LINK_SCHEMA_STATEMENTS:

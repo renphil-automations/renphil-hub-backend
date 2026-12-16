@@ -475,7 +475,7 @@ _RUN_PROGRESS_SQL = """
 def runs(db: Db, environment: Environment, before_id: int | None = None):
     rows = db.execute(text(f"""
         SELECT runs.id, runs.started_at, runs.finished_at, runs.status, runs.mode, runs.selected,
-               runs.queue_depth, runs.outcomes, progress.progress_total, progress.progress_done,
+               runs.queue_depth, runs.outcomes, runs.stopped_reason, progress.progress_total, progress.progress_done,
                CASE WHEN runs.status = 'failed' THEN 'Run failed' END AS message
         FROM external_worker_runs AS runs
         {_RUN_PROGRESS_SQL}
@@ -526,7 +526,7 @@ def trends(db: Db, environment: Environment, date_from: date | None = None, date
 def run_detail(run_id: int, db: Db, environment: Environment):
     row = db.execute(text(f"""
         SELECT runs.id, runs.started_at, runs.finished_at, runs.status, runs.mode, runs.selected,
-               runs.queue_depth, runs.outcomes, runs.config_snapshot,
+               runs.queue_depth, runs.outcomes, runs.stopped_reason, runs.config_snapshot,
                progress.progress_total, progress.progress_done
         FROM external_worker_runs AS runs
         {_RUN_PROGRESS_SQL}
