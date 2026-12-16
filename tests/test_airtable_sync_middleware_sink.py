@@ -1959,18 +1959,7 @@ class SecretTests(CallCase):
 # ---------------------------------------------------------
 
 
-WIRED = "C-2 removed: the sink not being wired in (C-2 wires the 2-way writer to it, on purpose)"
-
-
 class NotWiredTests(unittest.TestCase):
-    @unittest.skip(WIRED)
-    def test_nothing_imports_the_sink_yet(self) -> None:
-        pass  # survives as WiredTests.test_only_these_modules_of_the_app_name_the_sink
-
-    @unittest.skip(WIRED)
-    def test_no_module_of_the_app_imports_the_sink(self) -> None:
-        pass  # survives as WiredTests.test_only_these_modules_of_the_app_name_the_sink
-
     def test_the_source_guard_is_unchanged(self) -> None:
         from app.services.airtable_sync import two_way
 

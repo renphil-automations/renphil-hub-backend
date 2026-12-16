@@ -52,7 +52,6 @@ REMOVED_AT = "cluster_edge_removed"
 CRI = "Cluster Record Id"  # the fixture tables' (direct) name
 CLUSTER_IDS = airtable_writer.field_name("programs", "cluster_record_ids")  # the middleware's
 C_CLIMATE = "recCLUSTERCLIMA01"
-REMOVED_BRIDGE = "C-2 removed: the bridge field, its clear word and the automation that copied it (the list is written to Cluster Record ID directly)"
 
 
 class LinkFixture(NewScopeFixture):
@@ -524,10 +523,6 @@ class ClickTests(LinkFixture):
         self.assertEqual(detail["side"], "airtable")
         self.assert_nothing_sent(item.id, P_OCEAN)
 
-    @phase6.unittest.skip(REMOVED_BRIDGE)
-    def test_stale_bridge(self) -> None:
-        pass  # survives as test_a_list_that_changes_between_the_two_reads_is_stale_and_not_written
-
     def test_a_list_that_changes_between_the_two_reads_is_stale_and_not_written(self) -> None:
         item = self.added()
         self.switch_scopes()
@@ -585,10 +580,6 @@ class ClickTests(LinkFixture):
         self.assertEqual(self.step(run, "programs")["airtable_writes_confirmed"], 1)
         self.assertEqual(self.base_clusters(P_OCEAN), [])
         self.assertIsNone(self.rec("program", P_OCEAN).hub_sent)
-
-    @phase6.unittest.skip(REMOVED_BRIDGE)
-    def test_the_clear_word_setting(self) -> None:
-        pass  # gone
 
     def test_already_equal_writes_nothing(self) -> None:
         item = self.added()

@@ -71,8 +71,6 @@ DESIGNATIONS = ("Member", "Program Lead", "Advisor", "Senior Advisor")
 
 ROLES = "program_roles"  # the sink's entity of the Program Roles table
 DESIGNATION = w.field_name(ROLES, "designation")  # the middleware's field name
-REMOVED_PICK = "C-2 removed: pick_designation (a role maps to ONE Designation, so there is nothing to pick)"
-REMOVED_OPTIONS = "C-2 removed: the Hub's own check of a select's options against the table schema (invalid_option); the middleware refuses a bad value"
 
 
 def key(n: int, program: str = P1) -> str:
@@ -333,10 +331,6 @@ class DesignationLookupTests(AssignmentFixture):
             self.assertEqual(ctx.exception.code, "invalid_data", data)
         self.assertFalse(hasattr(two_way, "pick_designation"))
 
-    @phase6.unittest.skip(REMOVED_PICK)
-    def test_pick_designation(self) -> None:
-        pass  # survives as test_mapped_designation
-
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Raising
@@ -550,10 +544,6 @@ class DesignationClickTests(AssignmentFixture):
         self.assert_nothing_committed(item.id)
         self.answer_ok(item.id, data={"designation": "program lead"})
         self.assertEqual(self.entry(1, "designation")["value"], "Program Lead")
-
-    @phase6.unittest.skip(REMOVED_OPTIONS)
-    def test_a_designation_not_among_the_field_choices_is_invalid_option(self) -> None:
-        pass  # survives as test_a_designation_the_middleware_refuses_is_invalid_value
 
     def test_a_designation_the_middleware_refuses_is_invalid_value(self) -> None:
         self.assertFalse(designations.DESIGNATION_OPTIONS_READY)  # never switched on here

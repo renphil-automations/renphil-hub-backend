@@ -38,7 +38,6 @@ from tests.test_airtable_sync_two_way_assignments import (  # noqa: E402
     P2,
     DESIGNATION,
     REMOVED,
-    REMOVED_OPTIONS,
     ROLES,
     AssignmentFixture,
     key,
@@ -63,24 +62,6 @@ PAIR_FIELDS = ("Employee Record ID", "Original Program Record ID")  # the fixtur
 PALIAS = "recPROGALIAS00001"
 P3 = "recPROGTHIRDPRG01"
 OTHER_ID = "recSOMEOTHERID001"
-
-REMOVED_BRIDGE = "C-2 removed: the bridge fields (the three real fields are written directly)"
-REMOVED_ADOPT = (
-    "C-2 removed: pending by copy row id and adoption by row id on a later run "
-    "(a created row is linked at the click, by the id the create returns)"
-)
-# The rule these pinned is NOT gone: only its matching by the copy row id is.
-REMOVED_ADOPT_BY_ROW_ID = (
-    "C-2 removed: adoption by the copy row id. The rule stays, by the pair: the row of a create whose outcome is unknown "
-    "(or that could not be linked) is adopted for the assignment it was sent for, and nothing is ever inserted"
-)
-REMOVED_MOVE_UPDATE = (
-    "C-2 removed: MOVE_BY_UPDATE and the in-transit move (a move is a create and then a delete: "
-    "the middleware can't change a row's program)"
-)
-REMOVED_ROW_NOT_SEEN = "C-2 removed: row_not_seen (no row id is remembered for a sent row)"
-REMOVED_SETTINGS = "C-2 removed: the bridge and move settings"
-REMOVED_COPY = "C-2 removed: writing to a synced copy that can lag behind the real table"
 
 
 def cells(n: int, program: str, designation: str) -> dict:
@@ -178,10 +159,6 @@ class WriterTests(RowsFixture):
             fn()
         return ctx.exception.code
 
-    @phase6.unittest.skip(REMOVED_BRIDGE)
-    def test_a_create_writes_the_two_bridges_and_the_designation_never_the_pair_key(self) -> None:
-        pass  # survives as test_a_create_posts_the_three_real_fields
-
     def test_a_create_posts_the_three_real_fields(self) -> None:
         result = self.writer().create_program_role(R(1), "recPROGNEWPROGR01", "Member")
         self.assertEqual(result.status, "written")
@@ -197,10 +174,6 @@ class WriterTests(RowsFixture):
     def test_a_row_with_the_pair_key_refuses_it(self) -> None:
         self.assertEqual(self.code(lambda: self.writer().create_program_role(R(1), P1, "Member")), w.AIRTABLE_RECORD_EXISTS)
         self.assertEqual(self.sink.writes(), [])
-
-    @phase6.unittest.skip(REMOVED_BRIDGE)
-    def test_a_row_whose_bridges_hold_the_pair_refuses_it(self) -> None:
-        pass  # survives as test_a_second_create_of_the_pair_is_refused
 
     def test_a_second_create_of_the_pair_is_refused(self) -> None:
         writer = self.writer()
@@ -225,22 +198,6 @@ class WriterTests(RowsFixture):
         self.assertEqual(self.code(lambda: self.writer().create_program_role(R(1), "nope", "Member")), w.INVALID_VALUE)
         self.assertEqual(self.code(lambda: self.writer().create_program_role(R(1), P3, " ")), w.INVALID_VALUE)
         self.assertEqual(self.sink.calls, [])
-
-    @phase6.unittest.skip(REMOVED_BRIDGE)
-    def test_ids_and_bridge_types_are_checked(self) -> None:
-        pass  # survives as test_ids_are_checked_before_any_call
-
-    @phase6.unittest.skip(REMOVED_OPTIONS)
-    def test_a_designation_not_among_the_choices_is_invalid_option(self) -> None:
-        pass  # gone (the middleware answers 422: invalid_value, see AddedClickTests)
-
-    @phase6.unittest.skip(REMOVED_SETTINGS)
-    def test_settings(self) -> None:
-        pass  # gone
-
-    @phase6.unittest.skip(REMOVED_SETTINGS)
-    def test_the_config_defaults(self) -> None:
-        pass  # gone
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -500,10 +457,6 @@ class ScanTests(RowsFixture):
 
 
 class AddedClickTests(RowsFixture):
-    @phase6.unittest.skip(REMOVED_ADOPT)
-    def test_written_creates_the_row_and_the_assignment_stays_manual(self) -> None:
-        pass  # survives as test_written_creates_the_row_and_links_the_assignment_by_the_returned_id
-
     def test_written_creates_the_row_and_links_the_assignment_by_the_returned_id(self) -> None:
         item, aid = self.added()
         self.switch()
@@ -687,10 +640,6 @@ class AddedClickTests(RowsFixture):
         self.assertEqual(seen, ["manual"])
         self.assertEqual(self.assignment(aid).source, "airtable_sync")
 
-    @phase6.unittest.skip(REMOVED_ADOPT)
-    def test_a_pending_create_of_the_pair_is_stale(self) -> None:
-        pass  # survives as test_a_second_click_after_the_create_is_stale and SimulatedRowTests
-
     def test_a_second_click_after_the_create_is_stale(self) -> None:
         item, aid = self.added()
         self.switch()
@@ -864,13 +813,6 @@ class OutcomeUnknownRowTests(RowsFixture):
 
 
 class PendingRowTests(RowsFixture):
-    @phase6.unittest.skip(REMOVED_ADOPT)
-    def test_pending_then_adopted_and_confirmed(self) -> None:
-        pass  # survives as AddedClickTests.test_linked_at_the_click_and_the_next_runs_are_quiet
-
-    @phase6.unittest.skip(REMOVED_BRIDGE)
-    def test_a_half_filled_pair_key_is_still_pending(self) -> None:
-        pass  # gone
 
     def test_a_row_the_hub_did_not_send_is_still_skipped(self) -> None:
         self.ready()
@@ -878,38 +820,6 @@ class PendingRowTests(RowsFixture):
         run = self.sync()
         self.assertEqual(self.pr(run)["skipped"], 1)
         self.assertNotIn("airtable_writes_pending", self.pr(run))
-
-    @phase6.unittest.skip(REMOVED_ADOPT)
-    def test_one_way_runs_keep_it_pending_and_adopt_it(self) -> None:
-        pass  # survives as AddedClickTests.test_linked_at_the_click_and_the_next_runs_are_quiet
-
-    @phase6.unittest.skip(REMOVED_ADOPT)
-    def test_a_preview_changes_nothing(self) -> None:
-        pass  # gone
-
-    @phase6.unittest.skip(REMOVED_ADOPT_BY_ROW_ID)
-    def test_a_role_changed_meanwhile_is_adopted_by_row_id_and_asked_about(self) -> None:
-        pass  # survives as tests.test_airtable_sync_two_way_settle.RoleSettleTests.test_a_role_changed_meanwhile_is_adopted_by_its_pair_and_asked_about (and ..._after_a_not_linked_row_...)
-
-    @phase6.unittest.skip(REMOVED_ADOPT_BY_ROW_ID)
-    def test_a_designation_changed_in_airtable_meanwhile_never_replaces_the_hub_role(self) -> None:
-        pass  # survives as tests.test_airtable_sync_two_way_settle.RoleSettleTests.test_seen_with_another_designation_ends_it_and_sends_nothing
-
-    @phase6.unittest.skip(REMOVED_ADOPT_BY_ROW_ID)
-    def test_the_assignment_deleted_meanwhile_is_not_given_back(self) -> None:
-        pass  # survives as tests.test_airtable_sync_two_way_settle.RoleSettleTests.test_the_assignment_deleted_meanwhile_is_not_given_back (and test_the_assignment_of_a_not_linked_row_deleted_meanwhile_is_not_given_back)
-
-    @phase6.unittest.skip(REMOVED_ADOPT_BY_ROW_ID)
-    def test_deleted_meanwhile_but_held_otherwise_adopts_the_identical_row(self) -> None:
-        pass  # survives as tests.test_airtable_sync_two_way_settle.RoleSettleTests.test_deleted_meanwhile_but_held_otherwise_adopts_the_identical_row
-
-    @phase6.unittest.skip(REMOVED_ADOPT)
-    def test_another_pair_than_sent_is_superseded_and_listed_again(self) -> None:
-        pass  # gone
-
-    @phase6.unittest.skip(REMOVED_ROW_NOT_SEEN)
-    def test_the_row_gone_again_stays_pending(self) -> None:
-        pass  # gone
 
     def test_a_simulated_create_is_pending_until_the_assignment_changes(self) -> None:
         aid, _row = self.sent(live=False)
@@ -937,18 +847,6 @@ class PendingRowTests(RowsFixture):
         self.sync()
         self.assertIsNone(self.marker(aid))
         self.assertEqual(self.items(ADDED), [])
-
-    @phase6.unittest.skip(REMOVED_ADOPT)
-    def test_a_held_person_waits_and_the_entry_stays(self) -> None:
-        pass  # gone
-
-    @phase6.unittest.skip(REMOVED_ADOPT)
-    def test_a_moved_assignment_in_transit_is_not_listed_on_the_new_program(self) -> None:
-        pass  # gone
-
-    @phase6.unittest.skip(REMOVED_ADOPT)
-    def test_the_last_row_created_never_reaches_the_deleted_check(self) -> None:
-        pass  # gone
 
     def test_runs_make_no_sink_call(self) -> None:
         self.sent()
@@ -1085,10 +983,6 @@ class PutBackTests(PutBackFixture):
         self.assertIsNone(self.rec(1, P2).hub_sent)
         self.assertEqual(self.sink.writes(), [])
 
-    @phase6.unittest.skip(REMOVED_ADOPT)
-    def test_while_pending_nothing_is_asked_retired_or_removed(self) -> None:
-        pass  # survives as test_after_the_put_back_nothing_is_asked_retired_or_removed
-
     def test_after_the_put_back_nothing_is_asked_retired_or_removed(self) -> None:
         aid, _row_id = self.put_back()
         for mode in ("two_way", "one_way", "two_way"):
@@ -1170,18 +1064,6 @@ class PutBackTests(PutBackFixture):
             self.assertNotIn("removed", self.pr(run))
             self.assertEqual(self.assignment(aid).source, "airtable_sync")
         self.assertEqual(self.sink.writes(), [])
-
-    @phase6.unittest.skip(REMOVED_ROW_NOT_SEEN)
-    def test_the_row_gone_again_stays_pending(self) -> None:
-        pass  # gone (an ordinary synced pair: asked again as assignment_removed)
-
-    @phase6.unittest.skip(REMOVED_ADOPT)
-    def test_another_pair_than_sent_asks_again(self) -> None:
-        pass  # gone
-
-    @phase6.unittest.skip(REMOVED_ADOPT_BY_ROW_ID)
-    def test_the_hub_row_removed_while_pending_is_not_given_back(self) -> None:
-        pass  # survives as tests.test_airtable_sync_two_way_settle.PutBackSettleTests.test_the_hub_row_removed_meanwhile_is_not_given_back
 
 
 class KeptMarkerTests(PutBackFixture):
@@ -1380,14 +1262,6 @@ class MoveClickTests(MoveFixture):
         self.answer_ok(item.id, data=CONFIRM)
         self.assertEqual(self.rec(1, P3).managed_assignment_id, aid)
 
-    @phase6.unittest.skip(REMOVED_MOVE_UPDATE)
-    def test_one_update_of_the_program_bridge(self) -> None:
-        pass  # survives as MoveByCreateTests.test_create_then_delete
-
-    @phase6.unittest.skip(REMOVED_MOVE_UPDATE)
-    def test_the_designation_goes_in_the_same_update_when_the_role_changed(self) -> None:
-        pass  # survives as test_the_new_row_carries_the_new_designation_when_the_role_changed
-
     def test_the_new_row_carries_the_new_designation_when_the_role_changed(self) -> None:
         self.click(role_id=self.lead_role)
         self.assertEqual(self.sink.writes(), [("POST", ROLES, [cells(1, P3, "Program Lead")]), ("DELETE", ROLES, self.old_row())])
@@ -1399,14 +1273,6 @@ class MoveClickTests(MoveFixture):
         self.assertEqual(self.sink.calls, [])
         self.answer_ok(item.id, data=CONFIRM)  # no pick needed
         self.assertEqual(self.sink.writes()[0][2][0][DESIGNATION], "Advisor")
-
-    @phase6.unittest.skip(REMOVED_BRIDGE)
-    def test_a_program_bridge_in_use_is_stale(self) -> None:
-        pass  # gone
-
-    @phase6.unittest.skip(REMOVED_BRIDGE)
-    def test_the_hubs_own_last_text_is_accepted(self) -> None:
-        pass  # gone
 
     def test_an_airtable_designation_change_since_the_run_is_stale(self) -> None:
         item, _aid = self.moved()
@@ -1422,10 +1288,6 @@ class MoveClickTests(MoveFixture):
         self.db.commit()
         self.assertEqual(self.refused(item.id, "item_stale", CONFIRM)["side"], "hub")
         self.assertEqual(self.sink.calls, [])
-
-    @phase6.unittest.skip(REMOVED_MOVE_UPDATE)
-    def test_a_row_made_there_meanwhile_refuses_the_update(self) -> None:
-        pass  # survives as test_a_row_there_with_another_designation_is_never_taken_over
 
     def test_a_row_there_with_another_designation_is_never_taken_over(self) -> None:
         # A row of the new pair that is not provably the one an earlier
@@ -1448,10 +1310,6 @@ class MoveClickTests(MoveFixture):
         self.refused(item.id, w.AIRTABLE_RECORD_AMBIGUOUS, CONFIRM)
         self.assertEqual(self.sink.writes(), [])
 
-    @phase6.unittest.skip(REMOVED_MOVE_UPDATE)
-    def test_a_failed_update_commits_nothing(self) -> None:
-        pass  # survives as MoveByCreateTests.test_a_failed_create_deletes_nothing
-
     def test_one_way_never_accepts_it(self) -> None:
         item, _aid = self.moved()
         self.set_mode("one_way")
@@ -1459,17 +1317,6 @@ class MoveClickTests(MoveFixture):
 
 
 class MoveTransitTests(MoveFixture):
-    @phase6.unittest.skip(REMOVED_MOVE_UPDATE)
-    def test_in_transit_then_confirmed_and_adopted(self) -> None:
-        pass  # survives as MoveByCreateTests.test_create_then_delete
-
-    @phase6.unittest.skip(REMOVED_MOVE_UPDATE)
-    def test_in_transit_whatever_the_old_row_says(self) -> None:
-        pass  # gone (the old row is deleted at the click)
-
-    @phase6.unittest.skip(REMOVED_BRIDGE)
-    def test_a_half_filled_row_is_pending_and_the_old_pair_retires_quietly(self) -> None:
-        pass  # gone
 
     def test_a_new_row_for_the_old_pair_is_a_first_link(self) -> None:
         self.click()
@@ -1498,14 +1345,6 @@ class MoveTransitTests(MoveFixture):
             self.assertEqual(self.items(rid=key(1)) + self.items(rid=key(1, P3)), [])
             self.assert_not_given_back()
 
-    @phase6.unittest.skip(REMOVED_MOVE_UPDATE)
-    def test_a_simulated_move_behaves_the_same(self) -> None:
-        pass  # survives as test_a_simulated_move_behaves_as_before
-
-    @phase6.unittest.skip(REMOVED_MOVE_UPDATE)
-    def test_a_simulated_create_and_delete_is_in_transit_too(self) -> None:
-        pass  # survives as test_a_simulated_move_behaves_as_before (one way to move now)
-
     def test_a_simulated_move_undone_in_the_hub_is_the_pairs_row_again(self) -> None:
         aid, _part = self.click(live=False)
         rbac_assignment_service.update_assignment(self.db, aid, role_id=None, scope_id=self.scope_of(P1))
@@ -1515,18 +1354,6 @@ class MoveTransitTests(MoveFixture):
         self.assertEqual(self.roles_of(1, P1), [(self.member_role, "airtable_sync")])
         self.assertEqual((self.rec(1).managed_assignment_id, self.hub_rec(aid)), (aid, None))
         self.assertEqual(self.items(rid=key(1)), [])
-
-    @phase6.unittest.skip(REMOVED_ADOPT_BY_ROW_ID + " (the in-transit move by update is gone: a move is a create and then a delete)")
-    def test_the_moved_row_deleted_in_the_hub_in_transit(self) -> None:
-        pass  # survives as tests.test_airtable_sync_two_way_settle.MoveSettleTests.test_the_moved_assignment_deleted_meanwhile_is_not_given_back (and test_the_moved_assignment_of_a_not_linked_row_deleted_meanwhile_is_not_given_back)
-
-    @phase6.unittest.skip(REMOVED_MOVE_UPDATE)
-    def test_a_preview_changes_nothing(self) -> None:
-        pass  # gone
-
-    @phase6.unittest.skip(REMOVED_MOVE_UPDATE)
-    def test_an_unlinked_person_drops_the_move(self) -> None:
-        pass  # gone
 
     def test_runs_make_no_sink_call(self) -> None:
         self.click()
@@ -1569,10 +1396,6 @@ class MoveByCreateTests(MoveFixture):
         self.assertEqual(self.click_logs(item.id), ["airtable_written", "airtable_written"])
         self.assertEqual([r.airtable_record_id for r in self.log_rows(item.id, "pair_retired")], [key(1)])
 
-    @phase6.unittest.skip(REMOVED_COPY)
-    def test_a_copy_that_still_shows_the_old_row_gives_nothing_back(self) -> None:
-        pass  # gone
-
     def half(self) -> tuple[AirtableSyncItemV2, int]:
         item, aid = self.moved()
         self.switch()
@@ -1581,10 +1404,6 @@ class MoveByCreateTests(MoveFixture):
         self.assertEqual((detail["row_id"], detail["cause"]), (self.air_rows(1, P3)[0]["id"], middleware_sink.MIDDLEWARE_KEY_REFUSED))
         del self.sink.fail["DELETE"]
         return item, aid
-
-    @phase6.unittest.skip(REMOVED_ADOPT)
-    def test_a_failed_delete_rolls_back_but_keeps_the_row_id(self) -> None:
-        pass  # survives as test_a_failed_delete_rolls_back_and_remembers_no_row_id
 
     def test_a_failed_delete_rolls_back_and_remembers_no_row_id(self) -> None:
         item, aid = self.half()
@@ -1607,17 +1426,9 @@ class MoveByCreateTests(MoveFixture):
         self.assertEqual(self.rec(1, P3).managed_assignment_id, aid)
         self.assertEqual(self.roles_of(1, P3), [(self.member_role, "airtable_sync")])
 
-    @phase6.unittest.skip(REMOVED_BRIDGE)
-    def test_the_retry_finds_the_row_by_its_bridges(self) -> None:
-        pass  # survives as test_the_retry_finds_the_row_by_its_pair
-
     def test_the_retry_finds_the_row_by_its_pair(self) -> None:
         item, aid = self.half()
         self.assert_retry(item, aid)
-
-    @phase6.unittest.skip(REMOVED_BRIDGE)
-    def test_the_retry_finds_the_row_by_hub_sent_when_the_bridges_are_cleared(self) -> None:
-        pass  # gone
 
     def test_a_failed_create_deletes_nothing(self) -> None:
         item, aid = self.moved()
@@ -1690,10 +1501,6 @@ class MoveByCreateTests(MoveFixture):
         self.assertEqual(self.sink.writes(), [])
         self.assertEqual(out["outcome"]["airtable"]["deleted"], False)
         self.assertEqual(self.rec(1, P3).managed_assignment_id, aid)
-
-    @phase6.unittest.skip(REMOVED_MOVE_UPDATE)
-    def test_the_retry_is_still_offered_after_a_run_and_whatever_the_setting(self) -> None:
-        pass  # survives as test_never_retried_the_old_row_becomes_a_removal (no row id is kept: a run finishes it)
 
     def test_never_retried_the_old_row_becomes_a_removal(self) -> None:
         _item, aid = self.half()

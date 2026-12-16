@@ -30,8 +30,8 @@ from tests.test_airtable_sync_two_way_assignment_rows import PAIR_FIELDS, P3, Mo
 from tests.test_airtable_sync_two_way_assignment_rows import EMPLOYEE  # noqa: E402
 from tests.test_airtable_sync_two_way_assignments import P1, P2, key  # noqa: E402
 from tests.test_airtable_sync_two_way_cluster_links import ADDED as LINK_ADDED  # noqa: E402
-from tests.test_airtable_sync_two_way_cluster_links import CLUSTER_IDS, C_CLIMATE, REMOVED_AT, REMOVED_BRIDGE, REMOVED_HUB, LinkFixture  # noqa: E402
-from tests.test_airtable_sync_two_way_hr import R, TwoWayHrFixture  # noqa: E402
+from tests.test_airtable_sync_two_way_cluster_links import CLUSTER_IDS, C_CLIMATE, REMOVED_AT, REMOVED_HUB, LinkFixture  # noqa: E402
+from tests.test_airtable_sync_two_way_hr import R  # noqa: E402
 from tests.test_airtable_sync_two_way_new_scopes import HUB_ADDED, NAME, ORIGIN, ORIGIN_HUB_VALUE  # noqa: E402
 from tests.test_airtable_sync_two_way_scopes import C_AI, C_SPACE, P_OCEAN, P_SCI, STEPS, _cluster  # noqa: E402
 
@@ -46,14 +46,6 @@ from app.services.airtable_sync.settings_service import get_settings_row  # noqa
 
 E_CLUSTERS, E_PROGRAMS, E_ROLES = "clusters", "programs", "program_roles"  # the sink's entities
 HUB_ROW = {ORIGIN: ORIGIN_HUB_VALUE}
-REMOVED_LATER_LINK = (
-    "C-2 removed: a created row that waits for a later run to be linked "
-    "(it is linked in the write's own commit, by the id the create returns)"
-)
-REMOVED_HR = (
-    "C-2 removed: HR Accept Hub (the Hub can't change HR fields in Airtable), so no click can make a simulated HR entry "
-    "any more, and users_step no longer reads an old one (tests.test_airtable_sync_two_way_settle.OldHrDataTests): gone"
-)
 
 
 class Line:
@@ -159,10 +151,6 @@ class ScopeBase(Line, LinkFixture):
 
 
 class ScopeAdditionTests(ScopeBase):
-    @phase6.unittest.skip(REMOVED_LATER_LINK)
-    def test_a_run_creates_both_rows_and_records_them_as_sent(self) -> None:
-        pass  # survives as test_a_run_creates_both_rows_and_links_them
-
     def test_a_run_creates_both_rows_and_links_them(self) -> None:
         cid, pid = self.live()
         run = self.sync()
@@ -185,10 +173,6 @@ class ScopeAdditionTests(ScopeBase):
         self.assertEqual([(r.entity, r.airtable_record_id, r.resolution_item_id) for r in rows],
                          [("cluster", f"hub:{cid}", None), ("program", f"hub:{pid}", None)])
         self.assertEqual(len([r for r in self.logs(run, "linked") if r.actor_email == "sync run"]), 2)
-
-    @phase6.unittest.skip(REMOVED_LATER_LINK)
-    def test_once_then_pending_then_confirmed(self) -> None:
-        pass  # survives as test_once_and_the_next_runs_are_quiet
 
     def test_once_and_the_next_runs_are_quiet(self) -> None:
         cid, pid = self.live()
@@ -736,10 +720,6 @@ class LinkAdditionTests(ScopeBase):
         self.assertEqual(self.counts(run, "programs"), {"additions_sent": 2})
         self.assertEqual(self.links(), [])
 
-    @phase6.unittest.skip(REMOVED_BRIDGE)
-    def test_also_when_the_automation_runs_between_the_two(self) -> None:
-        pass  # survives as test_several_new_links_of_one_program_build_on_each_other (a PATCH is in Airtable at once)
-
     def test_someone_elses_change_meanwhile_is_an_item(self) -> None:
         self.on()
         self.put_under(C_CLIMATE, P_OCEAN)
@@ -766,10 +746,6 @@ class LinkAdditionTests(ScopeBase):
         self.sync()
         self.assertEqual(self.texts(), [])
         self.assertIn(self.link(LINK_ADDED, P_OCEAN, C_CLIMATE).payload["refused"]["code"], ("item_stale", "airtable_changed"))
-
-    @phase6.unittest.skip(REMOVED_BRIDGE)
-    def test_a_bridge_someone_else_filled_is_an_item(self) -> None:
-        pass  # gone
 
     def test_the_backlog_and_the_preview(self) -> None:
         self.on()
@@ -1109,10 +1085,6 @@ class RoleBase(Line, RowsFixture):
 
 
 class RoleAdditionTests(RoleBase):
-    @phase6.unittest.skip(REMOVED_LATER_LINK)
-    def test_a_run_creates_the_row_then_it_is_adopted(self) -> None:
-        pass  # survives as test_a_run_creates_the_row_and_links_the_assignment
-
     def test_a_run_creates_the_row_and_links_the_assignment(self) -> None:
         aid = self.given()
         run = self.sync()
@@ -1208,10 +1180,6 @@ class RoleAdditionTests(RoleBase):
         self.db.commit()
         self.sync()
         self.assertEqual(len(self.writes()), 1)
-
-    @phase6.unittest.skip(REMOVED_LATER_LINK)
-    def test_rule_1_the_row_vanishes_and_nothing_is_lost(self) -> None:
-        pass  # survives as test_the_row_vanishes_later_and_nothing_is_lost
 
     def test_the_row_vanishes_later_and_nothing_is_lost(self) -> None:
         """Linked by now, so it is a row Airtable dropped: asked, never
@@ -1450,10 +1418,6 @@ class RoleAdditionTests(RoleBase):
         self.sync()
         self.assertTrue(self.sent(young))
 
-    @phase6.unittest.skip(REMOVED_BRIDGE)
-    def test_a_row_that_arrived_as_another_pair_is_asked_never_sent_again(self) -> None:
-        pass  # gone: a row is created with its real pair, nothing arrives later
-
     def test_a_moved_one_whose_new_row_is_changed_in_airtable_is_never_sent_by_a_run(self) -> None:
         """(Rewritten for C-2: was "a moved one whose move was superseded is
         asked".) A synced assignment made after the switch, moved by a
@@ -1607,77 +1571,3 @@ class MoveD23Tests(Line, MoveFixture):
         self.assertEqual(len(self.items("assignment_hub_moved")), 1)
         self.assertEqual(len(self.logs(run, "simulated_write_reopened")), 1)
         self.assertIsNone(self.hub_rec(aid))
-
-
-@phase6.unittest.skip(REMOVED_HR)
-class HrD23Tests(Line, TwoWayHrFixture):
-    FIELD = "first_name"
-
-    def simulated(self) -> AirtableSyncItemV2:
-        """Bo's First Name sent while the Users switch is off."""
-        self.set_mode()
-        self.run_sync()
-        item = next(i for i in self.items("field_conflict", rid=R(2)) if i.field == self.FIELD)
-        for other in self.items("field_conflict", rid=R(2)):
-            if other.id != item.id:
-                self.resolved_ok(other.id, "keep_current")
-        self.accept_hub_ok(item.id)
-        self.run_sync()
-        self.assertEqual(self.items("field_conflict", rid=R(2)), [])
-        return item
-
-    def entry(self) -> dict | None:
-        return (self.record(R(2)).hub_sent or {}).get(self.FIELD)
-
-    def reopened(self):
-        self.simulated()
-        self.switch_users(True)
-        self.sink.calls.clear()
-        run = self.run_sync()
-        self.assertEqual(self.sink.calls, [])
-        return run, self.item("field_conflict", R(2), self.FIELD)
-
-    def test_it_comes_back_as_its_conflict_and_stays_until_answered(self) -> None:
-        run, item = self.reopened()
-        self.assertEqual([r.field for r in self.logs(run, "simulated_write_reopened", R(2))], [self.FIELD])
-        self.assertEqual((item.payload["airtable"], item.payload["hub"]), ("Bo", "Robert"))
-        run = self.run_sync()
-        self.assertEqual(self.item("field_conflict", R(2), self.FIELD).id, item.id)
-        self.assertEqual(self.logs(run, "simulated_write_reopened", R(2)), [])
-
-    def test_accept_hub_sends_it_for_real(self) -> None:
-        _run, item = self.reopened()
-        self.accept_hub_ok(item.id)
-        self.assertEqual(len(self.sink.writes()), 1)
-        self.assertFalse(self.entry()["simulated"])
-        self.run_sync()
-        self.assertEqual(self.items("field_conflict", rid=R(2)), [])
-
-    def test_keep_current_is_quiet(self) -> None:
-        _run, item = self.reopened()
-        self.resolved_ok(item.id, "keep_current")
-        self.run_sync()
-        self.assertEqual(self.items("field_conflict", rid=R(2)), [])
-        self.assertEqual(self.by_rid(R(2)).first_name, "Robert")
-        self.assertIsNone(self.entry())
-
-    def test_accept_airtable_takes_airtables(self) -> None:
-        _run, item = self.reopened()
-        self.resolved_ok(item.id, "accept_airtable")
-        self.assertEqual(self.by_rid(R(2)).first_name, "Bo")
-        self.run_sync()
-        self.assertEqual(self.items("field_conflict", rid=R(2)), [])
-        self.assertIsNone(self.entry())
-
-    def test_the_switch_still_off_is_nothing(self) -> None:
-        self.simulated()
-        run = self.run_sync()
-        self.assertEqual(self.items("field_conflict", rid=R(2)), [])
-        self.assertEqual(self.users_summary(run)["airtable_writes_pending"], 1)
-
-    def test_a_preview_shows_it_and_changes_nothing(self) -> None:
-        self.simulated()
-        self.switch_users(True)
-        run = self.run_sync(preview=True)
-        self.assertEqual([r.field for r in self.logs(run, "would_raise_field_conflict", R(2))], [self.FIELD])
-        self.assertNotIn("reopened", self.entry())

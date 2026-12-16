@@ -94,10 +94,6 @@ class WriterTests(GuardFixture):
             two_way.make_writer(self.settings)
         self.assertEqual(ctx.exception.code, CODE)
 
-    @unittest.skip("C-2 removed: the direct 2-way writer (PyairtableSink); survives as test_the_direct_source_has_no_writer")
-    def test_the_direct_source_still_gets_its_writer(self) -> None:
-        pass
-
     def test_the_direct_source_has_no_writer(self) -> None:
         with mock.patch.object(two_way, "SINK_FACTORY", None):
             for source in (None, "", "airtable", " Airtable "):

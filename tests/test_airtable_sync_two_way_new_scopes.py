@@ -67,8 +67,6 @@ HUB_ADDED = "scope_hub_added"
 NAME = airtable_writer.field_name("clusters", "name")  # the middleware's field names
 ORIGIN = airtable_writer.ORIGIN_FIELD
 ORIGIN_HUB_VALUE = airtable_writer.ORIGIN_HUB_VALUE
-REMOVED_ORIGIN_SETTING = "C-2 removed: the Origin field and value settings (Origin is always sent, as the constant `Hub`)"
-REMOVED_COPY_ROW = "C-2 removed: linking a created row on a later run by its copy row id (it is linked at the click, by the id the create returns)"
 
 
 class NewScopeFixture(ScopeFixture):
@@ -317,10 +315,6 @@ class ClickTests(NewScopeFixture):
         self.assertEqual((linked.airtable_record_id, linked.hub_id, linked.new_value), (row_id, cid, row_id))
         self.assertEqual(item.resolution_data["linked"], True)
 
-    @phase6.unittest.skip(REMOVED_ORIGIN_SETTING)
-    def test_a_cluster_gets_origin_once_its_field_is_set(self) -> None:
-        pass  # survives as test_a_cluster_is_created_with_name_and_origin_and_linked_by_the_returned_id
-
     def test_a_program_is_created_with_name_and_origin(self) -> None:
         _cid, pid = self.raised()
         self.switch_scopes()
@@ -334,10 +328,6 @@ class ClickTests(NewScopeFixture):
         # The durable sign that the Hub created this program row (never a C2 alias).
         self.assertEqual((rec.hub_id, rec.base), (pid, {"name": "Lunar Lab", scopes_step.HUB_CREATED: True}))
         self.assertEqual(rec.latest_airtable, {"record_id": row_id, "name": "Lunar Lab", "cluster_record_ids": []})
-
-    @phase6.unittest.skip(REMOVED_ORIGIN_SETTING + "; the option check against the schema went with the direct writer")
-    def test_an_origin_value_that_is_not_a_choice_is_invalid_option(self) -> None:
-        pass  # gone
 
     def test_a_program_item_left_from_before_creating_programs_was_switched_off(self) -> None:
         # (Rewritten for C-2: was "... before the origin field was unset",
@@ -623,10 +613,6 @@ class LinkTests(NewScopeFixture):
         self.sink.calls.clear()
         return cid, pid, c_api, p_api
 
-    @phase6.unittest.skip(REMOVED_COPY_ROW)
-    def test_pending_while_record_id_is_empty_then_linked_once_filled(self) -> None:
-        pass  # survives as test_linked_at_the_click_and_the_next_runs_are_quiet
-
     def test_linked_at_the_click_and_the_next_runs_are_quiet(self) -> None:
         cid, pid, c_api, p_api = self.created()
         clusters, programs = self.scope_count("cluster"), self.scope_count("program")
@@ -643,10 +629,6 @@ class LinkTests(NewScopeFixture):
             self.assertEqual((self.scope_count("cluster"), self.scope_count("program")), (clusters, programs))
         self.assertEqual(self.sink.writes(), [])  # runs never call the writer here
 
-    @phase6.unittest.skip(REMOVED_COPY_ROW)
-    def test_linked_by_copy_row_id_even_after_renames_on_both_sides(self) -> None:
-        pass  # survives as test_renames_on_both_sides_after_the_create_make_no_duplicate
-
     def test_renames_on_both_sides_after_the_create_make_no_duplicate(self) -> None:
         cid, _pid, c_api, _p_api = self.created()
         clusters = self.scope_count("cluster")
@@ -661,10 +643,6 @@ class LinkTests(NewScopeFixture):
         # Linked with the name sent as its base: both sides changed since.
         item = self.item("scope_name_conflict", c_api)
         self.assertEqual((item.payload["airtable"], item.payload["hub"]), ("Moon Base Air", "Moon Base Hub"))
-
-    @phase6.unittest.skip(REMOVED_COPY_ROW + "; a scope no longer waits for its row")
-    def test_a_waiting_scope_is_never_taken_by_another_row_with_its_name(self) -> None:
-        pass  # gone
 
     def test_a_program_row_the_hub_created_is_never_taken_for_a_c2_alias(self) -> None:
         _cid, pid, _c_api, p_api = self.created()
@@ -739,10 +717,6 @@ class LinkTests(NewScopeFixture):
         self.assertEqual(self.get_scope(cid).airtable_record_id, self.NEW_C)
         self.assertIsNone(self.hub_rec(cid))
         self.assertEqual(len(self.logs(run, "hub_record_dropped", self.NEW_C)), 1)
-
-    @phase6.unittest.skip(REMOVED_COPY_ROW)
-    def test_a_preview_changes_nothing(self) -> None:
-        pass  # gone
 
     def test_a_spent_accept_hub_asks_again_after_a_keep_hub_only(self) -> None:
         cid, _pid, c_api, _p_api = self.created()
