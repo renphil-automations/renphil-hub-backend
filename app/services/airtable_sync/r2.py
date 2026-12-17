@@ -35,7 +35,7 @@ _FETCH_TIMEOUT = (10, 60)
 # Airtable's attachment host is fetched, over https, and no more than
 # _FETCH_MAX_BYTES. A redirect is followed only to that same host.
 _FETCH_HOST = "airtableusercontent.com"
-_FETCH_MAX_BYTES = 25 * 1024 * 1024
+_FETCH_MAX_BYTES = 10 * 1024 * 1024
 _FETCH_MAX_REDIRECTS = 3
 _FETCH_CHUNK = 64 * 1024
 _SETTINGS = ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET", "R2_ENDPOINT_URL", "R2_KEY_PREFIX", "R2_PUBLIC_BASE_URL")
