@@ -176,7 +176,19 @@ class _ThreadFixture(unittest.TestCase):
         self.db.commit()
 
         app = create_app()
-        app.dependency_overrides[get_db_v2] = lambda: (yield self._session_factory())
+        def _request_db():
+            # Closed when the request ends, as the real `get_db_v2` does. An
+            # unclosed session is closed by the garbage collector at a moment
+            # nobody chooses, and returning its connection rolls back the ONE
+            # StaticPool connection every session here shares: whatever a test
+            # has flushed or run as raw SQL without committing is lost.
+            db = self._session_factory()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        app.dependency_overrides[get_db_v2] = _request_db
         self.client = TestClient(app, raise_server_exceptions=False)
 
         nav = create_nav_tab_v2(self.db, title="Nav Threads")
