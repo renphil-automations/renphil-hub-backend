@@ -29,16 +29,16 @@ without tasks starts ``Pending`` and keeps its status when it loses its last
 task. A flow on hold puts all its tasks on hold; their status can't change
 while held.
 
-Modes: ``Individual`` (exactly one assignee), ``Shared`` (one flow for every
-assignee), ``Replica`` (one ``Individual``-like flow per assignee). Any mode
-change is allowed, except that a flow becomes ``Individual`` only with a
-single assignee. Shared -> Replica keeps the flow, its tasks and their
+Modes: ``1-person`` (exactly one assignee), ``group`` (one flow for every
+assignee), ``1-per-person`` (one ``1-person``-like flow per assignee). Any mode
+change is allowed, except that a flow becomes ``1-person`` only with a
+single assignee. group -> 1-per-person keeps the flow, its tasks and their
 statuses with its earliest kept assignee (every task assigned to them) and
-creates a ``Pending`` Replica flow for each other assignee.
+creates a ``Pending`` 1-per-person flow for each other assignee.
 
-A user can't be assigned a second flow of the same blueprint, in any
-component, while a flow of it already assigned to them isn't Completed or
-Skipped.
+A user can't be assigned a second flow of the same blueprint, any of its
+versions included, in any component, while a flow of it already assigned
+to them isn't Completed or Skipped.
 
 Notifications: ``task_flow_notification_service``.
 
@@ -88,10 +88,10 @@ TASK_STATUSES = FLOW_STATUSES
 STATUS_POWER = (STATUS_BLOCKED, STATUS_IN_PROGRESS, STATUS_PENDING, STATUS_COMPLETED, STATUS_SKIPPED)
 DONE_STATUSES = (STATUS_COMPLETED, STATUS_SKIPPED)
 
-MODE_INDIVIDUAL = "Individual"
-MODE_SHARED = "Shared"
-MODE_REPLICA = "Replica"
-FLOW_MODES = (MODE_INDIVIDUAL, MODE_SHARED, MODE_REPLICA)
+MODE_ONE_PERSON = "1-person"
+MODE_GROUP = "group"
+MODE_ONE_PER_PERSON = "1-per-person"
+FLOW_MODES = (MODE_ONE_PERSON, MODE_GROUP, MODE_ONE_PER_PERSON)
 
 # Blueprint task fields copied onto (and kept in sync with) task instances.
 INSTANCE_FIELDS = (
@@ -99,8 +99,6 @@ INSTANCE_FIELDS = (
     "description",
     "editable_by_assignee",
     "editable_via_webhook",
-    "notification_cadence",
-    "notify_on_create_and_delete",
 )
 
 # ``component_id -> caller has edit on it``; supplied by the router.
@@ -173,10 +171,10 @@ def derive_flow_status(task_statuses: Iterable[str]) -> str | None:
 def _validate_assignee_count(mode: str, assignee_ids: list[int]) -> None:
     if not assignee_ids:
         raise TaskFlowError(422, "A flow needs at least one assignee", "ASSIGNEES_REQUIRED")
-    if mode == MODE_INDIVIDUAL and len(assignee_ids) > 1:
+    if mode == MODE_ONE_PERSON and len(assignee_ids) > 1:
         raise TaskFlowError(
             422,
-            "An Individual flow has exactly one assignee: the flow and every task must share it",
+            "A 1-person flow has exactly one assignee: the flow and every task must share it",
             "INVALID_ASSIGNEES",
         )
 
@@ -209,15 +207,21 @@ def _require_assignee_view(db: Session, component_id: int, user_ids: list[int]) 
 def _require_not_already_assigned(
     db: Session, blueprint_id: int, user_ids: list[int], exclude_flow_ids: Iterable[int] = ()
 ) -> None:
-    """Refuse a user who already has a flow of this blueprint, in any
-    component, that is neither Completed nor Skipped."""
+    """Refuse a user who already has a flow of this blueprint, or of any
+    other version of it, in any component, that is neither Completed nor
+    Skipped."""
     if not user_ids:
         return
+    blueprint = db.get(FlowBlueprintV2, blueprint_id)
+    root_id = (blueprint.root_blueprint_id if blueprint is not None else None) or blueprint_id
+    versions = db.query(FlowBlueprintV2.id).filter(
+        or_(FlowBlueprintV2.root_blueprint_id == root_id, FlowBlueprintV2.id == root_id)
+    )
     query = (
         db.query(FlowAssigneeV2.assignee_id)
         .join(TaskFlowV2, TaskFlowV2.id == FlowAssigneeV2.flow_id)
         .filter(
-            TaskFlowV2.flow_blueprint_id == blueprint_id,
+            TaskFlowV2.flow_blueprint_id.in_(versions.scalar_subquery()),
             TaskFlowV2.status.notin_(DONE_STATUSES),
             FlowAssigneeV2.assignee_id.in_(user_ids),
         )
@@ -229,7 +233,8 @@ def _require_not_already_assigned(
     if taken:
         raise TaskFlowError(
             409,
-            f"User(s) {', '.join(map(str, taken))} already have an unfinished flow of this blueprint",
+            f"User(s) {', '.join(map(str, taken))} already have an unfinished flow of this blueprint "
+            "(any version)",
             "ALREADY_ASSIGNED",
         )
 
@@ -461,8 +466,6 @@ def _instantiate_task(
         status_last_updated_by=caller_id,
         editable_by_assignee=blueprint_task.editable_by_assignee,
         editable_via_webhook=blueprint_task.editable_via_webhook,
-        notification_cadence=blueprint_task.notification_cadence,
-        notify_on_create_and_delete=blueprint_task.notify_on_create_and_delete,
         mode=_task_mode(len(assignee_ids)),
         flow_id=flow.id,
         blueprint_task_id=blueprint_task.id,
@@ -691,15 +694,21 @@ def propagate_blueprint_task_removal(
     db: Session, blueprint_task_id: int, *, caller_id: int, now: datetime, notifier: FlowNotifier | None = None
 ) -> None:
     """Delete a blueprint task's instances, bridging their prerequisites to
-    their dependents so no dependency is lost, then re-enable the tasks
-    whose remaining prerequisites are all done."""
+    their dependents so no dependency is lost (pairs already linked through
+    another path are skipped), then re-enable the tasks whose remaining
+    prerequisites are all done."""
     for task in db.query(TaskV2).filter(TaskV2.blueprint_task_id == blueprint_task_id).all():
         flow = db.get(TaskFlowV2, task.flow_id) if task.flow_id is not None else None
         if flow is not None and notifier is not None:
-            notifier.tasks_deleted(flow, [task], notify_owner=False)
+            notifier.tasks_deleted(flow, [task])
         if flow is not None:
             sibling_ids = [row[0] for row in db.query(TaskV2.id).filter(TaskV2.flow_id == flow.id).all()]
-            _add_task_edges(db, bridge_edges_on_removal(task_edges(db, sibling_ids), task.id))
+            edges = set(task_edges(db, sibling_ids))
+            bridged = bridge_edges_on_removal(edges, task.id)
+            _require_acyclic(
+                {(t, p) for t, p in edges if task.id not in (t, p)} | bridged, f"the tasks of flow {flow.id}"
+            )
+            _add_task_edges(db, bridged)
             db.flush()
         _delete_task_rows(db, [task.id])
         if flow is not None:
@@ -739,8 +748,13 @@ def serialize_flows(
     # A flow and its tasks show their blueprint's and blueprint tasks' categories.
     flow_cats = blueprint_categories(db, blueprint_ids)
     task_cats = task_categories(db, {t.blueprint_task_id for ts in tasks.values() for t in ts if t.blueprint_task_id})
-    titles = (
-        dict(db.query(FlowBlueprintV2.id, FlowBlueprintV2.title).filter(FlowBlueprintV2.id.in_(blueprint_ids)).all())
+    blueprint_rows = (
+        {
+            row.id: row
+            for row in db.query(FlowBlueprintV2.id, FlowBlueprintV2.title, FlowBlueprintV2.version)
+            .filter(FlowBlueprintV2.id.in_(blueprint_ids))
+            .all()
+        }
         if blueprint_ids
         else {}
     )
@@ -783,8 +797,6 @@ def serialize_flows(
                     "status_last_updated_by": user_summary(users, task.status_last_updated_by),
                     "editable_by_assignee": task.editable_by_assignee,
                     "editable_via_webhook": task.editable_via_webhook,
-                    "notification_cadence": task.notification_cadence or "always",
-                    "notify_on_create_and_delete": task.notify_on_create_and_delete,
                     "is_assignee": is_assignee,
                     "can_edit_status": can_edit_status,
                     "can_skip": can_edit_status,
@@ -794,7 +806,8 @@ def serialize_flows(
             {
                 "id": flow.id,
                 "flow_blueprint_id": flow.flow_blueprint_id,
-                "flow_blueprint_title": titles.get(flow.flow_blueprint_id),
+                "flow_blueprint_title": getattr(blueprint_rows.get(flow.flow_blueprint_id), "title", None),
+                "flow_blueprint_version": getattr(blueprint_rows.get(flow.flow_blueprint_id), "version", None),
                 "categories": flow_cats.get(flow.flow_blueprint_id, []),
                 "component_id": flow.component_id,
                 "status": flow.status,
@@ -858,11 +871,12 @@ def _visible_flows_query(
 def _serialize_visible(
     db: Session, flows: list[TaskFlowV2], is_editor: bool, subject_id: int | None
 ) -> list[dict[str, Any]]:
+    """``subject_id`` is None under anonymous View As: nothing is editable then."""
     return serialize_flows(
         db,
         flows,
         subject_id,
-        can_manage=lambda f: is_editor or (subject_id is not None and f.owner_id == subject_id),
+        can_manage=lambda f: subject_id is not None and (is_editor or f.owner_id == subject_id),
     )
 
 
@@ -923,11 +937,11 @@ def create_flows(
       assignees). Each item's assignees join the flow's; a flow assignee
       found in no task item is added to every task.
     * The flow's status follows its tasks (``Pending`` without any).
-    * ``Replica`` creates one flow per assignee, every task assigned to them.
+    * ``1-per-person`` creates one flow per assignee, every task assigned to them.
     """
     _require_component_view(db, access, component_id)
     blueprint = get_blueprint(db, flow_blueprint_id)
-    mode = validate_mode(mode or MODE_INDIVIDUAL)
+    mode = validate_mode(mode or MODE_ONE_PERSON)
 
     blueprint_tasks = blueprint_tasks_of(db, blueprint.id)
     by_id = {t.id: t for t in blueprint_tasks}
@@ -973,7 +987,7 @@ def create_flows(
         )
     derived = derive_flow_status(statuses.values()) or STATUS_PENDING
 
-    if mode == MODE_REPLICA:
+    if mode == MODE_ONE_PER_PERSON:
         groups = [([uid], {bid: [uid] for bid in by_id}) for uid in all_assignees]
     else:
         groups = [(all_assignees, item_assignees)]
@@ -1027,7 +1041,7 @@ def update_flow(
     changes: dict[str, Any],
 ) -> list[dict[str, Any]]:
     """Update ``mode``, ``assignees`` (replaces the list) or ``is_on_hold``;
-    the status only follows the tasks. Returns the flow, then any Replica flows created for new
+    the status only follows the tasks. Returns the flow, then any 1-per-person flows created for new
     assignees."""
     flow = _get_flow(db, flow_id)
     if not _can_manage_flow(flow, caller_id, is_admin, can_edit_component):
@@ -1045,10 +1059,10 @@ def update_flow(
         new_mode = validate_mode(changes["mode"])
 
     current_assignees = flow_assignees(db, [flow.id])[flow.id]
-    if new_mode == MODE_INDIVIDUAL and flow.mode != MODE_INDIVIDUAL and len(current_assignees) != 1:
+    if new_mode == MODE_ONE_PERSON and flow.mode != MODE_ONE_PERSON and len(current_assignees) != 1:
         raise TaskFlowError(
             422,
-            f"A {flow.mode} flow can only become Individual while it has a single assignee",
+            f"A {flow.mode} flow can only become 1-person while it has a single assignee",
             "INVALID_MODE_TRANSITION",
         )
     wanted = current_assignees
@@ -1057,20 +1071,20 @@ def update_flow(
             raise TaskFlowError(422, "assignees cannot be null", "INVALID_VALUE")
         wanted = dedupe(changes["assignees"])
     replica_users: list[int] = []
-    if new_mode == MODE_REPLICA:
+    if new_mode == MODE_ONE_PER_PERSON:
         # The flow stays with its earliest kept assignee; everyone else gets a
-        # new Replica flow.
+        # new 1-per-person flow.
         kept = [uid for uid in current_assignees if uid in wanted]
         if current_assignees and not kept:
             raise TaskFlowError(
                 422,
-                "A Replica flow keeps its own assignee; delete the flow to unassign them",
+                "A 1-per-person flow keeps its own assignee; delete the flow to unassign them",
                 "INVALID_ASSIGNEES",
             )
         replica_users = [*kept[1:], *(uid for uid in wanted if uid not in current_assignees)]
         wanted = kept[:1]
-    # Shared -> Replica: every task goes to the flow's remaining assignee.
-    reassign_all = flow.mode == MODE_SHARED and new_mode == MODE_REPLICA
+    # group -> 1-per-person: every task goes to the flow's remaining assignee.
+    reassign_all = flow.mode == MODE_GROUP and new_mode == MODE_ONE_PER_PERSON
     _validate_assignee_count(new_mode, wanted)
     added = [uid for uid in wanted if uid not in current_assignees]
     removed = [uid for uid in current_assignees if uid not in wanted]
@@ -1098,7 +1112,7 @@ def update_flow(
                 current = assignees_by_task[task.id]
                 if reassign_all:
                     task_wanted = list(wanted)
-                elif new_mode == MODE_INDIVIDUAL:
+                elif new_mode == MODE_ONE_PERSON:
                     # Swap the single assignee wherever the old one was.
                     task_wanted = [added[0] if uid in removed else uid for uid in current]
                 else:
@@ -1138,7 +1152,7 @@ def update_flow(
                         blueprint_id=flow.flow_blueprint_id,
                         owner_id=flow.owner_id,
                         caller_id=caller_id,
-                        mode=MODE_REPLICA,
+                        mode=MODE_ONE_PER_PERSON,
                         status=STATUS_PENDING,
                         is_on_hold=new_hold,
                         flow_assignee_ids=[uid],
@@ -1161,7 +1175,7 @@ def _notify_flows_deleted(db: Session, flows: list[TaskFlowV2], caller_id: int) 
     notifier = FlowNotifier(db, caller_id)
     tasks_by_flow = flow_tasks(db, [f.id for f in flows])
     for flow in flows:
-        notifier.tasks_deleted(flow, tasks_by_flow[flow.id])
+        notifier.flow_deleted(flow, tasks_by_flow[flow.id])
 
 
 def delete_flow(
@@ -1278,7 +1292,7 @@ def update_flow_task(
                 "FORBIDDEN",
             )
         wanted = dedupe(changes["assignees"] or [])
-        if flow.mode != MODE_SHARED and (
+        if flow.mode != MODE_GROUP and (
             len(wanted) > 1 or any(uid not in current_flow_assignees for uid in wanted)
         ):
             raise TaskFlowError(

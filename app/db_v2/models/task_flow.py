@@ -1,6 +1,9 @@
 """Task Flow tables — flow blueprints and the flows instantiated from them.
 
 * ``flow_blueprints`` — a reusable flow template, not tied to any component.
+  Its versions share ``root_blueprint_id`` (the first version, which points
+  to itself) and are numbered by ``version``; ``based_on_blueprint_id`` is
+  the version a version was copied from.
 * ``blueprint_tasks`` — the template's tasks (``flow_blueprint_id``).
 * ``blueprint_task_prerequisites`` — one row per edge: ``prerequisite_task_id``
   must be done before ``task_id``. The edges of a blueprint never form a cycle.
@@ -31,6 +34,29 @@ class FlowBlueprintV2(BaseV2):
     created_at = Column(DateTime(timezone=True), nullable=True, server_default=func.now())
     last_updated_at = Column(DateTime(timezone=True), nullable=True, server_default=func.now())
     last_updated_by = Column(Integer, ForeignKey("users.id", name="last_updated_by_constraint"), nullable=True)
+    # Set right after the insert; NULL only on rows created before versions.
+    root_blueprint_id = Column(
+        Integer, ForeignKey("flow_blueprints.id", name="root_blueprint_id_constraint"), nullable=True
+    )
+    based_on_blueprint_id = Column(
+        Integer, ForeignKey("flow_blueprints.id", name="based_on_blueprint_id_constraint"), nullable=True
+    )
+    version = Column(Integer, nullable=False, default=1, server_default=text("1"))
+    # Whether the owners of its flows are notified of these events.
+    notify_flow_owners_on_bp_change = Column(Boolean, nullable=False, default=True, server_default=text("true"))
+    notify_flow_owners_on_hold = Column(Boolean, nullable=False, default=True, server_default=text("true"))
+    notify_flow_owners_on_task_status_change = Column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    notify_flow_owners_on_task_enable = Column(Boolean, nullable=False, default=True, server_default=text("true"))
+    notify_flow_owners_on_assignment = Column(Boolean, nullable=False, default=True, server_default=text("true"))
+    notify_flow_owners_on_mode_change = Column(Boolean, nullable=False, default=True, server_default=text("true"))
+    notify_flow_owners_on_flow_delete = Column(Boolean, nullable=False, default=True, server_default=text("true"))
+    # The assignee notification settings shared by every task of its flows.
+    assignee_notification_cadence = Column(
+        String, nullable=False, default="always", server_default=text("'always'")
+    )
+    notify_assignee_on_create_and_delete = Column(Boolean, nullable=False, default=True, server_default=text("true"))
 
 
 class BlueprintTaskV2(BaseV2):
@@ -45,8 +71,6 @@ class BlueprintTaskV2(BaseV2):
     last_updated_by = Column(Integer, ForeignKey("users.id", name="last_updated_by_constraint"), nullable=True)
     editable_by_assignee = Column(Boolean, nullable=False, default=True, server_default=text("true"))
     editable_via_webhook = Column(Boolean, nullable=False, default=False, server_default=text("false"))
-    notification_cadence = Column(String, nullable=False, default="always", server_default=text("'always'"))
-    notify_on_create_and_delete = Column(Boolean, nullable=False, default=True, server_default=text("true"))
     flow_blueprint_id = Column(
         Integer, ForeignKey("flow_blueprints.id", name="flow_blueprint_id_constraint"), nullable=False
     )
@@ -83,8 +107,8 @@ class TaskFlowV2(BaseV2):
     status_last_updated_by = Column(
         Integer, ForeignKey("users.id", name="status_last_updated_by_constraint"), nullable=True
     )
-    # 'Individual' | 'Shared' | 'Replica'
-    mode = Column(String, nullable=False, default="Individual", server_default=text("'Individual'"))
+    # '1-person' | 'group' | '1-per-person'
+    mode = Column(String, nullable=False, default="1-person", server_default=text("'1-person'"))
 
 
 class FlowAssigneeV2(BaseV2):
