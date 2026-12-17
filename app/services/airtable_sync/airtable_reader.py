@@ -15,7 +15,7 @@ Two sources (AI Docs/plan_airtable_middleware_2026-12-10.md §3), chosen by
 `AIRTABLE_SYNC_SOURCE`: `airtable` reads the synced copies directly with
 pyairtable (until the cutover); `middleware` reads the original tables
 through the colleague's middleware (`middleware_source.py`), with field
-names from `MIDDLEWARE_FIELDS`. The middleware has no schema call, so in that
+KEYS from `MIDDLEWARE_FIELDS`. The middleware has no schema call, so in that
 mode the snapshot itself is checked (§3.9): a required field empty in every
 record fails the run, an optional one is treated as not read.
 """
@@ -59,7 +59,7 @@ class AirtableReadError(Exception):
 
 class FieldsNotAllowedError(AirtableReadError):
     """The middleware refused field(s) the Hub asked for (a 403
-    `FIELDS_NOT_ALLOWED`). `fields` are the refused names among those asked.
+    `FIELDS_NOT_ALLOWED`). `fields` are the refused keys among those asked.
     `read_snapshot` reads the table once more without them when they are all
     optional; a required one fails the run."""
 
@@ -238,81 +238,138 @@ MIDDLEWARE_PATHS = {
     "program_roles": "/program-roles",
 }
 
-# Logical name (the TableSpec's) → the middleware's field name. Only these
-# are requested (`?fields=`): Users holds personal data and the Hub asks
-# only for what it stores. `is_fellow` has none: it is derived from
-# Employment Type (hr_fields.HR_FIELDS).
+# Logical name (the TableSpec's) → the middleware's field KEY (owner,
+# 2026-12-17: the middleware names fields by fixed keys and maps each key to
+# its Airtable field id itself, so a field renamed in Airtable no longer
+# reaches the Hub). Only these are requested (`?fields=`): Users holds
+# personal data and the Hub asks only for what it stores. `is_fellow` has
+# none: it is derived from Employment Type (hr_fields.HR_FIELDS). Four keys
+# differ from the Hub's own name: cluster_record_ids, cluster_links,
+# birthday_shoutout_opt_out and program_record_id.
 MIDDLEWARE_FIELDS: dict[str, dict[str, str]] = {
     "clusters": {
-        "record_id": "Record ID",
-        "name": "Name",
+        "record_id": "record_id",
+        "name": "name",
     },
     "programs": {
-        "record_id": "Record ID",
-        "name": "Name",
-        "cluster_record_ids": "Cluster Record ID",
+        "record_id": "record_id",
+        "name": "name",
+        "cluster_record_ids": "cluster_record_id",
         # Assumed to be the link to Clusters (owner, 2026-12-11; Q8 still
         # open). Optional in this mode (MIDDLEWARE_OPTIONAL_EXTRA).
-        "cluster_links": "Program Cluster",
+        "cluster_links": "program_cluster",
     },
     "users": {
-        "record_id": "Record ID",
-        "name": "Name",
-        "work_email": "Work Email",
-        "alias_email": "Alias Email",
-        "first_name": "First Name",
-        "last_name": "Last Name",
-        "employment_type": "Employment Type",
-        "for_website": "For Website",
-        "status": "Status",
-        "department": "Department",
-        "program": "Program",
-        "start_date": "StartDate",
-        "personal_email": "Personal Email",
-        "position": "Position",
-        "dob": "DOB",
-        "birthday_shoutout_opt_out": "Birthday Shout-Out Opt-Out",
-        "post_on_website": "Post on Website",
-        "headshot": "Headshot",
-        "office_location": "Office Location",
-        "home_address": "Home Address",
-        "bio": "Bio",
-        "scope_of_work": "ScopeofWork",
-        "new_headshot_bio_to_website": "New Headshot/Bio to Website",
-        "end_date": "EndDate",
-        "manager_tech_stack_selections": "Manager Tech Stack Selections",
-        "add_to_website_date": "Add to Website Date",
+        "record_id": "record_id",
+        "name": "name",
+        "work_email": "work_email",
+        "alias_email": "alias_email",
+        "first_name": "first_name",
+        "last_name": "last_name",
+        "employment_type": "employment_type",
+        "for_website": "for_website",
+        "status": "status",
+        "department": "department",
+        "program": "program",
+        "start_date": "start_date",
+        "personal_email": "personal_email",
+        "position": "position",
+        "dob": "dob",
+        "birthday_shoutout_opt_out": "birthday_shout_out_opt_out",
+        "post_on_website": "post_on_website",
+        "headshot": "headshot",
+        "office_location": "office_location",
+        "home_address": "home_address",
+        "bio": "bio",
+        "scope_of_work": "scope_of_work",
+        "new_headshot_bio_to_website": "new_headshot_bio_to_website",
+        "end_date": "end_date",
+        "manager_tech_stack_selections": "manager_tech_stack_selections",
+        "add_to_website_date": "add_to_website_date",
     },
     "program_roles": {
-        "employee_record_id": "Employee Record ID",
-        "program_record_id": "Original Program Record ID",
-        "designation": "Designation",
+        "employee_record_id": "employee_record_id",
+        "program_record_id": "original_program_record_id",
+        "designation": "designation",
     },
 }
 
-# Every field each GET returns, per the doc: what MiddlewareSource.field_names
-# answers (there is no schema call). It only catches a mistake in
-# MIDDLEWARE_FIELDS, never a field renamed in Airtable (§3.9 does that).
+# Every key each GET can return, per the middleware's key list: what
+# MiddlewareSource.field_names answers (there is no schema call). It only
+# catches a mistake in MIDDLEWARE_FIELDS, never a field deleted in Airtable
+# or a key the middleware has not mapped (§3.9 does that).
 MIDDLEWARE_DOCUMENTED_FIELDS: dict[str, frozenset[str]] = {
-    "clusters": frozenset({"Record ID", "Name", "Origin"}),
-    "programs": frozenset({"Record ID", "Name", "Cluster Record ID", "Program Cluster", "Origin"}),
+    "clusters": frozenset({"record_id", "name", "origin"}),
+    "programs": frozenset({"record_id", "name", "cluster_record_id", "program_cluster", "origin"}),
     "users": frozenset(
         {
-            "Record ID", "Name", "Work Email", "Alias Email", "First Name", "Last Name", "Employment Type",
-            "For Website", "Status", "Department", "Program", "StartDate", "Personal Email", "Position", "DOB",
-            "Birthday Shout-Out Opt-Out", "Post on Website", "Headshot", "Office Location", "Home Address", "Bio",
-            "ScopeofWork", "New Headshot/Bio to Website", "EndDate", "Manager Tech Stack Selections",
-            "Add to Website Date",
+            "record_id", "name", "work_email", "alias_email", "first_name", "last_name", "employment_type",
+            "for_website", "status", "department", "program", "start_date", "personal_email", "position", "dob",
+            "birthday_shout_out_opt_out", "post_on_website", "headshot", "office_location", "home_address", "bio",
+            "scope_of_work", "new_headshot_bio_to_website", "end_date", "manager_tech_stack_selections",
+            "add_to_website_date",
         }
     ),
     "program_roles": frozenset(
-        {"Record ID", "Employee Record ID", "Original Program Record ID", "Program", "Designation"}
+        {"record_id", "employee_record_id", "original_program_record_id", "program", "designation"}
     ),
 }
 
-# Required in direct mode, optional through the middleware (plan §3.2, R3):
-# the mismatch log is skipped when it isn't read.
-MIDDLEWARE_OPTIONAL_EXTRA: dict[str, frozenset[str]] = {"programs": frozenset({"cluster_links"})}
+# A readable label per key, for messages only (the Airtable field's name as
+# it reads today). Never sent to the middleware. Every documented key has
+# one (a test checks); middleware_field_label falls back to the key itself.
+MIDDLEWARE_FIELD_LABELS: dict[str, str] = {
+    "record_id": "Record ID",
+    "name": "Name",
+    "origin": "Origin",
+    "cluster_record_id": "Cluster Record ID",
+    "program_cluster": "Program Cluster",
+    "work_email": "Work Email",
+    "alias_email": "Alias Email",
+    "first_name": "First Name",
+    "last_name": "Last Name",
+    "employment_type": "Employment Type",
+    "for_website": "For Website",
+    "status": "Status",
+    "department": "Department",
+    "program": "Program",
+    "start_date": "StartDate",
+    "personal_email": "Personal Email",
+    "position": "Position",
+    "dob": "DOB",
+    "birthday_shout_out_opt_out": "Birthday Shout-Out Opt-Out",
+    "post_on_website": "Post on Website",
+    "headshot": "Headshot",
+    "office_location": "Office Location",
+    "home_address": "Home Address",
+    "bio": "Bio",
+    "scope_of_work": "ScopeofWork",
+    "new_headshot_bio_to_website": "New Headshot/Bio to Website",
+    "end_date": "EndDate",
+    "manager_tech_stack_selections": "Manager Tech Stack Selections",
+    "add_to_website_date": "Add to Website Date",
+    "employee_record_id": "Employee Record ID",
+    "original_program_record_id": "Original Program Record ID",
+    "designation": "Designation",
+}
+
+
+def middleware_field_label(key: str) -> str:
+    """The readable label of a middleware key, for messages."""
+    return MIDDLEWARE_FIELD_LABELS.get(key, key)
+
+
+# Required in direct mode, optional through the middleware:
+# - cluster_links (plan §3.2, R3): the mismatch log is skipped when it isn't
+#   read.
+# - alias_email (owner, 2026-12-17, F2): most people have no alias, so a read
+#   where nobody has one is real and must not fail the run. Empty in every
+#   record = not read (reported in optional_fields_missing): the HR merge
+#   skips it, so no Hub alias is cleared, and matching sees no alias.
+MIDDLEWARE_OPTIONAL_EXTRA: dict[str, frozenset[str]] = {
+    "programs": frozenset({"cluster_links"}),
+    "users": frozenset({"alias_email"}),
+}
 
 
 @dataclass(frozen=True)
@@ -693,7 +750,7 @@ def read_snapshot(source: AirtableSource, config: SyncConfig) -> Snapshot:
                 problems.append(f"{airtable_name!r} ({setting}) in {table.spec.label}")
     if problems and middleware:
         raise AirtableReadError(
-            "MIDDLEWARE_FIELDS names field(s) the middleware does not list: " + "; ".join(problems) + "."
+            "MIDDLEWARE_FIELDS names key(s) the middleware does not list: " + "; ".join(problems) + "."
         )
     if problems:
         raise AirtableReadError(
@@ -724,31 +781,36 @@ def read_snapshot(source: AirtableSource, config: SyncConfig) -> Snapshot:
         try:
             raw = _call(config, table, "records", fetch)
         except FieldsNotAllowedError as exc:
-            # The middleware refused field(s), e.g. one renamed in Airtable.
-            # When every refused field is optional the table is read once
-            # more without them and they are reported as not read, as a
-            # field missing from the schema is in direct mode. A required
-            # one, or a second refusal, fails the run.
+            # The middleware refused key(s), e.g. one it no longer maps.
+            # `exc.fields` are keys; `refused` maps them back to the Hub's
+            # own names. When every refused field is optional the table is
+            # read once more without them and they are reported as not
+            # read, as a field missing from the schema is in direct mode. A
+            # required one, or a second refusal, fails the run.
             refused = {k: v for k, v in readable_optional.items() if v in exc.fields}
             if not refused or len(refused) != len(set(exc.fields)):
                 raise
-            for logical, airtable_name in refused.items():
+            for logical, key in refused.items():
                 del columns[logical]
                 del readable_optional[logical]
-                optional_missing.append(f"{airtable_name!r} in {table.spec.label} (not allowed by the middleware)")
+                optional_missing.append(
+                    f"{middleware_field_label(key)!r} in {table.spec.label} (not allowed by the middleware)"
+                )
             raw = _call(config, table, "records", fetch)
         if middleware and raw:
             filled = _filled_fields(raw)
-            for airtable_name in table.required.values():
-                if airtable_name not in filled:
+            for key in table.required.values():
+                if key not in filled:
                     empty_required.append(
-                        f"{airtable_name!r} came back empty in all {len(raw)} {table.spec.label} records. "
-                        "Was it renamed in Airtable?"
+                        f"{middleware_field_label(key)!r} came back empty in all {len(raw)} {table.spec.label} "
+                        "records. It may have been deleted in Airtable, or the middleware no longer returns it."
                     )
-            for logical, airtable_name in readable_optional.items():
-                if airtable_name not in filled:
+            for logical, key in readable_optional.items():
+                if key not in filled:
                     del columns[logical]
-                    optional_missing.append(f"{airtable_name!r} in {table.spec.label} (empty in every record)")
+                    optional_missing.append(
+                        f"{middleware_field_label(key)!r} in {table.spec.label} (empty in every record)"
+                    )
         tables[table.spec.entity] = [
             SnapshotRecord(
                 api_id=rec["id"],

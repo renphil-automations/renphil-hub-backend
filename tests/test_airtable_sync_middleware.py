@@ -37,6 +37,7 @@ from app.services.airtable_sync import middleware_source as mw  # noqa: E402
 from app.services.airtable_sync.runner import last_succeeded_summary, row_count_reference  # noqa: E402
 from app.services.airtable_sync.airtable_reader import (  # noqa: E402
     MIDDLEWARE_DOCUMENTED_FIELDS,
+    MIDDLEWARE_FIELD_LABELS,
     MIDDLEWARE_FIELDS,
     AirtableReadError,
     AirtableSyncConfigError,
@@ -113,26 +114,30 @@ def records(*recs) -> dict:
     return {"records": [{"id": r[0], "createdTime": "2026-12-07T10:00:00.000Z", "fields": r[1]} for r in recs]}
 
 
+# The required-field guard's cause, as the run error shows it.
+GONE = "It may have been deleted in Airtable, or the middleware no longer returns it."
+
+
 def mw_tables() -> dict:
-    """The four endpoints, in the middleware's field names. Record id fields
+    """The four endpoints, in the middleware's field keys. Record id fields
     come as arrays (MW17)."""
     return {
         "clusters": [
-            ("recCL1", {"Record ID": "recCL1", "Name": "Space", "Origin": "Airtable"}),
-            ("recCL2", {"Record ID": "recCL2", "Name": "AI for Science"}),
+            ("recCL1", {"record_id": "recCL1", "name": "Space", "origin": "Airtable"}),
+            ("recCL2", {"record_id": "recCL2", "name": "AI for Science"}),
         ],
         "programs": [
-            ("recP1", {"Record ID": "recP1", "Name": "Space Science", "Cluster Record ID": ["recCL1"], "Program Cluster": ["recCL1"]}),
+            ("recP1", {"record_id": "recP1", "name": "Space Science", "cluster_record_id": ["recCL1"], "program_cluster": ["recCL1"]}),
             # The link disagrees with the ids: a cluster_mismatch log row.
-            ("recP2", {"Record ID": "recP2", "Name": "AI for Math", "Cluster Record ID": ["recCL2", "recCL1"], "Program Cluster": ["recCL2"]}),
+            ("recP2", {"record_id": "recP2", "name": "AI for Math", "cluster_record_id": ["recCL2", "recCL1"], "program_cluster": ["recCL2"]}),
         ],
         "users": [
-            ("recU1", {"Record ID": "recU1", "Name": "Ada Lovelace", "Work Email": "ada@renphil.org", "Alias Email": "ada.l@renphil.org", "Bio": "Hi"}),
-            ("recU2", {"Record ID": "recU2", "Name": "Bob", "Work Email": "bob@renphil.org", "Department": "Studio Team"}),
+            ("recU1", {"record_id": "recU1", "name": "Ada Lovelace", "work_email": "ada@renphil.org", "alias_email": "ada.l@renphil.org", "bio": "Hi"}),
+            ("recU2", {"record_id": "recU2", "name": "Bob", "work_email": "bob@renphil.org", "department": "Studio Team"}),
         ],
         "program_roles": [
-            ("recR1", {"Employee Record ID": ["recU1"], "Original Program Record ID": ["recP1"], "Designation": "Member"}),
-            ("recR2", {"Employee Record ID": ["recU2"], "Original Program Record ID": ["recP2"], "Designation": "Program Lead"}),
+            ("recR1", {"employee_record_id": ["recU1"], "original_program_record_id": ["recP1"], "designation": "Member"}),
+            ("recR2", {"employee_record_id": ["recU2"], "original_program_record_id": ["recP2"], "designation": "Program Lead"}),
         ],
     }
 
@@ -263,10 +268,35 @@ class TestSettings(unittest.TestCase):
                 if f.name != "is_fellow":
                     self.assertIn(f.name, MIDDLEWARE_FIELDS[spec.entity], (spec.entity, f.name))
 
+    def test_fields_are_keys_and_every_key_has_a_label(self) -> None:
+        # Keys, never Airtable field names (owner, 2026-12-17): lower-case
+        # snake_case, and none is a label (an Airtable name).
+        labels = set(MIDDLEWARE_FIELD_LABELS.values())
+        for entity, documented in MIDDLEWARE_DOCUMENTED_FIELDS.items():
+            for key in documented:
+                self.assertRegex(key, r"^[a-z][a-z0-9_]*$", (entity, key))
+                self.assertNotIn(key, labels, (entity, key))
+                self.assertIn(key, MIDDLEWARE_FIELD_LABELS, (entity, key))
+        # Exactly the four keys that differ from the Hub's own names.
+        differ = {
+            (entity, logical, key)
+            for entity, fields in MIDDLEWARE_FIELDS.items()
+            for logical, key in fields.items()
+            if logical != key
+        }
+        self.assertEqual(differ, {
+            ("programs", "cluster_record_ids", "cluster_record_id"),
+            ("programs", "cluster_links", "program_cluster"),
+            ("users", "birthday_shoutout_opt_out", "birthday_shout_out_opt_out"),
+            ("program_roles", "program_record_id", "original_program_record_id"),
+        })
+        self.assertEqual(airtable_reader.middleware_field_label("work_email"), "Work Email")
+        self.assertEqual(airtable_reader.middleware_field_label("unknown_key"), "unknown_key")
+
     def test_cluster_links_is_optional_only_in_middleware_mode(self) -> None:
         programs = mw_config().table("programs")
         self.assertNotIn("cluster_links", programs.required)
-        self.assertEqual(programs.optional["cluster_links"], "Program Cluster")
+        self.assertEqual(programs.optional["cluster_links"], "program_cluster")
         direct = build_config(SimpleNamespace(**SETTINGS)).table("programs")
         self.assertIn("cluster_links", direct.required)
 
@@ -284,7 +314,7 @@ class ClientCase(unittest.TestCase):
         self.sleeps: list[float] = []
         return mw.MiddlewareClient(MW_URL, MW_KEY, session=session_with(self.adapter), sleep=self.sleeps.append)
 
-    def fails(self, *replies, fields=("Name", "Work Email")) -> str:
+    def fails(self, *replies, fields=("name", "work_email")) -> str:
         client = self.client(*replies)
         with self.assertLogs("app.services.airtable_sync.middleware_source", "WARNING") as logs:
             with self.assertRaises(AirtableReadError) as ctx:
@@ -298,19 +328,19 @@ class ClientCase(unittest.TestCase):
 
 class TestHttpClient(ClientCase):
     def test_200_returns_the_records(self) -> None:
-        client = self.client(Reply(200, records(("recU1", {"Name": "Ada"}), ("recU2", {}))))
-        got = client.get_records("/users", ["Name", "Work Email"], "Users")
-        self.assertEqual(got, [{"id": "recU1", "fields": {"Name": "Ada"}}, {"id": "recU2", "fields": {}}])
+        client = self.client(Reply(200, records(("recU1", {"name": "Ada"}), ("recU2", {}))))
+        got = client.get_records("/users", ["name", "work_email"], "Users")
+        self.assertEqual(got, [{"id": "recU1", "fields": {"name": "Ada"}}, {"id": "recU2", "fields": {}}])
         request, kwargs = self.adapter.sent[0]
         self.assertEqual(request.method, "GET")
-        self.assertEqual(request.url, "https://mw.example.test/users?fields=Name&fields=Work+Email")
+        self.assertEqual(request.url, "https://mw.example.test/users?fields=name&fields=work_email")
         self.assertEqual(request.headers["X-API-Key"], MW_KEY)
         self.assertEqual(kwargs["timeout"], (10, 120))
         self.assertEqual(self.sleeps, [])
 
     def test_429_then_200_waits_30_seconds(self) -> None:
         client = self.client(Reply(429), Reply(200, records(("recU1", {}))))
-        self.assertEqual(len(client.get_records("/users", ["Name"], "Users")), 1)
+        self.assertEqual(len(client.get_records("/users", ["name"], "Users")), 1)
         self.assertEqual(self.sleeps, [30])
         self.assertEqual(len(self.adapter.sent), 2)
 
@@ -323,7 +353,7 @@ class TestHttpClient(ClientCase):
     def test_502_503_504_then_200(self) -> None:
         for status in (502, 503, 504):
             client = self.client(Reply(status), Reply(200, records(("recU1", {}))))
-            self.assertEqual(len(client.get_records("/users", ["Name"], "Users")), 1, status)
+            self.assertEqual(len(client.get_records("/users", ["name"], "Users")), 1, status)
             self.assertEqual(self.sleeps, [5], status)
 
     def test_5xx_four_times_fails_with_backoff(self) -> None:
@@ -335,7 +365,7 @@ class TestHttpClient(ClientCase):
 
     def test_connection_error_then_200(self) -> None:
         client = self.client(requests.exceptions.ConnectionError("refused"), Reply(200, records(("recU1", {}))))
-        self.assertEqual(len(client.get_records("/users", ["Name"], "Users")), 1)
+        self.assertEqual(len(client.get_records("/users", ["name"], "Users")), 1)
         self.assertEqual(self.sleeps, [5])
 
     def test_connection_error_four_times_fails_and_never_logs_the_key(self) -> None:
@@ -346,7 +376,7 @@ class TestHttpClient(ClientCase):
 
     def test_connect_timeout_is_retried(self) -> None:
         client = self.client(requests.exceptions.ConnectTimeout("slow"), Reply(200, records(("recU1", {}))))
-        client.get_records("/users", ["Name"], "Users")
+        client.get_records("/users", ["name"], "Users")
         self.assertEqual(self.sleeps, [5])
 
     def test_read_timeout_fails_at_once(self) -> None:
@@ -359,25 +389,25 @@ class TestHttpClient(ClientCase):
         self.assertEqual((self.sleeps, len(self.adapter.sent)), ([], 1))
 
     def test_403_fields_not_allowed_names_the_asked_fields(self) -> None:
-        body = {"detail": {"error": "FIELDS_NOT_ALLOWED", "fields": ["Work Email", "Budget", MW_KEY]}}
+        body = {"detail": {"error": "FIELDS_NOT_ALLOWED", "fields": ["work_email", "Budget", MW_KEY]}}
         message = self.fails(Reply(403, body))
         self.assertEqual(
             message,
             "Middleware field(s) not allowed: 'Work Email' in Users (/users answered 403). The field may have been "
-            "renamed in Airtable or removed from the middleware's list.",
+            "deleted in Airtable or removed from the middleware's list.",
         )
         self.assertNotIn("Budget", message)  # only names the Hub asked for reach the message
 
     def test_403_fields_not_allowed_carries_the_refused_fields(self) -> None:
-        body = {"detail": {"error": "FIELDS_NOT_ALLOWED", "fields": ["Work Email", "Budget"]}}
+        body = {"detail": {"error": "FIELDS_NOT_ALLOWED", "fields": ["work_email", "Budget"]}}
         client = self.client(Reply(403, body))
         with self.assertRaises(FieldsNotAllowedError) as ctx:
-            client.get_records("/users", ["Name", "Work Email"], "Users")
-        self.assertEqual(ctx.exception.fields, ["Work Email"])
+            client.get_records("/users", ["name", "work_email"], "Users")
+        self.assertEqual(ctx.exception.fields, ["work_email"])
         # Any other 403 is a plain read error: nothing to retry without.
         client = self.client(Reply(403, {"detail": {"records": ["recX"]}}))
         with self.assertRaises(AirtableReadError) as ctx:
-            client.get_records("/users", ["Name"], "Users")
+            client.get_records("/users", ["name"], "Users")
         self.assertNotIsInstance(ctx.exception, FieldsNotAllowedError)
 
     def test_other_403_is_generic(self) -> None:
@@ -408,7 +438,7 @@ class TestHttpClient(ClientCase):
             )
             # requests' own redirect logic ran and sent nothing on: the key
             # never left for the other host.
-            self.assertEqual([r.url for r, _ in self.adapter.sent], ["https://mw.example.test/users?fields=Name&fields=Work+Email"])
+            self.assertEqual([r.url for r, _ in self.adapter.sent], ["https://mw.example.test/users?fields=name&fields=work_email"])
 
     def test_malformed_200_bodies(self) -> None:
         cases = {
@@ -425,7 +455,7 @@ class TestHttpClient(ClientCase):
         for raw, expected in cases.items():
             client = self.client(Reply(200, raw=raw))
             with self.assertRaises(AirtableReadError, msg=raw) as ctx:
-                client.get_records("/users", ["Name"], "Users")
+                client.get_records("/users", ["name"], "Users")
             self.assertEqual(str(ctx.exception), expected, raw)
 
 
@@ -455,10 +485,10 @@ class TestMiddlewareSource(unittest.TestCase):
         self.assertEqual(list(asked), ["/clusters", "/programs", "/users", "/program-roles"])
         for entity, path in airtable_reader.MIDDLEWARE_PATHS.items():
             self.assertEqual(sorted(asked[path]), sorted(MIDDLEWARE_FIELDS[entity].values()), entity)
-        # Never a field outside the Hub's list (e.g. "Origin", "Program", the Program Roles "Record ID").
-        self.assertNotIn("Origin", asked["/clusters"])
-        self.assertNotIn("Program", asked["/program-roles"])
-        self.assertNotIn("Record ID", asked["/program-roles"])
+        # Never a field outside the Hub's list (e.g. "origin", "program", the Program Roles "record_id").
+        self.assertNotIn("origin", asked["/clusters"])
+        self.assertNotIn("program", asked["/program-roles"])
+        self.assertNotIn("record_id", asked["/program-roles"])
 
     def test_field_names_is_the_documented_list(self) -> None:
         source = mw.MiddlewareSource(mw_config())
@@ -482,7 +512,7 @@ class TestMiddlewareSource(unittest.TestCase):
         self.assertNotIn("is_fellow", ada.fields)  # derived from Employment Type, never asked
 
     # A field the middleware refuses (403 FIELDS_NOT_ALLOWED), e.g. one
-    # renamed in Airtable: optional ones are left out and the table read again.
+    # no longer mapped by the middleware: optional ones are left out and the table read again.
 
     def refusing(self, *replies):
         script = mw_script()
@@ -503,12 +533,12 @@ class TestMiddlewareSource(unittest.TestCase):
         return Reply(403, {"detail": {"error": "FIELDS_NOT_ALLOWED", "fields": list(fields)}})
 
     def test_refused_optional_fields_are_left_out_and_reported(self) -> None:
-        source, config = self.refusing(self.refusal("Bio", "DOB"))
+        source, config = self.refusing(self.refusal("bio", "dob"))
         with self.assertLogs("app.services.airtable_sync.middleware_source", "WARNING"):
             snap = read_snapshot(source, config)
         first, second = self.asked("/users")
-        self.assertIn("Bio", first)
-        self.assertEqual(sorted(second), sorted(set(first) - {"Bio", "DOB"}))
+        self.assertIn("bio", first)
+        self.assertEqual(sorted(second), sorted(set(first) - {"bio", "dob"}))
         self.assertEqual(len(snap.users), 2)
         self.assertNotIn("bio", snap.users[0].fields)  # the HR merge sees MISSING, never "blanked"
         self.assertNotIn("dob", snap.users[0].fields)
@@ -520,7 +550,7 @@ class TestMiddlewareSource(unittest.TestCase):
         self.assertEqual(len(self.asked("/program-roles")), 1)  # the run went on
 
     def test_a_refused_required_field_fails_without_a_second_read(self) -> None:
-        for refused in (("Work Email",), ("Bio", "Work Email")):
+        for refused in (("work_email",), ("bio", "work_email")):
             source, config = self.refusing(self.refusal(*refused))
             with self.assertLogs("app.services.airtable_sync.middleware_source", "WARNING"):
                 with self.assertRaises(FieldsNotAllowedError) as ctx:
@@ -531,7 +561,7 @@ class TestMiddlewareSource(unittest.TestCase):
             self.assertEqual(self.asked("/program-roles"), [], refused)
 
     def test_a_second_refusal_fails(self) -> None:
-        source, config = self.refusing(self.refusal("Bio"), self.refusal("DOB"))
+        source, config = self.refusing(self.refusal("bio"), self.refusal("dob"))
         with self.assertLogs("app.services.airtable_sync.middleware_source", "WARNING"):
             with self.assertRaises(FieldsNotAllowedError):
                 read_snapshot(source, config)
@@ -539,8 +569,8 @@ class TestMiddlewareSource(unittest.TestCase):
 
     def test_a_single_id_as_text_reads_the_same(self) -> None:
         tables = mw_tables()
-        tables["program_roles"][0] = ("recR1", {"Employee Record ID": "recU1", "Original Program Record ID": "recP1", "Designation": "Member"})
-        tables["programs"][0][1]["Cluster Record ID"] = "recCL1"
+        tables["program_roles"][0] = ("recR1", {"employee_record_id": "recU1", "original_program_record_id": "recP1", "designation": "Member"})
+        tables["programs"][0][1]["cluster_record_id"] = "recCL1"
         snap = self.read(tables)
         self.assertEqual(snap.program_roles[0].fields["employee_record_id"], "recU1")
         self.assertEqual(snap.programs[0].fields["cluster_record_ids"], ["recCL1"])
@@ -555,48 +585,69 @@ class TestGuards(unittest.TestCase):
     def test_required_field_empty_in_every_record_fails(self) -> None:
         tables = mw_tables()
         for _, fields in tables["users"]:
-            fields.pop("Work Email")
-        tables["users"][0][1]["Alias Email"] = None  # null and blank count as empty too
-        tables["users"][1][1]["Alias Email"] = "  "
+            fields.pop("work_email")
+        tables["users"][0][1]["name"] = None  # null and blank count as empty too
+        tables["users"][1][1]["name"] = "  "
         with self.assertRaises(AirtableReadError) as ctx:
             read_snapshot(entity_source(tables), mw_config())
         self.assertEqual(
             str(ctx.exception),
-            "'Work Email' came back empty in all 2 Users records. Was it renamed in Airtable? "
-            "'Alias Email' came back empty in all 2 Users records. Was it renamed in Airtable?",
+            "'Name' came back empty in all 2 Users records. " + GONE + " "
+            "'Work Email' came back empty in all 2 Users records. " + GONE,
         )
+
+    def test_alias_email_empty_everywhere_is_not_read_not_a_failure(self) -> None:
+        # Owner, 2026-12-17 (F2): most people have no alias, so nobody having
+        # one is real. The run goes on; the HR merge skips the field, so no
+        # Hub alias is cleared.
+        tables = mw_tables()
+        tables["users"][0][1]["alias_email"] = None
+        tables["users"][1][1]["alias_email"] = "  "
+        snap = read_snapshot(entity_source(tables), mw_config())
+        self.assertNotIn("alias_email", snap.users[0].fields)
+        self.assertIn("'Alias Email' in Users (empty in every record)", snap.optional_fields_missing)
+        from app.services.airtable_sync import hr_fields
+
+        alias = next(f for f in hr_fields.HR_FIELDS if f.name == "alias_email")
+        self.assertIs(hr_fields.airtable_value(alias, snap.users[0].fields), hr_fields.MISSING)
+
+    def test_alias_email_is_optional_only_in_middleware_mode(self) -> None:
+        users = mw_config().table("users")
+        self.assertNotIn("alias_email", users.required)
+        self.assertEqual(users.optional["alias_email"], "alias_email")
+        self.assertIn("alias_email", build_config(SimpleNamespace(**SETTINGS)).table("users").required)
 
     def test_an_empty_list_counts_as_empty(self) -> None:
         tables = mw_tables()
         for _, fields in tables["program_roles"]:
-            fields["Employee Record ID"] = []
+            fields["employee_record_id"] = []
         with self.assertRaises(AirtableReadError) as ctx:
             read_snapshot(entity_source(tables), mw_config())
         self.assertEqual(
             str(ctx.exception),
-            "'Employee Record ID' came back empty in all 2 Program Roles records. Was it renamed in Airtable?",
+            "'Employee Record ID' came back empty in all 2 Program Roles records. " + GONE,
         )
 
     def test_a_field_the_middleware_does_not_list_fails_before_any_read(self) -> None:
         source = entity_source()
         listed = source.field_names
-        source.field_names = lambda entity: listed(entity) - ({"Work Email"} if entity == "users" else set())
+        source.field_names = lambda entity: listed(entity) - ({"work_email"} if entity == "users" else set())
         with self.assertRaises(AirtableReadError) as ctx:
             read_snapshot(source, mw_config())
         self.assertEqual(
-            str(ctx.exception), "MIDDLEWARE_FIELDS names field(s) the middleware does not list: 'Work Email' in Users."
+            str(ctx.exception), "MIDDLEWARE_FIELDS names key(s) the middleware does not list: 'work_email' in Users."
         )
         self.assertNotIn("records", [what for what, _ in source.calls])
 
     def test_required_field_held_by_one_record_is_fine(self) -> None:
         tables = mw_tables()
-        tables["users"][0][1].pop("Work Email")
+        tables["users"][0][1].pop("work_email")
         snap = read_snapshot(entity_source(tables), mw_config())
         self.assertIsNone(snap.users[0].fields["work_email"])
 
     def test_optional_field_empty_everywhere_is_not_read(self) -> None:
         tables = mw_tables()
-        tables["users"][0][1].pop("Bio")
+        tables["users"][0][1].pop("bio")
         snap = read_snapshot(entity_source(tables), mw_config())
         self.assertNotIn("bio", snap.users[0].fields)  # the HR merge sees MISSING, never "blanked"
         self.assertIn("department", snap.users[0].fields)  # held by Bob: read
@@ -610,7 +661,7 @@ class TestGuards(unittest.TestCase):
     def test_cluster_links_empty_everywhere_is_not_read(self) -> None:
         tables = mw_tables()
         for _, fields in tables["programs"]:
-            fields.pop("Program Cluster")
+            fields.pop("program_cluster")
         snap = read_snapshot(entity_source(tables), mw_config())
         self.assertNotIn("cluster_links", snap.programs[0].fields)
         self.assertIn("'Program Cluster' in Public incl. Finance Dashboard (empty in every record)", snap.optional_fields_missing)
@@ -733,12 +784,12 @@ class TestRuns(MiddlewareRunCase):
     def test_required_field_guard_fails_before_any_write(self) -> None:
         tables = mw_tables()
         for _, fields in tables["program_roles"]:
-            fields.pop("Designation")
+            fields.pop("designation")
         self.source = entity_source(tables)
         before = self.hub_counts()
         run = self.run_once()
         self.assertEqual(run.status, "failed")
-        self.assertEqual(run.error, "'Designation' came back empty in all 2 Program Roles records. Was it renamed in Airtable?")
+        self.assertEqual(run.error, "'Designation' came back empty in all 2 Program Roles records. " + GONE)
         self.assertEqual(run.summary["steps"], {})
         self.assertEqual(self.hub_counts(), before)
 
@@ -751,7 +802,7 @@ class TestRuns(MiddlewareRunCase):
     def test_mismatch_log_is_skipped_when_the_link_is_not_read(self) -> None:
         tables = mw_tables()
         for _, fields in tables["programs"]:
-            fields.pop("Program Cluster")
+            fields.pop("program_cluster")
         self.source = entity_source(tables)
         run = self.run_once(steps=("clusters", "programs"))
         self.assertEqual(run.status, "succeeded", run.error)
@@ -761,10 +812,10 @@ class TestRuns(MiddlewareRunCase):
     def test_a_row_with_several_record_ids_is_skipped_and_logged(self) -> None:
         tables = mw_tables()
         tables["program_roles"].append(
-            ("recR3", {"Employee Record ID": ["recU1", "recU2"], "Original Program Record ID": ["recP1"], "Designation": "Member"})
+            ("recR3", {"employee_record_id": ["recU1", "recU2"], "original_program_record_id": ["recP1"], "designation": "Member"})
         )
         tables["program_roles"].append(
-            ("recR4", {"Employee Record ID": ["recU2"], "Original Program Record ID": ["recP1", "recP2"], "Designation": "Member"})
+            ("recR4", {"employee_record_id": ["recU2"], "original_program_record_id": ["recP1", "recP2"], "designation": "Member"})
         )
         self.source = entity_source(tables)
         run = self.run_once(preview=True)
