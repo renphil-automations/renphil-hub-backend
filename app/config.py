@@ -87,17 +87,24 @@ class Settings(BaseSettings):
     # receives the matching public JWKS document.
     #
     # Invalid MCP OAuth configuration (a missing or non-HTTPS issuer outside
-    # loopback, an unparsable client registry, a mapped client without valid
-    # redirect URIs, an unsafe TRUSTED_PROXY_CIDRS, or any invalid hardening
-    # setting below) never stops Hub from starting: start-up logs one ERROR
-    # naming the settings and MCP OAuth fails closed (every MCP OAuth endpoint
-    # answers 503, external MCP clients are refused). See
+    # loopback, an unparsable client registry, a client listed in
+    # MCP_OAUTH_CLIENT_PROVIDERS_JSON that is missing from
+    # MCP_OAUTH_CLIENTS_JSON or has no valid redirect URIs, an unsafe
+    # TRUSTED_PROXY_CIDRS, or any invalid hardening setting below) never stops
+    # Hub from starting: start-up logs one ERROR naming the settings and MCP
+    # OAuth fails closed for every provider, not only the misconfigured one
+    # (every MCP OAuth endpoint answers 503, external MCP clients are
+    # refused). Add a provider's MCP_OAUTH_CLIENTS_JSON entry and its
+    # MCP_OAUTH_CLIENT_PROVIDERS_JSON mapping in the same deploy. See
     # mcp_oauth_hardening.configuration_errors.
     MCP_OAUTH_ENABLED: bool = False
     MCP_OAUTH_ISSUER: str | None = None
     MCP_OAUTH_AUDIENCE: str = "renphil-data-mcp"
     # Exact clients and exact callbacks only; wildcard redirects are rejected.
     MCP_OAUTH_CLIENTS_JSON: str = "{}"
+    # {"<client_id>": "claude" | "chatgpt" | "gemini"}: each key is the exact
+    # client_id used as a key in MCP_OAUTH_CLIENTS_JSON; one client per
+    # provider; the Hub Agent client may not be mapped.
     MCP_OAUTH_CLIENT_PROVIDERS_JSON: str = "{}"
     # Authorization code lifetime, 30..600 s (out of range refuses to start).
     MCP_OAUTH_CODE_TTL_SECONDS: int = Field(default=120, ge=30, le=600)
