@@ -2,7 +2,9 @@
 (AI Docs/plan_airtable_middleware_2026-12-10.md §3.2, §3.3; the middleware's
 API reference of 2026-12-07).
 
-One `GET /<path>?fields=...` per table, with the `X-API-Key` header. Nothing
+One `GET /<path>?fields=...` per table, with the `X-API-Key` header; fields
+are named by the middleware's KEYS (`work_email`), never by Airtable field
+names, and messages show each key's label. Nothing
 here writes: no POST, PATCH or DELETE is ever sent.
 
 Every failure is an `AirtableReadError` with a short message naming the path
@@ -48,6 +50,7 @@ from app.services.airtable_sync.airtable_reader import (
     AirtableReadError,
     FieldsNotAllowedError,
     SyncConfig,
+    middleware_field_label,
 )
 
 logger = logging.getLogger(__name__)
@@ -181,10 +184,10 @@ class MiddlewareClient:
         if status == 403:
             fields = self._fields_not_allowed(response, asked)
             if fields:
-                names = ", ".join(repr(f) for f in fields)
+                names = ", ".join(repr(middleware_field_label(f)) for f in fields)
                 return (
                     f"Middleware field(s) not allowed: {names} in {label} ({path} answered 403). "
-                    "The field may have been renamed in Airtable or removed from the middleware's list."
+                    "The field may have been deleted in Airtable or removed from the middleware's list."
                 )
             return f"The middleware answered HTTP 403 while reading {path}."
         if status == 404:

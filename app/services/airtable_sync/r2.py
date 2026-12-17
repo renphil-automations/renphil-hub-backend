@@ -22,6 +22,7 @@ import mimetypes
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
@@ -29,6 +30,14 @@ logger = logging.getLogger(__name__)
 
 # (connect, read) seconds for the download from Airtable.
 _FETCH_TIMEOUT = (10, 60)
+# The attachment URL comes from the sync's source (Airtable, or the
+# middleware's answer), and what is downloaded is published on R2. So only
+# Airtable's attachment host is fetched, over https, and no more than
+# _FETCH_MAX_BYTES. A redirect is followed only to that same host.
+_FETCH_HOST = "airtableusercontent.com"
+_FETCH_MAX_BYTES = 25 * 1024 * 1024
+_FETCH_MAX_REDIRECTS = 3
+_FETCH_CHUNK = 64 * 1024
 _SETTINGS = ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET", "R2_ENDPOINT_URL", "R2_KEY_PREFIX", "R2_PUBLIC_BASE_URL")
 
 
@@ -137,17 +146,58 @@ def _describe(exc: Exception) -> str:
     return f"{type(exc).__name__}: {code}" if code else type(exc).__name__
 
 
-def fetch_attachment(url: str) -> tuple[bytes, str | None]:
-    """Download an Airtable attachment from its temporary URL."""
+def _check_attachment_url(url: str) -> None:
+    """Refuse anything but `https://<...>.airtableusercontent.com/...` on the
+    default port, with no user name or password. The URL is never put in the
+    message (it is a signed, temporary address)."""
     try:
-        resp = requests.get(url, timeout=_FETCH_TIMEOUT)
-        resp.raise_for_status()
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        port = parts.port
+        credentials = parts.username is not None or parts.password is not None
+    except ValueError:
+        raise HeadshotError("Attachment URL refused (not a valid address)") from None
+    if (
+        parts.scheme != "https"
+        or credentials
+        or port not in (None, 443)
+        or not (host == _FETCH_HOST or host.endswith("." + _FETCH_HOST))
+    ):
+        raise HeadshotError("Attachment URL refused (not an https Airtable attachment address)")
+
+
+def fetch_attachment(url: str) -> tuple[bytes, str | None]:
+    """Download an Airtable attachment from its temporary URL. Every address
+    fetched, a redirect's target included, must pass `_check_attachment_url`;
+    a body over _FETCH_MAX_BYTES is refused."""
+    try:
+        for _ in range(_FETCH_MAX_REDIRECTS + 1):
+            _check_attachment_url(url)
+            resp = requests.get(url, timeout=_FETCH_TIMEOUT, stream=True, allow_redirects=False)
+            try:
+                if resp.is_redirect or resp.is_permanent_redirect:
+                    url = urljoin(url, resp.headers.get("Location") or "")
+                    continue
+                resp.raise_for_status()
+                if resp.status_code != 200:
+                    raise HeadshotError(f"Airtable attachment download answered HTTP {resp.status_code}")
+                declared = resp.headers.get("Content-Length") or ""
+                if declared.isdigit() and int(declared) > _FETCH_MAX_BYTES:
+                    raise HeadshotError("Airtable attachment is too large")
+                body = bytearray()
+                for chunk in resp.iter_content(_FETCH_CHUNK):
+                    body.extend(chunk)
+                    if len(body) > _FETCH_MAX_BYTES:
+                        raise HeadshotError("Airtable attachment is too large")
+                return bytes(body), resp.headers.get("Content-Type")
+            finally:
+                resp.close()
+        raise HeadshotError("Airtable attachment download was redirected too many times")
     except requests.HTTPError as exc:
         status = exc.response.status_code if exc.response is not None else "?"
         raise HeadshotError(f"Airtable attachment download answered HTTP {status}") from None
     except requests.RequestException as exc:
         raise HeadshotError(f"Airtable attachment download failed ({type(exc).__name__})") from None
-    return resp.content, resp.headers.get("Content-Type")
 
 
 def content_type_for(filename: str | None, fetched: str | None) -> str | None:
