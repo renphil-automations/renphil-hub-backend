@@ -34,7 +34,10 @@ The rules it keeps:
 
 Usage (later phases):
     sink = MiddlewareSink(build_sink_config(get_settings()), profile="click")
-    sink.update("clusters", "rec...", {"Name": "New"}, expected={"Name": "Old"})
+    sink.update("clusters", "rec...", {"name": "New"}, expected={"name": "Old"})
+
+Fields are the middleware's KEYS everywhere here (MW41): values, `expected`,
+the query and the body. Messages show each key's label.
 """
 
 from __future__ import annotations
@@ -144,7 +147,11 @@ TEXT = "text"
 SELECT = "select"
 RECORD_IDS = "record_ids"
 
-RECORD_ID_FIELD = "Record ID"
+# The middleware's field KEYS (MW41): every one comes from airtable_reader,
+# where each key is defined once (MIDDLEWARE_FIELDS by logical name, plus
+# the two keys that have none). Messages show `middleware_field_label(key)`.
+RECORD_ID_FIELD = airtable_reader.MIDDLEWARE_RECORD_ID_KEY
+ORIGIN_FIELD = airtable_reader.MIDDLEWARE_ORIGIN_KEY
 MAX_BATCH = 10  # the middleware takes 1 to 10 records per request
 
 # R22: a program the view does not admit can't be read back or changed, so
@@ -155,7 +162,7 @@ PROGRAM_CREATE_ENABLED = False
 
 @dataclass(frozen=True)
 class EntitySpec:
-    """What the Hub may send to one table: field name -> kind, per operation."""
+    """What the Hub may send to one table: field key -> kind, per operation."""
 
     create: Mapping[str, str]
     update: Mapping[str, str]
@@ -170,9 +177,25 @@ class EntitySpec:
         return self.update.get(field_name) or self.create.get(field_name) or TEXT
 
 
-_SCOPE_CLUSTER = {"Name": TEXT, "Origin": SELECT}
-_SCOPE_PROGRAM = {"Name": TEXT, "Cluster Record ID": RECORD_IDS, "Origin": SELECT}
-_ROLE_FIELDS = ("Employee Record ID", "Original Program Record ID", "Designation")
+def _key(entity: str, logical: str) -> str:
+    """The middleware's key for one of the sync's logical names."""
+    return airtable_reader.MIDDLEWARE_FIELDS[entity][logical]
+
+
+def _without_origin(fields: Mapping[str, str]) -> dict[str, str]:
+    """A scope table's UPDATE fields: Origin is set once, by the create."""
+    return {name: kind for name, kind in fields.items() if name != ORIGIN_FIELD}
+
+
+_SCOPE_CLUSTER = {_key("clusters", "name"): TEXT, ORIGIN_FIELD: SELECT}
+_SCOPE_PROGRAM = {
+    _key("programs", "name"): TEXT,
+    _key("programs", "cluster_record_ids"): RECORD_IDS,
+    ORIGIN_FIELD: SELECT,
+}
+_ROLE_FIELDS = tuple(_key("program_roles", n) for n in ("employee_record_id", "program_record_id", "designation"))
+# Program Roles' Designation: the one field the sink shapes by `designation_cell`.
+DESIGNATION_FIELD = _key("program_roles", "designation")
 
 ENTITIES: Mapping[str, EntitySpec] = MappingProxyType(
     {
@@ -180,27 +203,25 @@ ENTITIES: Mapping[str, EntitySpec] = MappingProxyType(
         # never calls it (MW4).
         "clusters": EntitySpec(
             create=MappingProxyType(dict(_SCOPE_CLUSTER)),
-            update=MappingProxyType(dict(_SCOPE_CLUSTER)),
-            create_required=("Name",),
+            update=MappingProxyType(_without_origin(_SCOPE_CLUSTER)),
+            create_required=(_key("clusters", "name"),),
         ),
         "programs": EntitySpec(
             create=MappingProxyType(dict(_SCOPE_PROGRAM)),
-            update=MappingProxyType(dict(_SCOPE_PROGRAM)),
-            create_required=("Name",),
+            update=MappingProxyType(_without_origin(_SCOPE_PROGRAM)),
+            create_required=(_key("programs", "name"),),
         ),
-        # MW3: First Name and Last Name. NEVER "Name" (a formula).
+        # MW3: First Name and Last Name. NEVER the Name key (a formula).
         "users": EntitySpec(
             create=MappingProxyType(
-                {"First Name": TEXT, "Last Name": TEXT, "Work Email": TEXT, "Alias Email": TEXT}
+                {_key("users", n): TEXT for n in ("first_name", "last_name", "work_email", "alias_email")}
             ),
             update=MappingProxyType({}),
-            create_required=("Work Email", "First Name", "Last Name"),
+            create_required=tuple(_key("users", n) for n in ("work_email", "first_name", "last_name")),
         ),
         "program_roles": EntitySpec(
-            create=MappingProxyType(
-                {"Employee Record ID": RECORD_IDS, "Original Program Record ID": RECORD_IDS, "Designation": SELECT}
-            ),
-            update=MappingProxyType({"Designation": SELECT}),  # MW15
+            create=MappingProxyType(dict(zip(_ROLE_FIELDS, (RECORD_IDS, RECORD_IDS, SELECT)))),
+            update=MappingProxyType({DESIGNATION_FIELD: SELECT}),  # MW15
             deletable=True,
             create_required=_ROLE_FIELDS,
             delete_expected=_ROLE_FIELDS,
@@ -350,8 +371,17 @@ def build_sink_config(settings: Any) -> SinkConfig:
 # ---------------------------------------------------------
 
 
+def _label(key: str) -> str:
+    """A field's readable label, for messages (never a raw key)."""
+    return airtable_reader.middleware_field_label(key)
+
+
 def _invalid(field_name: str, why: str) -> AirtableSyncError:
-    return AirtableSyncError(INVALID_VALUE, f"The value for the Airtable field {field_name!r} {why}.", field=field_name)
+    """`field_name` is the key: the message shows its label, `details`
+    keep the key."""
+    return AirtableSyncError(
+        INVALID_VALUE, f"The value for the Airtable field {_label(field_name)!r} {why}.", field=field_name
+    )
 
 
 def shape_cell(kind: str, value: Any, field_name: str = "") -> Any:
@@ -379,13 +409,13 @@ def shape_cell(kind: str, value: Any, field_name: str = "") -> Any:
 
 
 def designation_cell(name: Any) -> Any:
-    """THE cell of Program Roles "Designation": the option's NAME (trimmed;
+    """THE cell of Program Roles' Designation: the option's NAME (trimmed;
     empty = null). To send a choice id instead one day, change only this."""
-    return shape_cell(SELECT, name, "Designation")
+    return shape_cell(SELECT, name, DESIGNATION_FIELD)
 
 
 def _cell(entity: str, field_name: str, kind: str, value: Any) -> Any:
-    if entity == "program_roles" and field_name == "Designation":
+    if entity == "program_roles" and field_name == DESIGNATION_FIELD:
         return designation_cell(value)
     return shape_cell(kind, value, field_name)
 
@@ -443,14 +473,30 @@ class MiddlewareSink:
     def read_table(self, entity: str, fields: Iterable[str]) -> list[dict]:
         """Every record of the table, as `{"id", "fields"}`, with only the
         named fields, whatever the middleware answered with (one GET;
-        Airtable leaves empty cells out)."""
+        Airtable leaves empty cells out).
+
+        A read that asks for Record ID and gets it for NO row is a failure:
+        the key is not served (or is answered under another name), and the
+        Record ID safety rule would otherwise pass every row unchecked."""
         names = self._read_fields(entity, fields)
         response = self._send("GET", entity, params=[("fields", n) for n in names], names=names)
         wanted = set(names)
-        return [
+        records = [
             {"id": record["id"], "fields": {k: v for k, v in record["fields"].items() if k in wanted}}
             for record in self._records(response, entity, "reading")
         ]
+        if (
+            RECORD_ID_FIELD in wanted
+            and records
+            and all(normalize.text(r["fields"].get(RECORD_ID_FIELD)) is None for r in records)
+        ):
+            raise AirtableSyncError(
+                MIDDLEWARE_FAILED,
+                f"The middleware did not answer the {_label(RECORD_ID_FIELD)} of any row in the Airtable "
+                f"{_LABELS[entity]} table.",
+                target=entity, fields=[RECORD_ID_FIELD],
+            )
+        return records
 
     def find(self, entity: str, fields: Iterable[str], match: Callable[[dict], bool]) -> list[dict]:
         """The records `match(record)` accepts: none, one or several (the
@@ -471,7 +517,7 @@ class MiddlewareSink:
     # -- writing -------------------------------------------------------
 
     def create(self, entity: str, values: Mapping[str, Any]) -> WriteResult:
-        """Create one row. `values`: by Airtable field name. The row's new id
+        """Create one row. `values`: by field key. The row's new id
         is `row_id` (None when simulated). The duplicate check is the
         caller's (`find`)."""
         return self.create_many(entity, [values])[0]
@@ -578,7 +624,7 @@ class MiddlewareSink:
         if not isinstance(entity, str) or entity not in ENTITIES:
             raise ValueError(f"unknown entity {entity!r}")
         if isinstance(fields, str):
-            raise ValueError("fields must be a list of field names")
+            raise ValueError("fields must be a list of field keys")
         names = list(dict.fromkeys(fields))
         if not names:
             # No `?fields=` would return every field (Users holds personal data).
@@ -593,11 +639,11 @@ class MiddlewareSink:
         """`values` shaped for sending; field_not_writable for a field the
         operation does not take."""
         if not isinstance(values, Mapping):
-            raise ValueError("values must map Airtable field names to values")
+            raise ValueError("values must map field keys to values")
         label = _LABELS[entity]
         refused = [name for name in values if name not in allowed]
         if refused:
-            names = ", ".join(repr(n) for n in refused)
+            names = ", ".join(repr(_label(n)) for n in refused)
             raise AirtableSyncError(
                 FIELD_NOT_WRITABLE,
                 f"The middleware does not let the Hub write {names} in the Airtable {label} table.",
@@ -674,7 +720,9 @@ class MiddlewareSink:
         """The record's fields as they are NOW (one GET of the expected
         fields, plus Record ID), or the reason nothing may be written."""
         names = list(expected)
-        if RECORD_ID_FIELD in airtable_reader.MIDDLEWARE_DOCUMENTED_FIELDS[entity] and RECORD_ID_FIELD not in names:
+        if RECORD_ID_FIELD not in names:
+            # ALWAYS asked for: a key missing from the middleware's list makes
+            # the read raise, never the check go quiet.
             names.append(RECORD_ID_FIELD)
         record = next((r for r in self.read_table(entity, names) if r["id"] == rid), None)
         if record is None:
@@ -725,7 +773,10 @@ class MiddlewareSink:
                 if (
                     not _is_record_id(rid)
                     or rid in ids
-                    or not self._echoes(spec, row, record.get("fields"), ids_only=len(rows) == 1)
+                    or not self._echoes(
+                        spec, row, record.get("fields"), ids_only=len(rows) == 1,
+                        known=airtable_reader.MIDDLEWARE_DOCUMENTED_FIELDS[entity],
+                    )
                 ):
                     clear = False
                     break
@@ -736,11 +787,23 @@ class MiddlewareSink:
         return ids
 
     @staticmethod
-    def _echoes(spec: EntitySpec, row: Mapping[str, Any], answered: Any, *, ids_only: bool = False) -> bool:
+    def _echoes(
+        spec: EntitySpec,
+        row: Mapping[str, Any],
+        answered: Any,
+        *,
+        ids_only: bool = False,
+        known: Iterable[str] | None = None,
+    ) -> bool:
         """Whether every field the answer repeats holds what was sent
-        (`ids_only`: only the record-id fields are compared)."""
+        (`ids_only`: only the record-id fields are compared). With `known`
+        (the table's keys): an answer that repeats NO field that was sent and
+        names one outside the list speaks other names than the Hub's, so
+        nothing could be compared: not an echo."""
         if not isinstance(answered, dict):
             return True  # nothing to compare
+        if known is not None and not any(name in answered for name in row) and any(k not in known for k in answered):
+            return False
         for name, sent in row.items():
             if name not in answered:
                 continue  # Airtable leaves an empty cell out
@@ -895,7 +958,7 @@ class MiddlewareSink:
             if detail.get("error") == "FIELDS_NOT_ALLOWED":
                 named = detail.get("fields")
                 refused = [n for n in names if n in named] if isinstance(named, list) else []
-                listed = ", ".join(repr(n) for n in refused)
+                listed = ", ".join(repr(_label(n)) for n in refused)
                 if method == "GET":
                     # The Hub's own constant is wrong: not about one item.
                     return AirtableSyncError(

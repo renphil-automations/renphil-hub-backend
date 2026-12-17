@@ -289,7 +289,7 @@ class ClickTests(ScopeFixture):
         out = self.answer_ok(item.id)
         self.assertEqual(out["outcome"]["airtable"]["write"], "simulated")
         # The writer's read, then the sink's own read before the (simulated) write.
-        self.assertEqual(self.sink.calls, [("GET", "programs", ("Name", "Record ID"))] * 2)
+        self.assertEqual(self.sink.calls, [("GET", "programs", ("name", "record_id"))] * 2)
         self.assertEqual(self.air(T_PROGRAMS, P_SCI)["Name"], "Space Science")
         entry = self.rec("program", P_SCI).hub_sent["name"]
         self.assertEqual((entry["value"], entry["airtable_before"], entry["simulated"]), ("Space Sciences", "Space Science", True))
@@ -319,7 +319,7 @@ class ClickTests(ScopeFixture):
         out = self.answer_ok(item.id)
         self.assertEqual(out["outcome"]["airtable"]["write"], "written")
         self.assertEqual(
-            self.updates(), [("PATCH", "programs", P_SCI, {"Name": "Space Sciences"})]
+            self.updates(), [("PATCH", "programs", P_SCI, {"name": "Space Sciences"})]
         )
         self.assertEqual(self.air(T_PROGRAMS, P_SCI)["Name"], "Space Sciences")
         # Rule 1: the base did not move.
@@ -537,8 +537,8 @@ class AliasTests(ScopeFixture):
         self.assertEqual(
             self.updates(),
             [
-                ("PATCH", "clusters", C_AI, {"Name": "AI4Science"}),
-                ("PATCH", "programs", P_ALIAS, {"Name": "AI4Science"}),
+                ("PATCH", "clusters", C_AI, {"name": "AI4Science"}),
+                ("PATCH", "programs", P_ALIAS, {"name": "AI4Science"}),
             ],
         )
         rows = out["outcome"]["airtable"]["rows"]
@@ -575,7 +575,7 @@ class AliasTests(ScopeFixture):
         self.assert_nothing_committed(item.id, ("cluster", C_AI), ("program", P_ALIAS))
         self.sink.calls.clear()
         out = self.answer_ok(item.id)
-        self.assertEqual(self.updates(), [("PATCH", "programs", P_ALIAS, {"Name": "AI4Science"})])
+        self.assertEqual(self.updates(), [("PATCH", "programs", P_ALIAS, {"name": "AI4Science"})])
         self.assertEqual([r["write"] for r in out["outcome"]["airtable"]["rows"]], ["already_equal", "written"])
         self.assertIsNone(self.rec("cluster", C_AI).hub_sent)
         self.assertEqual(self.air(T_PROGRAMS, P_ALIAS)["Name"], "AI4Science")
@@ -596,7 +596,7 @@ class AliasTests(ScopeFixture):
         self.assertEqual((alias_item.entity, alias_item.hub_id, alias_item.payload["alias_of"]), ("program", self.scope(C_AI).id, C_AI))
         self.sink.calls.clear()
         out = self.answer_ok(alias_item.id)
-        self.assertEqual(self.updates(), [("PATCH", "programs", P_ALIAS, {"Name": "AI4Science"})])
+        self.assertEqual(self.updates(), [("PATCH", "programs", P_ALIAS, {"name": "AI4Science"})])
         self.assertEqual([(r["airtable_record_id"], r["alias"]) for r in out["outcome"]["airtable"]["rows"]], [(P_ALIAS, True)])
         run = self.sync()
         self.assertEqual(run.summary["steps"]["programs"].get("aliases_remembered", 0), 0)  # found by name again

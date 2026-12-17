@@ -241,8 +241,8 @@ class SinkLocateTests(SinkWriterBase):
         row_ = self.writer().locate("clusters", REC1, ["name"])
         self.assertEqual((row_.entity, row_.row_id), ("clusters", REC1))
         self.assertEqual(row_.value("name"), "Space")
-        # The fields asked for, plus Record ID, by the middleware's names.
-        self.assertEqual(self.fake.calls, [("GET", "clusters", ("Name", "Record ID"))])
+        # The fields asked for, plus Record ID, by the middleware's keys.
+        self.assertEqual(self.fake.calls, [("GET", "clusters", ("name", "record_id"))])
 
     def test_a_bad_record_id_is_refused_before_any_call(self):
         writer = self.writer()
@@ -301,9 +301,9 @@ class SinkWriteTests(SinkWriterBase):
         row_ = writer.locate("clusters", REC1, ["name"])
         result = writer.update_located(row_, {"name": " Deep Space "})
         self.assertTrue(result.written)
-        self.assertEqual((result.row_id, dict(result.sent)), (REC1, {"Name": "Deep Space"}))
+        self.assertEqual((result.row_id, dict(result.sent)), (REC1, {"name": "Deep Space"}))
         self.assertEqual(self.rows(CL_TABLE)[0]["fields"]["Name"], "Deep Space")
-        self.assertEqual(self.fake.writes(), [("PATCH", "clusters", REC1, {"Name": "Deep Space"})])
+        self.assertEqual(self.fake.writes(), [("PATCH", "clusters", REC1, {"name": "Deep Space"})])
         # The writer's read, then the sink's read just before the write.
         self.assertEqual(len(self.fake.gets("clusters")), 2)
 
@@ -331,13 +331,13 @@ class SinkWriteTests(SinkWriterBase):
         row_ = writer.locate("programs", REC2, ["cluster_record_ids"])
         self.assertEqual(w.record_ids(row_.value("cluster_record_ids")), [REC1])
         result = writer.update_located(row_, {"cluster_record_ids": [REC1, REC4]})
-        self.assertEqual(self.fake.writes(), [("PATCH", "programs", REC2, {"Cluster Record ID": [REC1, REC4]})])
-        self.assertEqual(dict(result.sent), {"Cluster Record ID": [REC1, REC4]})
+        self.assertEqual(self.fake.writes(), [("PATCH", "programs", REC2, {"cluster_record_id": [REC1, REC4]})])
+        self.assertEqual(dict(result.sent), {"cluster_record_id": [REC1, REC4]})
         self.assertEqual(self.rows(PR_TABLE)[0]["fields"]["Cluster Record Id"], f"{REC1}, {REC4}")
         # An empty list empties the cell: never a word for "empty".
         row_ = writer.locate("programs", REC2, ["cluster_record_ids"])
         writer.update_located(row_, {"cluster_record_ids": []})
-        self.assertEqual(self.fake.writes()[-1], ("PATCH", "programs", REC2, {"Cluster Record ID": []}))
+        self.assertEqual(self.fake.writes()[-1], ("PATCH", "programs", REC2, {"cluster_record_id": []}))
         self.assertNotIn("Cluster Record Id", self.rows(PR_TABLE)[0]["fields"])
 
     def test_the_users_table_can_never_be_updated(self):
@@ -368,13 +368,13 @@ class SinkWriteTests(SinkWriterBase):
         writer = self.writer()
         role = writer.locate_pair(REC3, REC2)
         result = writer.update_located(role, {"designation": "Advisor"})
-        self.assertEqual(self.fake.writes(), [("PATCH", "program_roles", ROW1, {"Designation": "Advisor"})])
+        self.assertEqual(self.fake.writes(), [("PATCH", "program_roles", ROW1, {"designation": "Advisor"})])
         self.assertTrue(result.written)
 
     def test_a_cluster_is_created_with_its_name_and_origin_hub(self):
         result = self.writer().create_scope("clusters", " Bio ")
         self.assertTrue(result.written)
-        self.assertEqual(self.fake.writes(), [("POST", "clusters", [{"Name": "Bio", w.ORIGIN_FIELD: w.ORIGIN_HUB_VALUE}])])
+        self.assertEqual(self.fake.writes(), [("POST", "clusters", [{"name": "Bio", w.ORIGIN_FIELD: w.ORIGIN_HUB_VALUE}])])
         new = self.rows(CL_TABLE)[-1]
         self.assertEqual((new["id"], new["fields"]["Name"], new["fields"]["Origin"]), (result.row_id, "Bio", "Hub"))
         # One read for the duplicate check, before the create.
@@ -395,7 +395,7 @@ class SinkWriteTests(SinkWriterBase):
             result = self.writer().create_scope("programs", "New Program", [REC1, REC1])
         self.assertEqual(
             self.fake.writes(),
-            [("POST", "programs", [{"Name": "New Program", "Origin": "Hub", "Cluster Record ID": [REC1]}])],
+            [("POST", "programs", [{"name": "New Program", "origin": "Hub", "cluster_record_id": [REC1]}])],
         )
         self.assertEqual(self.rows(PR_TABLE)[-1]["fields"]["Cluster Record Id"], REC1)
         self.assertTrue(result.written)
@@ -406,7 +406,7 @@ class SinkWriteTests(SinkWriterBase):
         result = self.writer().create_program_role(REC3, REC4, "Advisor")
         self.assertEqual(
             self.fake.writes(),
-            [("POST", "program_roles", [{"Employee Record ID": [REC3], "Original Program Record ID": [REC4], "Designation": "Advisor"}])],
+            [("POST", "program_roles", [{"employee_record_id": [REC3], "original_program_record_id": [REC4], "designation": "Advisor"}])],
         )
         new = self.rows(RO_TABLE)[-1]
         self.assertEqual(new["id"], result.row_id)
@@ -449,11 +449,11 @@ class SinkSwitchTests(SinkWriterBase):
         for result in (update, create, role, delete):
             self.assertTrue(result.simulated)
             self.assertFalse(result.written)
-        self.assertEqual((update.row_id, dict(update.sent)), (REC1, {"Name": "New"}))
-        self.assertEqual(update.before["Name"], "Space")
+        self.assertEqual((update.row_id, dict(update.sent)), (REC1, {"name": "New"}))
+        self.assertEqual(update.before["name"], "Space")
         self.assertIsNone(create.row_id)
-        self.assertEqual(dict(create.sent), {"Name": "Other", "Origin": "Hub"})
-        self.assertEqual(delete.before["Designation"], "Member")
+        self.assertEqual(dict(create.sent), {"name": "Other", "origin": "Hub"})
+        self.assertEqual(delete.before["designation"], "Member")
         self.assertEqual(self.fake.writes(), [])
         self.assertTrue(self.fake.gets())
         # Still validated, still checked for duplicates and for a stale row.
@@ -473,7 +473,7 @@ class SinkSwitchTests(SinkWriterBase):
         scopes = writer.update_located(writer.locate("clusters", REC1, ["name"]), {"name": "X"})
         self.assertTrue(roles.written)
         self.assertTrue(scopes.simulated)
-        self.assertEqual(self.fake.writes(), [("PATCH", "program_roles", ROW1, {"Designation": "Advisor"})])
+        self.assertEqual(self.fake.writes(), [("PATCH", "program_roles", ROW1, {"designation": "Advisor"})])
         with self.assertRaises(ValueError):
             writer.is_live("nope")
 
@@ -493,7 +493,7 @@ class RecordIdRuleTests(SinkWriterBase):
             with self.subTest(entity=entity):
                 writer, result = self.created(entity)
                 self.assertEqual(writer.linkable_row_id(result), result.row_id)
-                self.assertEqual(self.fake.calls[-1], ("GET", entity, ("Record ID",)))
+                self.assertEqual(self.fake.calls[-1], ("GET", entity, ("record_id",)))
 
     def test_a_record_id_that_comes_back_as_a_list_links_too(self):
         self.fake.created_record_id = lambda new_id: [new_id]
@@ -571,7 +571,7 @@ class GeneralFailureTests(unittest.TestCase):
         self.assertFalse(w.is_general_failure(ValueError("x")))
 
     def test_origin_is_a_constant(self):
-        self.assertEqual((w.ORIGIN_FIELD, w.ORIGIN_HUB_VALUE), ("Origin", "Hub"))
+        self.assertEqual((w.ORIGIN_FIELD, w.ORIGIN_HUB_VALUE), ("origin", "Hub"))
         for entity in ("clusters", "programs"):
             self.assertIn(w.ORIGIN_FIELD, middleware_sink.ENTITIES[entity].create)
 

@@ -29,7 +29,7 @@ THE SHAPE (every key is always present unless marked optional):
         "outcome": "unknown" | "simulated",
         "at": "<ISO 8601 UTC time of the send>",
         "table": "clusters" | "programs" | "program_roles",   # the sink's entity
-        "sent": {<middleware field name>: <cell>},            # what was (or would have been) POSTed
+        "sent": {<middleware field key>: <cell>},             # what was (or would have been) POSTed
         "by": <the admin's email, or "sync run">,
         "item_id": <int or None>,
         "run_id": <int>,                    # optional: only when a run sent it

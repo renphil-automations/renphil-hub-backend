@@ -17,9 +17,12 @@ what the middleware answers:
     ID" column (in the real base that column is the row's own id); a row the
     fake created keeps the id it was created with. For Program Roles the
     row's own id (made a valid record id on first sight)
-  - field names: the middleware's (`airtable_reader.MIDDLEWARE_FIELDS`)
-  - record-id fields ("Cluster Record ID", "Employee Record ID", "Original
-    Program Record ID"): lists (`ids_as_lists`, the default) or the stored
+  - fields: the middleware's KEYS (`airtable_reader.MIDDLEWARE_FIELDS`). A key
+    with no logical name there (`origin`, Program Roles' `record_id`) is
+    stored in the tables under its label ("Origin", "Record ID"), the
+    Airtable name the test tables already use
+  - record-id fields (`cluster_record_id`, `employee_record_id`,
+    `original_program_record_id`): lists (`ids_as_lists`, the default) or the stored
     text, so both forms can be tested
 
 A write is stored back in the direct shape (a list of ids as "a, b" text; an
@@ -122,7 +125,8 @@ class FakeMiddleware:
         return self.tables[getattr(self.settings, _SPECS[entity].table_setting)]
 
     def _direct_name(self, entity: str, name: str) -> str:
-        """The direct source's name (the tables' own) of a middleware field."""
+        """The direct source's name (the tables' own) of a middleware key:
+        its setting, or for a key with no logical name its label."""
         spec = _SPECS[entity]
         logical = next((k for k, v in airtable_reader.MIDDLEWARE_FIELDS[entity].items() if v == name), None)
         if logical is not None:
@@ -132,7 +136,7 @@ class FakeMiddleware:
                         value = getattr(self.settings, setting, None) if setting else None
                         if value:
                             return value
-        return name
+        return airtable_reader.middleware_field_label(name)
 
     @staticmethod
     def _kind(entity: str, name: str) -> str:
@@ -246,7 +250,7 @@ class FakeMiddleware:
                 if entity != "program_roles":
                     row["fields"][self._direct_name(entity, _RECORD_ID)] = own or new_id
                 elif own:
-                    row["fields"][_RECORD_ID] = own
+                    row["fields"][self._direct_name(entity, _RECORD_ID)] = own
                 self._table(entity)["records"].append(row)
                 if self.hide_created:
                     self._hidden.add(new_id)

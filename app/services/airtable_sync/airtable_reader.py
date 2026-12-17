@@ -311,6 +311,13 @@ MIDDLEWARE_FIELDS: dict[str, dict[str, str]] = {
     },
 }
 
+# The two keys the 2-way write side uses that have no logical name above
+# (owner, 2026-12-17: kept out of MIDDLEWARE_FIELDS, which drives the 1-way
+# `?fields=` read). The sink's RECORD_ID_FIELD and the writer's ORIGIN_FIELD
+# are these.
+MIDDLEWARE_RECORD_ID_KEY = "record_id"  # each row's own id, read for the Record ID safety rule
+MIDDLEWARE_ORIGIN_KEY = "origin"  # Clusters and Programs: `Hub` on a row the Hub creates (MW5)
+
 # Every key each GET can return, per the middleware's key list: what
 # MiddlewareSource.field_names answers (there is no schema call). It only
 # catches a mistake in MIDDLEWARE_FIELDS, never a field deleted in Airtable

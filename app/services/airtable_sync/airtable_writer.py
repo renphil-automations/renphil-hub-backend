@@ -18,7 +18,7 @@ into the sink's calls, and keeps the rules that are about WHICH row:
     hands the sink what it read as `expected`, so the sink's own read before
     the write refuses the write when Airtable changed in between. A field
     that was not read can't be written.
-  - Field names come from `airtable_reader.MIDDLEWARE_FIELDS` and the sink's
+  - Field keys come from `airtable_reader.MIDDLEWARE_FIELDS` and the sink's
     constants; a field's kind from `middleware_sink.ENTITIES`. Nothing is
     converted by a live schema, and `typecast` does not exist here.
   - One switch per table (§5.2), plus the environment's switch in middleware
@@ -169,10 +169,9 @@ LABELS: Mapping[str, str] = MappingProxyType(
 # scope type -> entity
 SCOPE_ENTITIES: Mapping[str, str] = MappingProxyType({"cluster": "clusters", "program": "programs"})
 
-# "Origin" on a scope row the Hub creates (MW5): the option `Hub`, on Clusters
-# and Programs. The field's name is in no other public constant, so it is
-# defined here, once.
-ORIGIN_FIELD = "Origin"
+# Origin on a scope row the Hub creates (MW5): the option `Hub`, on Clusters
+# and Programs. The key is defined once, in airtable_reader (MW41).
+ORIGIN_FIELD = airtable_reader.MIDDLEWARE_ORIGIN_KEY
 ORIGIN_HUB_VALUE = "Hub"
 
 
@@ -183,8 +182,13 @@ def _sink_module():
     return middleware_sink
 
 
+def _field_label(key: str) -> str:
+    """A key's readable label: what a message shows (never the raw key)."""
+    return airtable_reader.middleware_field_label(key)
+
+
 def field_name(entity: str, logical: str) -> str:
-    """The middleware's field name for one of the sync's logical names."""
+    """The middleware's field key for one of the sync's logical names."""
     try:
         return airtable_reader.MIDDLEWARE_FIELDS[entity][logical]
     except KeyError:
@@ -222,7 +226,7 @@ SIMULATED = "simulated"
 @dataclass(frozen=True)
 class LocatedRow:
     """A row found by a table read. `fields` is its content as it was read,
-    by the middleware's field name (Airtable leaves empty cells out);
+    by the middleware's field key (Airtable leaves empty cells out);
     `read` names the fields that were asked for."""
 
     entity: str
@@ -237,8 +241,8 @@ class LocatedRow:
 @dataclass(frozen=True)
 class WriteResult:
     """What one operation did. `before` is the row's live fields (None for a
-    create); `sent` is what was (or would have been) sent, by Airtable field
-    name; `row_id` is None for a simulated create."""
+    create); `sent` is what was (or would have been) sent, by field
+    key; `row_id` is None for a simulated create."""
 
     operation: str  # update / create / delete
     target: str
@@ -309,10 +313,12 @@ class AirtableWriter:
     @staticmethod
     def _names(entity: str, logical: Iterable[str]) -> list[str]:
         """The fields to read: the named ones plus "Record ID" (so a row
-        that is not the one its id says is never written)."""
+        that is not the one its id says is never written). ALWAYS added: if
+        the key ever leaves the middleware's list the sink's read raises,
+        instead of the safety rule going quiet."""
         names = [field_name(entity, name) for name in logical]
         record_id = _sink_module().RECORD_ID_FIELD
-        if record_id not in names and record_id in airtable_reader.MIDDLEWARE_DOCUMENTED_FIELDS[entity]:
+        if record_id not in names:
             names.append(record_id)
         return list(dict.fromkeys(names))
 
@@ -403,7 +409,8 @@ class AirtableWriter:
             if name not in kinds:
                 raise AirtableSyncError(
                     FIELD_NOT_WRITABLE,
-                    f"The middleware does not let the Hub write {name!r} in the Airtable {self.label(entity)} table.",
+                    f"The middleware does not let the Hub write {_field_label(name)!r} in the Airtable "
+                    f"{self.label(entity)} table.",
                     target=entity, fields=[name],
                 )
             if entity == "program_roles" and name == field_name(entity, "designation"):
@@ -415,11 +422,13 @@ class AirtableWriter:
             if kinds[name] == sink.RECORD_IDS:
                 if not isinstance(cell, list) or len(cell) != 1:
                     raise AirtableSyncError(
-                        INVALID_VALUE, f"The value for the Airtable field {name!r} must be exactly one record id.", field=name
+                        INVALID_VALUE,
+                        f"The value for the Airtable field {_field_label(name)!r} must be exactly one record id.",
+                        field=name,
                     )
             elif not cell:
                 raise AirtableSyncError(
-                    INVALID_VALUE, f"The value for the Airtable field {name!r} must not be blank.", field=name
+                    INVALID_VALUE, f"The value for the Airtable field {_field_label(name)!r} must not be blank.", field=name
                 )
         return out
 

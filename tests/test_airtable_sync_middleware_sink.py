@@ -72,13 +72,13 @@ def deleted(*ids) -> dict:
     return {"records": [{"id": i, "deleted": True} for i in ids]}
 
 
-FIELDS_403 = {"detail": {"error": "FIELDS_NOT_ALLOWED", "fields": ["Budget", "Origin"]}}
+FIELDS_403 = {"detail": {"error": "FIELDS_NOT_ALLOWED", "fields": ["Budget", "name"]}}
 RECORDS_403 = {"detail": {"error": "RECORDS_NOT_IN_VIEW", "records": [PR1]}}
 
-ROLE = rec(RO1, **{"Employee Record ID": [EM1], "Original Program Record ID": [PR1], "Designation": "Member"})
-ROLE_SEEN = {"Designation": "Member", "Employee Record ID": EM1, "Original Program Record ID": [PR1]}
-CLUSTER = rec(CL1, **{"Record ID": CL1, "Name": "Health", "Origin": "Hub"})
-CLUSTER_SEEN = {"Name": "Health", "Origin": "Hub"}
+ROLE = rec(RO1, **{"record_id": RO1, "employee_record_id": [EM1], "original_program_record_id": [PR1], "designation": "Member"})
+ROLE_SEEN = {"designation": "Member", "employee_record_id": EM1, "original_program_record_id": [PR1]}
+CLUSTER = rec(CL1, **{"record_id": CL1, "name": "Health", "origin": "Hub"})
+CLUSTER_SEEN = {"name": "Health", "origin": "Hub"}
 
 # What no user-facing message may hold: a plan, phase or decision reference.
 PLAN_WORDS = re.compile(r"MW\d|§|(?i:phase)|R\d\d|C-\d")
@@ -367,9 +367,9 @@ class ConfigTests(SinkCase):
 
     def test_paths_and_constants(self) -> None:
         self.assertEqual(set(ms.ENTITIES), set(airtable_reader.MIDDLEWARE_PATHS))
-        self.assertNotIn("Name", ms.ENTITIES["users"].create)
+        self.assertNotIn("name", ms.ENTITIES["users"].create)
         self.assertEqual(dict(ms.ENTITIES["users"].update), {})
-        self.assertEqual(dict(ms.ENTITIES["program_roles"].update), {"Designation": "select"})
+        self.assertEqual(dict(ms.ENTITIES["program_roles"].update), {"designation": "select"})
         self.assertEqual([e for e, s in ms.ENTITIES.items() if s.deletable], ["program_roles"])
         self.assertIs(ms.PROGRAM_CREATE_ENABLED, False)
         for entity, spec in ms.ENTITIES.items():  # every writable field is a documented one
@@ -391,140 +391,140 @@ class RequestTests(SinkCase):
 
     def test_read_table(self) -> None:
         sink = self.sink({"GET /clusters": [Reply(200, recs(CLUSTER))]})
-        rows = sink.read_table("clusters", ["Name", "Origin", "Name"])
-        self.assertEqual(rows, [{"id": CL1, "fields": {"Name": "Health", "Origin": "Hub"}}])  # not Record ID: not asked
+        rows = sink.read_table("clusters", ["name", "origin", "name"])
+        self.assertEqual(rows, [{"id": CL1, "fields": {"name": "Health", "origin": "Hub"}}])  # not Record ID: not asked
         self.assertEqual(self.methods(), ["GET"])
         self.assertEqual(urlparse(self.request().url).path, "/clusters")
-        self.assertEqual(self.query(), [("fields", "Name"), ("fields", "Origin")])
+        self.assertEqual(self.query(), [("fields", "name"), ("fields", "origin")])
         self.assertIsNone(self.request().body)
         self.assert_headers()
 
     def test_read_table_refuses_unknown_fields_and_an_empty_list(self) -> None:
         sink = self.sink()
-        for fields in (["Budget"], [], "Name"):
+        for fields in (["Budget"], [], "name"):
             with self.assertRaises(ValueError):
                 sink.read_table("users", fields)
         with self.assertRaises(ValueError):
-            sink.read_table("budgets", ["Name"])
+            sink.read_table("budgets", ["name"])
         self.assertEqual(self.adapter.sent, [])
 
     def test_read_returns_only_the_fields_asked_for(self) -> None:
         """A middleware that ignores `?fields=` must not hand personal data on."""
-        person = rec(EM1, **{"Record ID": EM1, "Work Email": "jane@example.org", "Home Address": "1 Main St", "DOB": "1990-01-01"})
+        person = rec(EM1, **{"record_id": EM1, "work_email": "jane@example.org", "Home Address": "1 Main St", "DOB": "1990-01-01"})
         sink = self.sink({"GET /users": [Reply(200, recs(person))]})
-        self.assertEqual(sink.read_table("users", ["Work Email"]), [{"id": EM1, "fields": {"Work Email": "jane@example.org"}}])
-        self.assertEqual(sink.find("users", ["Work Email"], lambda r: True)[0]["fields"], {"Work Email": "jane@example.org"})
-        self.assertEqual(sink.read_records("users", [EM1], ["Work Email"])[EM1]["fields"], {"Work Email": "jane@example.org"})
+        self.assertEqual(sink.read_table("users", ["work_email"]), [{"id": EM1, "fields": {"work_email": "jane@example.org"}}])
+        self.assertEqual(sink.find("users", ["work_email"], lambda r: True)[0]["fields"], {"work_email": "jane@example.org"})
+        self.assertEqual(sink.read_records("users", [EM1], ["work_email"])[EM1]["fields"], {"work_email": "jane@example.org"})
 
-        role = rec(RO1, **{**ROLE["fields"], "Record ID": RO1, "Program": "Rural Clinics"})
+        role = rec(RO1, **{**ROLE["fields"], "record_id": RO1, "program": "Rural Clinics"})
         sink = self.sink({"GET /program-roles": [Reply(200, recs(role))]}, AIRTABLE_MIDDLEWARE_WRITES="off")
         result = sink.delete("program_roles", RO1, expected=ROLE_SEEN)
-        self.assertEqual(dict(result.before), {**ROLE["fields"], "Record ID": RO1})  # no "Program"
+        self.assertEqual(dict(result.before), {**ROLE["fields"], "record_id": RO1})  # no "program"
 
     def test_read_records_without_ids_makes_no_request(self) -> None:
         sink = self.sink()
-        self.assertEqual(sink.read_records("clusters", [], ["Name"]), {})
-        self.assertEqual(sink.read_records("clusters", iter(()), ["Name"]), {})
+        self.assertEqual(sink.read_records("clusters", [], ["name"]), {})
+        self.assertEqual(sink.read_records("clusters", iter(()), ["name"]), {})
         self.assertEqual(self.adapter.sent, [])
         with self.assertRaises(ValueError):
             sink.read_records("clusters", [], ["Budget"])
         with self.assertRaises(ValueError):
-            sink.read_records("budgets", [], ["Name"])
+            sink.read_records("budgets", [], ["name"])
 
     def test_no_cache(self) -> None:
         sink = self.sink({"GET /clusters": [Reply(200, recs(CLUSTER))]})
-        sink.read_table("clusters", ["Name"])
-        sink.read_table("clusters", ["Name"])
+        sink.read_table("clusters", ["name"])
+        sink.read_table("clusters", ["name"])
         self.assertEqual(self.methods(), ["GET", "GET"])
 
     def test_find_one_none_several(self) -> None:
-        table = recs(rec(CL1, Name="Health"), rec(CL2, Name="health "), rec(NEW, Name="Space"))
+        table = recs(rec(CL1, name="Health"), rec(CL2, name="health "), rec(NEW, name="Space"))
         sink = self.sink({"GET /clusters": [Reply(200, table)]})
 
         def named(name):
-            return lambda r: (r["fields"].get("Name") or "").strip().lower() == name
+            return lambda r: (r["fields"].get("name") or "").strip().lower() == name
 
-        self.assertEqual([r["id"] for r in sink.find("clusters", ["Name"], named("space"))], [NEW])
-        self.assertEqual(sink.find("clusters", ["Name"], named("ocean")), [])
-        self.assertEqual([r["id"] for r in sink.find("clusters", ["Name"], named("health"))], [CL1, CL2])
-        self.assertEqual(self.query(), [("fields", "Name")])
+        self.assertEqual([r["id"] for r in sink.find("clusters", ["name"], named("space"))], [NEW])
+        self.assertEqual(sink.find("clusters", ["name"], named("ocean")), [])
+        self.assertEqual([r["id"] for r in sink.find("clusters", ["name"], named("health"))], [CL1, CL2])
+        self.assertEqual(self.query(), [("fields", "name")])
 
     def test_read_records_is_one_get_for_several_ids(self) -> None:
-        sink = self.sink({"GET /clusters": [Reply(200, recs(rec(CL1, Name="Health"), rec(CL2, Name="Space")))]})
-        found = sink.read_records("clusters", [CL1, NEW, CL2, CL1], ["Name"])
-        self.assertEqual(found, {CL1: {"id": CL1, "fields": {"Name": "Health"}}, NEW: None, CL2: {"id": CL2, "fields": {"Name": "Space"}}})
+        sink = self.sink({"GET /clusters": [Reply(200, recs(rec(CL1, name="Health"), rec(CL2, name="Space")))]})
+        found = sink.read_records("clusters", [CL1, NEW, CL2, CL1], ["name"])
+        self.assertEqual(found, {CL1: {"id": CL1, "fields": {"name": "Health"}}, NEW: None, CL2: {"id": CL2, "fields": {"name": "Space"}}})
         self.assertEqual(self.methods(), ["GET"])
-        self.fails("invalid_value", sink.read_records, "clusters", ["nope"], ["Name"])
+        self.fails("invalid_value", sink.read_records, "clusters", ["nope"], ["name"])
         self.assertEqual(self.methods(), ["GET"])
 
     def test_create_cluster(self) -> None:
-        sink = self.sink({"POST /clusters": [Reply(201, recs(rec(NEW, Name="Health", Origin="Hub")))]})
-        result = sink.create("clusters", {"Name": " Health ", "Origin": "Hub"})
+        sink = self.sink({"POST /clusters": [Reply(201, recs(rec(NEW, name="Health", origin="Hub")))]})
+        result = sink.create("clusters", {"name": " Health ", "origin": "Hub"})
         self.assertEqual(self.methods(), ["POST"])
         self.assertEqual(urlparse(self.request().url).path, "/clusters")
         self.assertEqual(self.query(), [])
-        self.assertEqual(self.body(), {"records": [{"fields": {"Name": "Health", "Origin": "Hub"}}]})
+        self.assertEqual(self.body(), {"records": [{"fields": {"name": "Health", "origin": "Hub"}}]})
         self.assertEqual(self.request().headers["Content-Type"], "application/json")
         self.assert_headers()
         self.assertEqual(
             (result.operation, result.target, result.row_id, result.before, dict(result.sent), result.status),
-            ("create", "clusters", NEW, None, {"Name": "Health", "Origin": "Hub"}, "written"),
+            ("create", "clusters", NEW, None, {"name": "Health", "origin": "Hub"}, "written"),
         )
 
     def test_create_program_role_sends_single_ids_as_arrays(self) -> None:
-        made = rec(RO1, **{**ROLE["fields"], "Designation": "Program Lead"})
+        made = rec(RO1, **{**ROLE["fields"], "designation": "Program Lead"})
         sink = self.sink({"POST /program-roles": [Reply(201, recs(made))]})
-        values = {"Employee Record ID": EM1, "Original Program Record ID": [PR1], "Designation": " Program Lead "}
+        values = {"employee_record_id": EM1, "original_program_record_id": [PR1], "designation": " Program Lead "}
         result = sink.create("program_roles", values)
         self.assertEqual(
             self.body(),
-            {"records": [{"fields": {"Employee Record ID": [EM1], "Original Program Record ID": [PR1], "Designation": "Program Lead"}}]},
+            {"records": [{"fields": {"employee_record_id": [EM1], "original_program_record_id": [PR1], "designation": "Program Lead"}}]},
         )
         self.assertEqual(result.row_id, RO1)
 
     def test_create_user_never_sends_name(self) -> None:
         sink = self.sink({"POST /users": [Reply(201, recs(rec(NEW)))]})
-        values = {"First Name": "Jane", "Last Name": "Doe", "Work Email": "jane@example.org", "Alias Email": None}
+        values = {"first_name": "Jane", "last_name": "Doe", "work_email": "jane@example.org", "alias_email": None}
         sink.create("users", values)
         self.assertEqual(
             self.body(),
-            {"records": [{"fields": {"First Name": "Jane", "Last Name": "Doe", "Work Email": "jane@example.org", "Alias Email": ""}}]},
+            {"records": [{"fields": {"first_name": "Jane", "last_name": "Doe", "work_email": "jane@example.org", "alias_email": ""}}]},
         )
-        self.assertNotIn("Name", self.body()["records"][0]["fields"])
-        self.fails("field_not_writable", sink.create, "users", {**values, "Name": "Jane Doe"})
+        self.assertNotIn("name", self.body()["records"][0]["fields"])
+        self.fails("field_not_writable", sink.create, "users", {**values, "name": "Jane Doe"})
         self.assertEqual(self.methods(), ["POST"])
 
     def test_update(self) -> None:
-        after = rec(CL1, **{"Record ID": CL1, "Name": "Health & Wellbeing", "Origin": "Hub"})
-        sink = self.sink({"GET /clusters": [Reply(200, recs(CLUSTER, rec(CL2, Name="Space")))], "PATCH /clusters": [Reply(200, recs(after))]})
-        result = sink.update("clusters", CL1, {"Name": "Health & Wellbeing"}, expected={"Name": "Health"})
+        after = rec(CL1, **{"record_id": CL1, "name": "Health & Wellbeing", "origin": "Hub"})
+        sink = self.sink({"GET /clusters": [Reply(200, recs(CLUSTER, rec(CL2, name="Space")))], "PATCH /clusters": [Reply(200, recs(after))]})
+        result = sink.update("clusters", CL1, {"name": "Health & Wellbeing"}, expected={"name": "Health"})
         self.assertEqual(self.methods(), ["GET", "PATCH"])
-        self.assertEqual(self.query(0), [("fields", "Name"), ("fields", "Record ID")])  # only what the check needs
+        self.assertEqual(self.query(0), [("fields", "name"), ("fields", "record_id")])  # only what the check needs
         self.assertEqual(urlparse(self.request().url).path, "/clusters")
         self.assertEqual(self.query(), [])
-        self.assertEqual(self.body(), {"records": [{"id": CL1, "fields": {"Name": "Health & Wellbeing"}}]})
+        self.assertEqual(self.body(), {"records": [{"id": CL1, "fields": {"name": "Health & Wellbeing"}}]})
         self.assert_headers()
         self.assertEqual(
             (result.operation, result.target, result.row_id, dict(result.sent), result.status),
-            ("update", "clusters", CL1, {"Name": "Health & Wellbeing"}, "written"),
+            ("update", "clusters", CL1, {"name": "Health & Wellbeing"}, "written"),
         )
-        self.assertEqual(dict(result.before), {"Record ID": CL1, "Name": "Health"})  # what the check read
+        self.assertEqual(dict(result.before), {"record_id": CL1, "name": "Health"})  # what the check read
 
     def test_update_program_clusters_replaces_the_whole_list(self) -> None:
-        program = rec(PR1, **{"Record ID": PR1, "Name": "Rural Clinics", "Cluster Record ID": [CL1]})
+        program = rec(PR1, **{"record_id": PR1, "name": "Rural Clinics", "cluster_record_id": [CL1]})
         sink = self.sink({"GET /programs": [Reply(200, recs(program))], "PATCH /programs": [Reply(200, recs(program))]})
-        sink.update("programs", PR1, {"Cluster Record ID": [CL1, CL2, CL1]}, expected={"Cluster Record ID": CL1})
-        self.assertEqual(self.body(), {"records": [{"id": PR1, "fields": {"Cluster Record ID": [CL1, CL2]}}]})
-        sink.update("programs", PR1, {"Cluster Record ID": []}, expected={"Cluster Record ID": [CL1]})
-        self.assertEqual(self.body(), {"records": [{"id": PR1, "fields": {"Cluster Record ID": []}}]})
+        sink.update("programs", PR1, {"cluster_record_id": [CL1, CL2, CL1]}, expected={"cluster_record_id": CL1})
+        self.assertEqual(self.body(), {"records": [{"id": PR1, "fields": {"cluster_record_id": [CL1, CL2]}}]})
+        sink.update("programs", PR1, {"cluster_record_id": []}, expected={"cluster_record_id": [CL1]})
+        self.assertEqual(self.body(), {"records": [{"id": PR1, "fields": {"cluster_record_id": []}}]})
 
     def test_update_designation(self) -> None:
         sink = self.sink({"GET /program-roles": [Reply(200, recs(ROLE))], "PATCH /program-roles": [Reply(200, recs(ROLE))]})
-        sink.update("program_roles", RO1, {"Designation": "Program Lead"}, expected={"Designation": "Member"})
-        self.assertEqual(self.query(0), [("fields", "Designation"), ("fields", "Record ID")])
-        self.assertEqual(self.body(), {"records": [{"id": RO1, "fields": {"Designation": "Program Lead"}}]})
-        for name in ("Employee Record ID", "Original Program Record ID"):  # PATCH takes Designation only
-            self.fails("field_not_writable", sink.update, "program_roles", RO1, {name: EM1}, expected={"Designation": "Member"})
+        sink.update("program_roles", RO1, {"designation": "Program Lead"}, expected={"designation": "Member"})
+        self.assertEqual(self.query(0), [("fields", "designation"), ("fields", "record_id")])
+        self.assertEqual(self.body(), {"records": [{"id": RO1, "fields": {"designation": "Program Lead"}}]})
+        for name in ("employee_record_id", "original_program_record_id"):  # PATCH takes Designation only
+            self.fails("field_not_writable", sink.update, "program_roles", RO1, {name: EM1}, expected={"designation": "Member"})
         self.assertEqual(self.methods(), ["GET", "PATCH"])
 
     def test_delete(self) -> None:
@@ -533,7 +533,7 @@ class RequestTests(SinkCase):
         self.assertEqual(self.methods(), ["GET", "DELETE"])
         self.assertEqual(
             self.query(0),
-            [("fields", "Designation"), ("fields", "Employee Record ID"), ("fields", "Original Program Record ID"), ("fields", "Record ID")],
+            [("fields", "designation"), ("fields", "employee_record_id"), ("fields", "original_program_record_id"), ("fields", "record_id")],
         )
         self.assertEqual(urlparse(self.request().url).path, "/program-roles")
         self.assertEqual(self.query(), [("ids", RO1)])
@@ -548,10 +548,10 @@ class RequestTests(SinkCase):
             "PATCH /clusters": [Reply(200, recs(CLUSTER))],
             "POST /clusters": [Reply(201, recs(rec(NEW)))],
         })
-        sink.create("clusters", {"Name": "Health"})
+        sink.create("clusters", {"name": "Health"})
         self.assertEqual(set(self.body()), {"records"})
         self.assertEqual(set(self.body()["records"][0]), {"fields"})
-        sink.update("clusters", CL1, {"Origin": "Hub"}, expected=CLUSTER_SEEN)
+        sink.update("clusters", CL1, {"name": "New"}, expected=CLUSTER_SEEN)
         self.assertEqual(set(self.body()), {"records"})
         self.assertEqual(set(self.body()["records"][0]), {"id", "fields"})
         for request, _ in self.adapter.sent:
@@ -560,30 +560,30 @@ class RequestTests(SinkCase):
     def test_batches(self) -> None:
         ids = [f"recBATCH{n:09d}" for n in range(10)]
         sink = self.sink({"POST /clusters": [Reply(201, recs(*(rec(i) for i in ids)))]})
-        self.assertEqual(sink._post_records("clusters", [{"Name": f"C{n}"} for n in range(10)]), ids)
+        self.assertEqual(sink._post_records("clusters", [{"name": f"C{n}"} for n in range(10)]), ids)
         self.assertEqual(len(self.body()["records"]), 10)
-        for rows in ([], [{"Name": "x"}] * 11):
+        for rows in ([], [{"name": "x"}] * 11):
             with self.assertRaises(ValueError):
                 sink._post_records("clusters", rows)
         self.assertEqual(self.methods(), ["POST"])
 
     def test_create_many(self) -> None:
         ids = [f"recBATCH{n:09d}" for n in range(3)]
-        answer = recs(*(rec(i, Name=f"C{n}", Origin="Hub") for n, i in enumerate(ids)))
+        answer = recs(*(rec(i, name=f"C{n}", origin="Hub") for n, i in enumerate(ids)))
         sink = self.sink({"POST /clusters": [Reply(201, answer)]})
-        results = sink.create_many("clusters", [{"Name": f" C{n} ", "Origin": "Hub"} for n in range(3)])
+        results = sink.create_many("clusters", [{"name": f" C{n} ", "origin": "Hub"} for n in range(3)])
         self.assertEqual(self.methods(), ["POST"])  # ONE request
-        self.assertEqual(self.body(), {"records": [{"fields": {"Name": f"C{n}", "Origin": "Hub"}} for n in range(3)]})
+        self.assertEqual(self.body(), {"records": [{"fields": {"name": f"C{n}", "origin": "Hub"}} for n in range(3)]})
         self.assertEqual([(r.operation, r.target, r.row_id, r.status) for r in results], [("create", "clusters", i, "written") for i in ids])
-        self.assertEqual([dict(r.sent) for r in results], [{"Name": f"C{n}", "Origin": "Hub"} for n in range(3)])
+        self.assertEqual([dict(r.sent) for r in results], [{"name": f"C{n}", "origin": "Hub"} for n in range(3)])
 
     def test_create_many_validates_every_row_before_any_call(self) -> None:
         sink = self.everything_live({"POST /clusters": [Reply(201, recs(rec(NEW)))]})
-        good = {"Name": "Health"}
-        self.fails("invalid_value", sink.create_many, "clusters", [good, {"Name": " "}])
-        self.fails("field_not_writable", sink.create_many, "clusters", [good, {"Name": "x", "Budget": "1"}])
-        self.fails("field_not_writable", sink.create_many, "users", [{"First Name": "J", "Last Name": "D", "Work Email": "j@example.org", "Name": "J D"}])
-        self.fails("program_create_off", sink.create_many, "programs", [{"Name": "x"}])
+        good = {"name": "Health"}
+        self.fails("invalid_value", sink.create_many, "clusters", [good, {"name": " "}])
+        self.fails("field_not_writable", sink.create_many, "clusters", [good, {"name": "x", "Budget": "1"}])
+        self.fails("field_not_writable", sink.create_many, "users", [{"first_name": "J", "last_name": "D", "work_email": "j@example.org", "name": "J D"}])
+        self.fails("program_create_off", sink.create_many, "programs", [{"name": "x"}])
         for rows in ([], [good] * 11, good, "Health", None, [good, "Health"]):
             with self.assertRaises(ValueError, msg=repr(rows)):
                 sink.create_many("clusters", rows)
@@ -594,9 +594,9 @@ class RequestTests(SinkCase):
     def test_create_many_simulates_when_not_live(self) -> None:
         for overrides in ({"AIRTABLE_MIDDLEWARE_WRITES": "off"}, {"AIRTABLE_SYNC_WRITE_SCOPES": False}, {"AIRTABLE_SYNC_SOURCE": "airtable"}):
             sink = self.sink(**overrides)
-            results = sink.create_many("clusters", [{"Name": "A"}, {"Name": "B"}])
-            self.assertEqual([(r.status, r.row_id, dict(r.sent)) for r in results], [("simulated", None, {"Name": "A"}), ("simulated", None, {"Name": "B"})])
-            self.fails("invalid_value", sink.create_many, "clusters", [{"Name": "A"}, {"Name": ""}])  # still validated
+            results = sink.create_many("clusters", [{"name": "A"}, {"name": "B"}])
+            self.assertEqual([(r.status, r.row_id, dict(r.sent)) for r in results], [("simulated", None, {"name": "A"}), ("simulated", None, {"name": "B"})])
+            self.fails("invalid_value", sink.create_many, "clusters", [{"name": "A"}, {"name": ""}])  # still validated
             self.assertEqual(self.adapter.sent, [], overrides)
 
     def test_post_records_checks_its_rows_itself(self) -> None:
@@ -604,16 +604,16 @@ class RequestTests(SinkCase):
         sink = self.everything_live({"POST /clusters": [Reply(201, recs(rec(NEW)))], "POST /users": [Reply(201, recs(rec(NEW)))],
                                      "POST /program-roles": [Reply(201, recs(rec(NEW)))]})
         bad = [
-            ("users", [{"First Name": "J", "Last Name": "D", "Work Email": "j@example.org", "Name": "J D"}]),
-            ("clusters", [{"Name": "x", "Budget": "1"}]),
-            ("clusters", [{"Name": 5}]),
-            ("clusters", [{"Name": "x", "Origin": ""}]),  # an empty select leaves as null, never ""
+            ("users", [{"first_name": "J", "last_name": "D", "work_email": "j@example.org", "name": "J D"}]),
+            ("clusters", [{"name": "x", "Budget": "1"}]),
+            ("clusters", [{"name": 5}]),
+            ("clusters", [{"name": "x", "origin": ""}]),  # an empty select leaves as null, never ""
             ("clusters", [{}]),
-            ("clusters", ["Name"]),
-            ("clusters", ({"Name": "x"},)),
-            ("program_roles", [{"Employee Record ID": EM1, "Original Program Record ID": [PR1], "Designation": "Member"}]),
-            ("program_roles", [{"Employee Record ID": ["N/A"], "Original Program Record ID": [PR1], "Designation": "Member"}]),
-            ("program_roles", [{"Employee Record ID": [EM1 + "\n"], "Original Program Record ID": [PR1], "Designation": "Member"}]),
+            ("clusters", ["name"]),
+            ("clusters", ({"name": "x"},)),
+            ("program_roles", [{"employee_record_id": EM1, "original_program_record_id": [PR1], "designation": "Member"}]),
+            ("program_roles", [{"employee_record_id": ["N/A"], "original_program_record_id": [PR1], "designation": "Member"}]),
+            ("program_roles", [{"employee_record_id": [EM1 + "\n"], "original_program_record_id": [PR1], "designation": "Member"}]),
         ]
         for entity, rows in bad:
             with self.assertRaises(ValueError, msg=repr(rows)):
@@ -623,32 +623,37 @@ class RequestTests(SinkCase):
     def test_post_records_and_create_many_respect_the_table_switch(self) -> None:
         sink = self.sink({"POST /clusters": [Reply(201, recs(rec(NEW)))]}, AIRTABLE_SYNC_WRITE_SCOPES=False)
         self.assertTrue(sink.config.writes_on)
-        error = self.fails("middleware_writes_off", sink._post_records, "clusters", [{"Name": "x"}])
+        error = self.fails("middleware_writes_off", sink._post_records, "clusters", [{"name": "x"}])
         self.assertEqual(error.message, "Writing to the Airtable Clusters table through the middleware is switched off on this server.")
         self.assertTrue(ms.is_general_middleware_failure(error))
-        self.assertEqual([r.status for r in sink.create_many("clusters", [{"Name": "x"}])], ["simulated"])
-        self.assertEqual(sink.create("clusters", {"Name": "x"}).status, "simulated")
+        self.assertEqual([r.status for r in sink.create_many("clusters", [{"name": "x"}])], ["simulated"])
+        self.assertEqual(sink.create("clusters", {"name": "x"}).status, "simulated")
         self.assertEqual(self.adapter.sent, [])
 
     def test_created_ids_must_line_up_with_the_rows_sent(self) -> None:
         a, b = "recBATCH000000000", "recBATCH000000001"
-        rows = [{"Name": "A", "Origin": "Hub"}, {"Name": "B", "Origin": "Hub"}]
+        rows = [{"name": "A", "origin": "Hub"}, {"name": "B", "origin": "Hub"}]
         clear = [
-            recs(rec(a, Name="A"), rec(b, Name="B")),
-            recs(rec(a, Name=" A "), rec(b)),  # compared as the stale check compares; an absent field is fine
+            recs(rec(a, name="A"), rec(b, name="B")),
+            recs(rec(a, name=" A "), rec(b)),  # compared as the stale check compares; an absent field is fine
             recs({"id": a}, {"id": b}),
+            recs(rec(a, record_id=a), rec(b, record_id=b)),  # only keys the Hub knows, none of them sent
+            recs(rec(a, name="A", Budget=1), rec(b, name="B", Budget=2)),  # an unknown field beside a compared one
         ]
         for answer in clear:
             sink = self.sink({"POST /clusters": [Reply(201, answer)]})
             self.assertEqual([r.row_id for r in sink.create_many("clusters", rows)], [a, b])
         unclear = [
-            recs(rec(a, Name="B"), rec(b, Name="A")),  # the answer is in another order
-            recs(rec(a, Name="A"), rec(b, Name="Other")),
-            recs(rec(a, Name="A", Origin="Airtable"), rec(b, Name="B")),
-            recs(rec(a, Name="A")),
-            recs(rec(a, Name="A"), rec(b, Name="B"), rec(NEW)),
-            recs(rec(a, Name="A"), rec(a, Name="B")),  # one id for two rows
-            recs(rec(a, Name="A"), rec(b + "\n", Name="B")),
+            recs(rec(a, name="B"), rec(b, name="A")),  # the answer is in another order
+            recs(rec(a, name="A"), rec(b, name="Other")),
+            recs(rec(a, name="A", origin="Airtable"), rec(b, name="B")),
+            # Fields repeated under names the Hub does not know: nothing could be compared.
+            recs(rec(a, Name="B"), rec(b, Name="A")),
+            recs(rec(a, Name="A"), rec(b, Name="B")),
+            recs(rec(a, name="A")),
+            recs(rec(a, name="A"), rec(b, name="B"), rec(NEW)),
+            recs(rec(a, name="A"), rec(a, name="B")),  # one id for two rows
+            recs(rec(a, name="A"), rec(b + "\n", name="B")),
         ]
         for answer in unclear:
             sink = self.sink({"POST /clusters": [Reply(201, answer)]})
@@ -658,8 +663,13 @@ class RequestTests(SinkCase):
             self.assertFalse(ms.stops_job(error))
             self.assertEqual(self.methods(), ["POST"])
 
-        role = {"Employee Record ID": [EM1], "Original Program Record ID": [PR1], "Designation": "Member"}
-        sink = self.sink({"POST /program-roles": [Reply(201, recs(rec(RO1, **{**role, "Employee Record ID": [CL2]})))]})
+        role = {"employee_record_id": [EM1], "original_program_record_id": [PR1], "designation": "Member"}
+        sink = self.sink({"POST /program-roles": [Reply(201, recs(rec(RO1, **{**role, "employee_record_id": [CL2]})))]})
+        with self.assertLogs(LOGGER, level="WARNING"):
+            self.fails("outcome_unknown", sink.create, "program_roles", role)
+        # One row, answered by Airtable names: its record ids can't be compared.
+        named = {"Employee Record ID": [CL2], "Original Program Record ID": [PR1], "Designation": "Member"}
+        sink = self.sink({"POST /program-roles": [Reply(201, recs(rec(RO1, **named)))]})
         with self.assertLogs(LOGGER, level="WARNING"):
             self.fails("outcome_unknown", sink.create, "program_roles", role)
 
@@ -667,7 +677,7 @@ class RequestTests(SinkCase):
         for bad in (NEW + "\n", "\n" + NEW, NEW + " ", NEW + "x"):
             sink = self.sink({"POST /clusters": [Reply(201, recs(rec(bad)))]})
             with self.assertLogs(LOGGER, level="WARNING"):
-                self.fails("outcome_unknown", sink.create, "clusters", {"Name": "New"})
+                self.fails("outcome_unknown", sink.create, "clusters", {"name": "New"})
 
 
 # ---------------------------------------------------------
@@ -687,7 +697,7 @@ class ShapeTests(SinkCase):
     def test_bad_record_ids(self) -> None:
         for bad in ("N/A", "Null", "rec123", [CL1, "none"], [None], [""], 7, {"id": CL1}, f"{CL1},{CL2}"):
             with self.assertRaises(AirtableSyncError, msg=repr(bad)) as ctx:
-                ms.shape_cell("record_ids", bad, "Cluster Record ID")
+                ms.shape_cell("record_ids", bad, "cluster_record_id")
             self.assertEqual(ctx.exception.code, "invalid_value")
 
     def test_text_and_select(self) -> None:
@@ -700,7 +710,7 @@ class ShapeTests(SinkCase):
         for kind in ("text", "select"):
             for bad in (5, True, ["Hub"], {"name": "Hub"}):
                 with self.assertRaises(AirtableSyncError) as ctx:
-                    ms.shape_cell(kind, bad, "Name")
+                    ms.shape_cell(kind, bad, "name")
                 self.assertEqual(ctx.exception.code, "invalid_value")
 
     def test_designation_cell_sends_the_option_name(self) -> None:
@@ -708,9 +718,9 @@ class ShapeTests(SinkCase):
         self.assertIsNone(ms.designation_cell(""))
         with mock.patch.object(ms, "designation_cell", return_value="selCHOICEID") as cell:
             sink = self.sink({"GET /program-roles": [Reply(200, recs(ROLE))], "PATCH /program-roles": [Reply(200, recs(ROLE))]})
-            sink.update("program_roles", RO1, {"Designation": "Program Lead"}, expected={"Designation": "Member"})
+            sink.update("program_roles", RO1, {"designation": "Program Lead"}, expected={"designation": "Member"})
         cell.assert_called_once_with("Program Lead")
-        self.assertEqual(self.body()["records"][0]["fields"], {"Designation": "selCHOICEID"})
+        self.assertEqual(self.body()["records"][0]["fields"], {"designation": "selCHOICEID"})
 
     def test_an_empty_value_never_leaves_as_a_word(self) -> None:
         """Every writable field of every entity, both operations."""
@@ -731,43 +741,47 @@ class ShapeTests(SinkCase):
         self.assertGreater(checked, 40)
 
     def test_emptied_cells_on_the_wire(self) -> None:
-        program = rec(PR1, **{"Record ID": PR1, "Name": "Rural Clinics", "Cluster Record ID": [CL1], "Origin": "Hub"})
+        program = rec(PR1, **{"record_id": PR1, "name": "Rural Clinics", "cluster_record_id": [CL1], "origin": "Hub"})
         sink = self.sink({"GET /programs": [Reply(200, recs(program))], "PATCH /programs": [Reply(200, recs(program))]})
-        seen = {"Name": "Rural Clinics", "Cluster Record ID": [CL1], "Origin": "Hub"}
-        sink.update("programs", PR1, {"Name": None, "Cluster Record ID": None, "Origin": ""}, expected=seen)
-        self.assertEqual(json.loads(self.request().body)["records"][0]["fields"], {"Name": "", "Cluster Record ID": [], "Origin": None})
-        self.assertIn(b'"Origin": null', self.request().body)
+        seen = {"name": "Rural Clinics", "cluster_record_id": [CL1], "origin": "Hub"}
+        sink.update("programs", PR1, {"name": None, "cluster_record_id": None}, expected=seen)
+        self.assertEqual(json.loads(self.request().body)["records"][0]["fields"], {"name": "", "cluster_record_id": []})
+        # An emptied select leaves as null (a PATCH's one select is Program Roles' Designation).
+        sink = self.sink({"GET /program-roles": [Reply(200, recs(ROLE))], "PATCH /program-roles": [Reply(200, recs(ROLE))]})
+        sink.update("program_roles", RO1, {"designation": ""}, expected={"designation": "Member"})
+        self.assertEqual(json.loads(self.request().body)["records"][0]["fields"], {"designation": None})
+        self.assertIn(b'"designation": null', self.request().body)
 
     def test_create_requirements(self) -> None:
         sink = self.sink()
-        role = {"Employee Record ID": EM1, "Original Program Record ID": PR1, "Designation": "Member"}
-        user = {"First Name": "Jane", "Last Name": "Doe", "Work Email": "jane@example.org"}
+        role = {"employee_record_id": EM1, "original_program_record_id": PR1, "designation": "Member"}
+        user = {"first_name": "Jane", "last_name": "Doe", "work_email": "jane@example.org"}
         bad = [
-            ("clusters", {"Name": "  "}),
-            ("clusters", {"Origin": "Hub"}),
-            ("program_roles", {**role, "Employee Record ID": []}),
-            ("program_roles", {**role, "Employee Record ID": [EM1, CL1]}),
-            ("program_roles", {**role, "Original Program Record ID": None}),
-            ("program_roles", {**role, "Designation": " "}),
-            ("program_roles", {k: v for k, v in role.items() if k != "Designation"}),
-            ("program_roles", {**role, "Employee Record ID": "not-an-id"}),
-            ("users", {**user, "Work Email": ""}),
-            ("users", {**user, "First Name": None}),
-            ("users", {k: v for k, v in user.items() if k != "Last Name"}),
+            ("clusters", {"name": "  "}),
+            ("clusters", {"origin": "Hub"}),
+            ("program_roles", {**role, "employee_record_id": []}),
+            ("program_roles", {**role, "employee_record_id": [EM1, CL1]}),
+            ("program_roles", {**role, "original_program_record_id": None}),
+            ("program_roles", {**role, "designation": " "}),
+            ("program_roles", {k: v for k, v in role.items() if k != "designation"}),
+            ("program_roles", {**role, "employee_record_id": "not-an-id"}),
+            ("users", {**user, "work_email": ""}),
+            ("users", {**user, "first_name": None}),
+            ("users", {k: v for k, v in user.items() if k != "last_name"}),
         ]
         for entity, values in bad:
             self.fails("invalid_value", sink.create, entity, values)
         with mock.patch.object(ms, "PROGRAM_CREATE_ENABLED", True):
-            self.fails("invalid_value", sink.create, "programs", {"Name": "", "Cluster Record ID": [CL1]})
+            self.fails("invalid_value", sink.create, "programs", {"name": "", "cluster_record_id": [CL1]})
         self.assertEqual(self.adapter.sent, [])
 
     def test_fields_outside_the_list(self) -> None:
         sink = self.sink()
-        error = self.fails("field_not_writable", sink.create, "clusters", {"Name": "Health", "Budget": "1"})
+        error = self.fails("field_not_writable", sink.create, "clusters", {"name": "Health", "Budget": "1"})
         self.assertEqual(error.details["fields"], ["Budget"])
         self.assertEqual(error.message, "The middleware does not let the Hub write 'Budget' in the Airtable Clusters table.")
-        self.fails("field_not_writable", sink.update, "clusters", CL1, {"Record ID": CL2}, expected={"Name": "x"})
-        self.fails("field_not_writable", sink.create, "program_roles", {"Program": "x"})
+        self.fails("field_not_writable", sink.update, "clusters", CL1, {"record_id": CL2}, expected={"name": "x"})
+        self.fails("field_not_writable", sink.create, "program_roles", {"program": "x"})
         self.assertEqual(self.adapter.sent, [])
 
 
@@ -780,46 +794,46 @@ class RefusedOperationTests(SinkCase):
     def test_delete_only_program_roles(self) -> None:
         sink = self.sink()
         for entity in ("clusters", "programs", "users"):
-            error = self.fails("delete_not_allowed", sink.delete, entity, CL1, expected={"Name": "Health"})
+            error = self.fails("delete_not_allowed", sink.delete, entity, CL1, expected={"name": "Health"})
             self.assertFalse(ms.is_general_middleware_failure(error))
             self.fails("delete_not_allowed", sink.delete, entity, CL1, expected={})  # before anything else
         self.assertEqual(self.adapter.sent, [])  # not even the read
 
     def test_users_have_no_update(self) -> None:
         sink = self.sink()
-        error = self.fails("operation_not_allowed", sink.update, "users", EM1, {"First Name": "J"}, expected={"First Name": "Jane"})
+        error = self.fails("operation_not_allowed", sink.update, "users", EM1, {"first_name": "J"}, expected={"first_name": "Jane"})
         self.assertEqual(error.message, "The middleware does not allow this change on the Airtable Users table.")
         self.assertEqual(self.adapter.sent, [])
 
     def test_program_create_is_off(self) -> None:
         sink = self.sink()
-        values = {"Name": "Rural Clinics", "Cluster Record ID": CL1, "Origin": "Hub"}
+        values = {"name": "Rural Clinics", "cluster_record_id": CL1, "origin": "Hub"}
         error = self.fails("program_create_off", sink.create, "programs", values)
         self.assertEqual(error.message, "Creating programs in Airtable is switched off on this server.")
         self.assertFalse(ms.is_general_middleware_failure(error))
         self.fails("program_create_off", sink.create, "programs", {})  # before the values are looked at
-        self.fails("program_create_off", sink._post_records, "programs", [{"Name": "x"}])
+        self.fails("program_create_off", sink._post_records, "programs", [{"name": "x"}])
         self.assertEqual(self.adapter.sent, [])
 
     def test_program_create_works_once_switched_on(self) -> None:
         sink = self.sink({"POST /programs": [Reply(201, recs(rec(NEW)))]})
         with mock.patch.object(ms, "PROGRAM_CREATE_ENABLED", True):
-            result = sink.create("programs", {"Name": "Rural Clinics", "Cluster Record ID": CL1, "Origin": "Hub"})
-        self.assertEqual(self.body(), {"records": [{"fields": {"Name": "Rural Clinics", "Cluster Record ID": [CL1], "Origin": "Hub"}}]})
+            result = sink.create("programs", {"name": "Rural Clinics", "cluster_record_id": CL1, "origin": "Hub"})
+        self.assertEqual(self.body(), {"records": [{"fields": {"name": "Rural Clinics", "cluster_record_id": [CL1], "origin": "Hub"}}]})
         self.assertEqual((result.row_id, result.status), (NEW, "written"))
 
     def test_unknown_entity_and_bad_ids(self) -> None:
         sink = self.sink()
         for call in (
-            lambda: sink.create("budgets", {"Name": "x"}),
-            lambda: sink.update("budgets", CL1, {"Name": "x"}, expected={"Name": "y"}),
-            lambda: sink.delete("budgets", CL1, expected={"Name": "y"}),
-            lambda: sink.update("clusters", CL1, {}, expected={"Name": "y"}),
+            lambda: sink.create("budgets", {"name": "x"}),
+            lambda: sink.update("budgets", CL1, {"name": "x"}, expected={"name": "y"}),
+            lambda: sink.delete("budgets", CL1, expected={"name": "y"}),
+            lambda: sink.update("clusters", CL1, {}, expected={"name": "y"}),
         ):
             with self.assertRaises(ValueError):
                 call()
-        self.fails("invalid_value", sink.update, "clusters", "rec123", {"Name": "x"}, expected={"Name": "y"})
-        self.fails("invalid_value", sink.delete, "program_roles", "../users", expected={"Designation": "y"})
+        self.fails("invalid_value", sink.update, "clusters", "rec123", {"name": "x"}, expected={"name": "y"})
+        self.fails("invalid_value", sink.delete, "program_roles", "../users", expected={"designation": "y"})
         self.fails("invalid_value", sink.delete, "program_roles", "rec1234567890abcd\nx", expected=ROLE_SEEN)
         self.assertEqual(self.adapter.sent, [])
 
@@ -832,8 +846,8 @@ class RefusedOperationTests(SinkCase):
 class SendBackstopTests(SinkCase):
     """Everything live, and the request still does not leave."""
 
-    ROW = {"records": [{"fields": {"Name": "x"}}]}
-    PATCH_ROW = {"records": [{"id": CL1, "fields": {"Name": "x"}}]}
+    ROW = {"records": [{"fields": {"name": "x"}}]}
+    PATCH_ROW = {"records": [{"id": CL1, "fields": {"name": "x"}}]}
 
     def all_wired(self) -> ms.MiddlewareSink:
         ok = [Reply(200, recs())]
@@ -847,7 +861,7 @@ class SendBackstopTests(SinkCase):
             self.assertFalse(ms.is_general_middleware_failure(error))
             self.fails("delete_not_allowed", sink._send, "DELETE", entity)
         self.fails("operation_not_allowed", sink._send, "PATCH", "users")
-        self.fails("operation_not_allowed", sink._send, "PATCH", "users", body={"records": [{"id": EM1, "fields": {"First Name": "J"}}]})
+        self.fails("operation_not_allowed", sink._send, "PATCH", "users", body={"records": [{"id": EM1, "fields": {"first_name": "J"}}]})
         self.fails("program_create_off", sink._send, "POST", "programs", body=self.ROW)
         for method in ("GET", "POST", "PATCH", "DELETE"):
             with self.assertRaises(ValueError):
@@ -859,45 +873,45 @@ class SendBackstopTests(SinkCase):
 
     def test_body_shapes(self) -> None:
         sink = self.all_wired()
-        eleven = {"records": [{"fields": {"Name": f"C{n}"}} for n in range(11)]}
+        eleven = {"records": [{"fields": {"name": f"C{n}"}} for n in range(11)]}
         bad_posts = [
             None,
             {},
             {"records": []},
             eleven,
-            {"records": [{"fields": {"Name": "x"}}], "typecast": True},
-            {"records": [{"fields": {"Name": "x"}}], "performUpsert": {"fieldsToMergeOn": ["Name"]}},
-            {"records": [{"fields": {"Name": "x"}, "id": CL1}]},
-            {"records": [{"fields": {"Name": "x"}, "typecast": True}]},
+            {"records": [{"fields": {"name": "x"}}], "typecast": True},
+            {"records": [{"fields": {"name": "x"}}], "performUpsert": {"fieldsToMergeOn": ["name"]}},
+            {"records": [{"fields": {"name": "x"}, "id": CL1}]},
+            {"records": [{"fields": {"name": "x"}, "typecast": True}]},
             {"records": [{"fields": {}}]},
-            {"records": [{"fields": {"Name": "x", "Record ID": CL1}}]},
+            {"records": [{"fields": {"name": "x", "record_id": CL1}}]},
             {"records": [{"fields": {"Budget": "1"}}]},
-            {"records": [{"fields": {"Name": ["x"]}}]},
-            {"records": ["Name"]},
-            {"records": {"fields": {"Name": "x"}}},
-            [{"fields": {"Name": "x"}}],
+            {"records": [{"fields": {"name": ["x"]}}]},
+            {"records": ["name"]},
+            {"records": {"fields": {"name": "x"}}},
+            [{"fields": {"name": "x"}}],
         ]
         for body in bad_posts:
             with self.assertRaises(ValueError, msg=repr(body)):
                 sink._send("POST", "clusters", body=body)
         with self.assertRaises(ValueError):  # users take First Name and Last Name, never Name
-            sink._send("POST", "users", body={"records": [{"fields": {"Name": "Jane Doe"}}]})
+            sink._send("POST", "users", body={"records": [{"fields": {"name": "Jane Doe"}}]})
         bad_patches = [
             None,
             self.ROW,  # no id
-            {"records": [{"id": CL1, "fields": {"Name": "x"}}], "typecast": True},
-            {"records": [{"id": "rec123", "fields": {"Name": "x"}}]},
-            {"records": [{"id": CL1 + "\n", "fields": {"Name": "x"}}]},
-            {"records": [{"id": "../users", "fields": {"Name": "x"}}]},
-            {"records": [{"id": CL1, "fields": {"Record ID": CL2}}]},
+            {"records": [{"id": CL1, "fields": {"name": "x"}}], "typecast": True},
+            {"records": [{"id": "rec123", "fields": {"name": "x"}}]},
+            {"records": [{"id": CL1 + "\n", "fields": {"name": "x"}}]},
+            {"records": [{"id": "../users", "fields": {"name": "x"}}]},
+            {"records": [{"id": CL1, "fields": {"record_id": CL2}}]},
             {"records": [{"id": CL1, "fields": {}}]},
-            {"records": [{"id": CL1, "fields": {"Name": "x"}, "createdTime": "now"}]},
+            {"records": [{"id": CL1, "fields": {"name": "x"}, "createdTime": "now"}]},
         ]
         for body in bad_patches:
             with self.assertRaises(ValueError, msg=repr(body)):
                 sink._send("PATCH", "clusters", body=body)
         with self.assertRaises(ValueError):  # PATCH takes Designation only
-            sink._send("PATCH", "program_roles", body={"records": [{"id": RO1, "fields": {"Employee Record ID": [EM1]}}]})
+            sink._send("PATCH", "program_roles", body={"records": [{"id": RO1, "fields": {"employee_record_id": [EM1]}}]})
         self.assertEqual(self.adapter.sent, [])
 
     def test_query_shapes(self) -> None:
@@ -905,16 +919,16 @@ class SendBackstopTests(SinkCase):
         calls = [
             ("GET", "clusters", {}),  # no fields = every field
             ("GET", "clusters", {"params": []}),
-            ("GET", "clusters", {"params": [("fields", "Name"), ("view", "All")]}),
+            ("GET", "clusters", {"params": [("fields", "name"), ("view", "All")]}),
             ("GET", "clusters", {"params": [("filterByFormula", "1")]}),
             ("GET", "users", {"params": [("fields", "Budget")]}),
-            ("GET", "clusters", {"params": [("fields", "Name")], "body": {"records": []}}),
-            ("GET", "clusters", {"params": {"fields": "Name"}}),
+            ("GET", "clusters", {"params": [("fields", "name")], "body": {"records": []}}),
+            ("GET", "clusters", {"params": {"fields": "name"}}),
             ("DELETE", "program_roles", {}),
             ("DELETE", "program_roles", {"params": []}),
             ("DELETE", "program_roles", {"params": [("ids", "rec123")]}),
             ("DELETE", "program_roles", {"params": [("ids", RO1 + "\n")]}),
-            ("DELETE", "program_roles", {"params": [("ids", RO1), ("fields", "Designation")]}),
+            ("DELETE", "program_roles", {"params": [("ids", RO1), ("fields", "designation")]}),
             ("DELETE", "program_roles", {"params": [("records[]", RO1)]}),
             ("DELETE", "program_roles", {"params": [("ids", RO1)] * 11}),
             ("DELETE", "program_roles", {"params": [("ids", RO1)], "body": {"records": [{"id": RO1}]}}),
@@ -928,7 +942,7 @@ class SendBackstopTests(SinkCase):
 
     def test_the_documented_shapes_do_leave(self) -> None:
         sink = self.all_wired()
-        sink._send("GET", "clusters", params=[("fields", "Name")])
+        sink._send("GET", "clusters", params=[("fields", "name")])
         sink._send("POST", "clusters", body=self.ROW)
         sink._send("PATCH", "clusters", body=self.PATCH_ROW)
         sink._send("DELETE", "program_roles", params=[("ids", RO1)])
@@ -937,10 +951,10 @@ class SendBackstopTests(SinkCase):
     def test_every_write_needs_its_own_table_live(self) -> None:
         requests_for = {
             "clusters": [("POST", {"body": self.ROW}), ("PATCH", {"body": self.PATCH_ROW})],
-            "users": [("POST", {"body": {"records": [{"fields": {"Work Email": "j@example.org"}}]}})],
+            "users": [("POST", {"body": {"records": [{"fields": {"work_email": "j@example.org"}}]}})],
             "program_roles": [
-                ("POST", {"body": {"records": [{"fields": {"Designation": "Member"}}]}}),
-                ("PATCH", {"body": {"records": [{"id": RO1, "fields": {"Designation": "Member"}}]}}),
+                ("POST", {"body": {"records": [{"fields": {"designation": "Member"}}]}}),
+                ("PATCH", {"body": {"records": [{"id": RO1, "fields": {"designation": "Member"}}]}}),
                 ("DELETE", {"params": [("ids", RO1)]}),
             ],
         }
@@ -964,13 +978,13 @@ class SendBackstopTests(SinkCase):
         for source in (None, "airtable", "copies"):
             sink = self.sink(script, AIRTABLE_SYNC_SOURCE=source)
             results = [
-                sink.create("clusters", {"Name": "Space"}),
-                sink.update("clusters", CL1, {"Name": "Wellbeing"}, expected={"Name": "Health"}),
+                sink.create("clusters", {"name": "Space"}),
+                sink.update("clusters", CL1, {"name": "Wellbeing"}, expected={"name": "Health"}),
                 sink.delete("program_roles", RO1, expected=ROLE_SEEN),
             ]
             self.assertEqual([r.status for r in results], ["simulated"] * 3, source)
             self.fails("middleware_writes_off", sink._send, "POST", "clusters", body=self.ROW)
-            self.fails("middleware_writes_off", sink._post_records, "clusters", [{"Name": "x"}])
+            self.fails("middleware_writes_off", sink._post_records, "clusters", [{"name": "x"}])
             self.assertEqual(self.writes(), [], source)
 
 
@@ -987,11 +1001,11 @@ class SwitchSinkTests(SinkCase):
 
     def run_all(self, sink) -> list:
         return [
-            sink.create("clusters", {"Name": "Space", "Origin": "Hub"}),
-            sink.create("users", {"First Name": "Jane", "Last Name": "Doe", "Work Email": "jane@example.org"}),
-            sink.create("program_roles", {"Employee Record ID": EM1, "Original Program Record ID": PR1, "Designation": "Member"}),
-            sink.update("clusters", CL1, {"Name": "Wellbeing"}, expected={"Name": "Health"}),
-            sink.update("program_roles", RO1, {"Designation": "Program Lead"}, expected={"Designation": "Member"}),
+            sink.create("clusters", {"name": "Space", "origin": "Hub"}),
+            sink.create("users", {"first_name": "Jane", "last_name": "Doe", "work_email": "jane@example.org"}),
+            sink.create("program_roles", {"employee_record_id": EM1, "original_program_record_id": PR1, "designation": "Member"}),
+            sink.update("clusters", CL1, {"name": "Wellbeing"}, expected={"name": "Health"}),
+            sink.update("program_roles", RO1, {"designation": "Program Lead"}, expected={"designation": "Member"}),
             sink.delete("program_roles", RO1, expected=ROLE_SEEN),
         ]
 
@@ -1010,13 +1024,13 @@ class SwitchSinkTests(SinkCase):
                 self.assertEqual(self.writes(), [], (value, tables))
                 self.assertEqual(self.methods(), ["GET", "GET", "GET"])  # the read before write is still made
                 self.assertEqual([r.row_id for r in results], [None, None, None, CL1, RO1, RO1])
-                self.assertEqual(dict(results[3].sent), {"Name": "Wellbeing"})
-                self.assertEqual(dict(results[3].before), {"Record ID": CL1, "Name": "Health"})
+                self.assertEqual(dict(results[3].sent), {"name": "Wellbeing"})
+                self.assertEqual(dict(results[3].before), {"record_id": CL1, "name": "Health"})
 
     def test_on_in_any_case_writes(self) -> None:
         for value in ("on", "ON", " ON "):
             sink = self.sink({**self.SCRIPT, "PATCH /clusters": [Reply(200, recs(CLUSTER))]}, AIRTABLE_MIDDLEWARE_WRITES=value)
-            result = sink.update("clusters", CL1, {"Name": "Wellbeing"}, expected={"Name": "Health"})
+            result = sink.update("clusters", CL1, {"name": "Wellbeing"}, expected={"name": "Health"})
             self.assertEqual((result.status, self.writes()), ("written", ["PATCH"]), value)
 
     def test_table_switch_off_simulates_that_table_only(self) -> None:
@@ -1029,16 +1043,16 @@ class SwitchSinkTests(SinkCase):
 
     def test_a_simulated_write_still_runs_the_stale_check(self) -> None:
         sink = self.sink(self.SCRIPT, AIRTABLE_MIDDLEWARE_WRITES="off")
-        self.fails("airtable_changed", sink.update, "clusters", CL1, {"Name": "x"}, expected={"Name": "Other"})
+        self.fails("airtable_changed", sink.update, "clusters", CL1, {"name": "x"}, expected={"name": "Other"})
         self.fails("airtable_record_not_found", sink.delete, "program_roles", NEW, expected=ROLE_SEEN)
-        self.fails("invalid_value", sink.create, "clusters", {"Name": ""})
+        self.fails("invalid_value", sink.create, "clusters", {"name": ""})
 
     def test_the_send_method_refuses_by_itself(self) -> None:
         sink = self.sink(self.SCRIPT, AIRTABLE_MIDDLEWARE_WRITES="off")
         for method in ("POST", "PATCH", "DELETE"):
             error = self.fails("middleware_writes_off", sink._send, method, "clusters", body={"records": []})
             self.assertEqual(error.message, "Writing to Airtable through the middleware is switched off on this server.")
-        self.fails("middleware_writes_off", sink._post_records, "clusters", [{"Name": "x"}])
+        self.fails("middleware_writes_off", sink._post_records, "clusters", [{"name": "x"}])
         self.assertEqual(self.adapter.sent, [])
         with self.assertRaises(ValueError):
             self.sink()._send("PUT", "clusters")
@@ -1069,23 +1083,23 @@ class ReadBeforeWriteTests(SinkCase):
 
     def test_unchanged_is_written(self) -> None:
         sink = self.roles(ROLE)
-        self.assertTrue(sink.update("program_roles", RO1, {"Designation": "Lead"}, expected=ROLE_SEEN).written)
+        self.assertTrue(sink.update("program_roles", RO1, {"designation": "Lead"}, expected=ROLE_SEEN).written)
         self.assertTrue(sink.delete("program_roles", RO1, expected=ROLE_SEEN).written)
         self.assertEqual(self.methods(), ["GET", "PATCH", "GET", "DELETE"])  # a fresh read each time
 
     def test_changed_writes_nothing(self) -> None:
-        sink = self.roles(rec(RO1, **{**ROLE["fields"], "Designation": "Program Lead"}))
-        error = self.fails("airtable_changed", sink.update, "program_roles", RO1, {"Designation": "Lead"}, expected=ROLE_SEEN)
+        sink = self.roles(rec(RO1, **{**ROLE["fields"], "designation": "Program Lead"}))
+        error = self.fails("airtable_changed", sink.update, "program_roles", RO1, {"designation": "Lead"}, expected=ROLE_SEEN)
         self.assertEqual(error.message, "Airtable changed since the last run. Run the sync, then try again.")
-        self.assertEqual(error.details["fields"], ["Designation"])
+        self.assertEqual(error.details["fields"], ["designation"])
         self.assertFalse(ms.is_general_middleware_failure(error))
         self.fails("airtable_changed", sink.delete, "program_roles", RO1, expected=ROLE_SEEN)
         self.assertEqual(self.writes(), [])
 
     def test_a_changed_link_writes_nothing(self) -> None:
-        sink = self.roles(rec(RO1, **{**ROLE["fields"], "Original Program Record ID": [CL2]}))
+        sink = self.roles(rec(RO1, **{**ROLE["fields"], "original_program_record_id": [CL2]}))
         error = self.fails("airtable_changed", sink.delete, "program_roles", RO1, expected=ROLE_SEEN)
-        self.assertEqual(error.details["fields"], ["Original Program Record ID"])
+        self.assertEqual(error.details["fields"], ["original_program_record_id"])
         self.assertEqual(self.writes(), [])
 
     def test_gone_writes_nothing(self) -> None:
@@ -1093,75 +1107,134 @@ class ReadBeforeWriteTests(SinkCase):
         error = self.fails("airtable_record_not_found", sink.delete, "program_roles", RO1, expected=ROLE_SEEN)
         self.assertEqual(error.message, "This row is no longer in the Airtable Program Roles table. Run the sync, then try again.")
         self.assertFalse(ms.is_general_middleware_failure(error))
-        self.fails("airtable_record_not_found", sink.update, "program_roles", RO1, {"Designation": "x"}, expected=ROLE_SEEN)
+        self.fails("airtable_record_not_found", sink.update, "program_roles", RO1, {"designation": "x"}, expected=ROLE_SEEN)
         self.assertEqual(self.writes(), [])
 
     def test_record_id_mismatch_writes_nothing(self) -> None:
-        sink = self.sink({"GET /clusters": [Reply(200, recs(rec(CL1, **{"Record ID": CL2, "Name": "Health"})))]})
-        error = self.fails("record_id_mismatch", sink.update, "clusters", CL1, {"Name": "x"}, expected={"Name": "Health"})
+        sink = self.sink({"GET /clusters": [Reply(200, recs(rec(CL1, **{"record_id": CL2, "name": "Health"})))]})
+        error = self.fails("record_id_mismatch", sink.update, "clusters", CL1, {"name": "x"}, expected={"name": "Health"})
         self.assertEqual(error.message, "This row's Record ID does not match its Airtable id. Nothing was written.")
         self.assertFalse(ms.is_general_middleware_failure(error))
         self.assertEqual(self.writes(), [])
 
     def test_a_missing_record_id_field_is_fine(self) -> None:
-        sink = self.roles(ROLE)  # Airtable leaves an empty field out
-        self.assertTrue(sink.update("program_roles", RO1, {"Designation": "Lead"}, expected={"Designation": "Member"}).written)
+        # Airtable leaves an empty field out: ONE row without it is fine, as
+        # long as the read answers Record ID for some row of the table.
+        bare = rec(RO1, **{k: v for k, v in ROLE["fields"].items() if k != "record_id"})
+        other = rec(CL2, **{**ROLE["fields"], "record_id": CL2, "employee_record_id": [CL1]})
+        sink = self.roles(bare, other)
+        self.assertTrue(sink.update("program_roles", RO1, {"designation": "Lead"}, expected={"designation": "Member"}).written)
+
+    def test_a_record_id_that_no_row_answers_writes_nothing(self) -> None:
+        # The key is not served, or is answered under another name: the
+        # safety rule could not check any row, so nothing is written.
+        role = {k: v for k, v in ROLE["fields"].items() if k != "record_id"}
+        for answered in (role, {**role, "Record ID": CL2}, {**role, "record_id": ""}, {**role, "record_id": []}):
+            with self.subTest(answered=sorted(answered)):
+                sink = self.roles(rec(RO1, **answered))
+                error = self.fails(
+                    "middleware_failed", sink.update, "program_roles", RO1, {"designation": "Lead"}, expected={"designation": "Member"}
+                )
+                self.assertEqual(
+                    error.message, "The middleware did not answer the Record ID of any row in the Airtable Program Roles table."
+                )
+                self.assertEqual(error.details["fields"], ["record_id"])
+                self.assertTrue(ms.is_general_middleware_failure(error))
+                self.fails("middleware_failed", sink.delete, "program_roles", RO1, expected=ROLE_SEEN)
+                self.assertEqual(self.writes(), [])
+        # A created row that can't be checked is not linked (and nothing raises).
+        sink = self.sink({"GET /clusters": [Reply(200, recs(rec(NEW, **{"Record ID": CL2})))]})
+        created = w.WriteResult("create", "clusters", NEW, None, {}, w.WRITTEN)
+        with self.assertLogs(w.logger, level="WARNING"):
+            self.assertIsNone(w.AirtableWriter(sink).linkable_row_id(created))
+        # An empty table, and a read that does not ask for Record ID, are not failures.
+        sink = self.sink({"GET /clusters": [Reply(200, recs()), Reply(200, recs(rec(CL1, name="Health")))]})
+        self.assertEqual(sink.read_table("clusters", ["name", "record_id"]), [])
+        self.assertEqual(sink.read_table("clusters", ["name"]), [{"id": CL1, "fields": {"name": "Health"}}])
+
+    def test_record_id_is_asked_for_even_when_the_key_list_loses_it(self) -> None:
+        # What switched the rule off at the merge: the key was not in the
+        # list, so it was quietly not asked for. Now the read raises.
+        documented = airtable_reader.MIDDLEWARE_DOCUMENTED_FIELDS
+        sink = self.sink({"GET /clusters": [Reply(200, recs(CLUSTER))], "PATCH /clusters": [Reply(200, recs(CLUSTER))]})
+        with mock.patch.dict(documented, {"clusters": documented["clusters"] - {ms.RECORD_ID_FIELD}}):
+            with self.assertRaises(ValueError):
+                sink.update("clusters", CL1, {"name": "New"}, expected={"name": "Health"})
+            with self.assertRaises(ValueError):
+                w.AirtableWriter(sink).locate("clusters", CL1, ["name"])
+            with self.assertRaises(ValueError):
+                w.AirtableWriter(sink).find_named("clusters", "Health")
+        self.assertEqual(self.adapter.sent, [])
+
+    def test_an_update_never_sends_origin(self) -> None:
+        # Origin is set once, by the create: no PATCH carries it.
+        program = rec(PR1, **{"record_id": PR1, "name": "Rural Clinics", "origin": "Airtable"})
+        sink = self.everything_live({"GET /clusters": [Reply(200, recs(CLUSTER))], "GET /programs": [Reply(200, recs(program))]})
+        for entity, rid in (("clusters", CL1), ("programs", PR1)):
+            self.assertIn(ms.ORIGIN_FIELD, ms.ENTITIES[entity].create)
+            self.assertNotIn(ms.ORIGIN_FIELD, ms.ENTITIES[entity].update)
+            error = self.fails("field_not_writable", sink.update, entity, rid, {"origin": "Hub"}, expected={"origin": "Airtable"})
+            self.assertEqual(error.details["fields"], ["origin"])
+            body = {"records": [{"id": rid, "fields": {"origin": "Hub"}}]}
+            with self.assertRaises(ValueError):  # the backstop of `_send` too
+                sink._send("PATCH", entity, body=body)
+        self.assertEqual(self.adapter.sent, [])
 
     def test_expected_is_required(self) -> None:
         sink = self.roles(ROLE)
-        for expected in ({}, None, [("Designation", "Member")]):
+        for expected in ({}, None, [("designation", "Member")]):
             with self.assertRaises(ValueError):
-                sink.update("program_roles", RO1, {"Designation": "Lead"}, expected=expected)
+                sink.update("program_roles", RO1, {"designation": "Lead"}, expected=expected)
             with self.assertRaises(ValueError):
                 sink.delete("program_roles", RO1, expected=expected)
         with self.assertRaises(TypeError):
             sink.delete("program_roles", RO1)
         with self.assertRaises(TypeError):
-            sink.update("program_roles", RO1, {"Designation": "Lead"})
+            sink.update("program_roles", RO1, {"designation": "Lead"})
         with self.assertRaises(ValueError):  # not a field the middleware returns
             sink.delete("program_roles", RO1, expected={**ROLE_SEEN, "Budget": 1})
         self.assertEqual(self.adapter.sent, [])
 
     def test_an_update_must_check_every_field_it_writes(self) -> None:
-        program = rec(PR1, **{"Record ID": PR1, "Name": "Rural Clinics", "Cluster Record ID": [CL1], "Origin": "Hub"})
+        program = rec(PR1, **{"record_id": PR1, "name": "Rural Clinics", "cluster_record_id": [CL1], "origin": "Hub"})
         sink = self.everything_live({"GET /programs": [Reply(200, recs(program))], "PATCH /programs": [Reply(200, recs(program))],
                                      "GET /program-roles": [Reply(200, recs(ROLE))], "PATCH /program-roles": [Reply(200, recs(ROLE))]})
-        seen = {"Name": "Rural Clinics", "Cluster Record ID": [CL1], "Origin": "Hub", "Record ID": PR1}
+        seen = {"name": "Rural Clinics", "cluster_record_id": [CL1], "origin": "Hub", "record_id": PR1}
         unchecked = [
-            ("programs", PR1, {"Name": "x"}, {"Origin": "Hub"}),
-            ("programs", PR1, {"Name": "x", "Origin": "Hub"}, {"Name": "Rural Clinics"}),
-            ("programs", PR1, {"Cluster Record ID": [CL2]}, {"Name": "Rural Clinics", "Origin": "Hub"}),
-            ("programs", PR1, {"Name": "x"}, {"Record ID": PR1}),  # Record ID alone never suffices
-            ("program_roles", RO1, {"Designation": "Lead"}, {"Record ID": RO1}),
-            ("program_roles", RO1, {"Designation": "Lead"}, {"Employee Record ID": EM1, "Original Program Record ID": PR1}),
+            ("programs", PR1, {"name": "x"}, {"origin": "Hub"}),
+            ("programs", PR1, {"name": "x", "cluster_record_id": [CL2]}, {"name": "Rural Clinics"}),
+            ("programs", PR1, {"cluster_record_id": [CL2]}, {"name": "Rural Clinics", "origin": "Hub"}),
+            ("programs", PR1, {"name": "x"}, {"record_id": PR1}),  # Record ID alone never suffices
+            ("program_roles", RO1, {"designation": "Lead"}, {"record_id": RO1}),
+            ("program_roles", RO1, {"designation": "Lead"}, {"employee_record_id": EM1, "original_program_record_id": PR1}),
         ]
         for entity, rid, values, expected in unchecked:
             with self.assertRaises(ValueError, msg=repr((values, expected))):
                 sink.update(entity, rid, values, expected=expected)
         self.assertEqual(self.adapter.sent, [])  # not even the read
-        self.assertTrue(sink.update("programs", PR1, {"Name": "x"}, expected=seen).written)  # more than is written is fine
+        self.assertTrue(sink.update("programs", PR1, {"name": "x"}, expected=seen).written)  # more than is written is fine
         self.assertEqual(self.methods(), ["GET", "PATCH"])
 
     def test_a_delete_must_check_the_whole_row(self) -> None:
-        role = rec(RO1, **{**ROLE["fields"], "Record ID": RO1})
+        role = rec(RO1, **{**ROLE["fields"], "record_id": RO1})
         sink = self.everything_live({"GET /program-roles": [Reply(200, recs(role))], "DELETE /program-roles": [Reply(200, deleted(RO1))]})
         partial = [
-            {"Record ID": RO1},  # Record ID alone never suffices
-            {"Designation": "Member"},
-            {"Employee Record ID": EM1, "Original Program Record ID": PR1},
-            {"Employee Record ID": EM1, "Designation": "Member"},
-            {"Original Program Record ID": PR1, "Designation": "Member", "Record ID": RO1},
-            {"Program": "Rural Clinics", "Record ID": RO1},
+            {"record_id": RO1},  # Record ID alone never suffices
+            {"designation": "Member"},
+            {"employee_record_id": EM1, "original_program_record_id": PR1},
+            {"employee_record_id": EM1, "designation": "Member"},
+            {"original_program_record_id": PR1, "designation": "Member", "record_id": RO1},
+            {"program": "Rural Clinics", "record_id": RO1},
         ]
         for expected in partial:
             with self.assertRaises(ValueError, msg=repr(expected)):
                 sink.delete("program_roles", RO1, expected=expected)
         self.assertEqual(self.adapter.sent, [])  # not even the read
-        self.assertTrue(sink.delete("program_roles", RO1, expected={**ROLE_SEEN, "Record ID": RO1}).written)
-        self.assertEqual(ms.ENTITIES["program_roles"].delete_expected, ("Employee Record ID", "Original Program Record ID", "Designation"))
+        self.assertTrue(sink.delete("program_roles", RO1, expected={**ROLE_SEEN, "record_id": RO1}).written)
+        self.assertEqual(ms.ENTITIES["program_roles"].delete_expected, ("employee_record_id", "original_program_record_id", "designation"))
 
     def test_record_id_mismatch_on_the_delete_path(self) -> None:
-        sink = self.roles(rec(RO1, **{**ROLE["fields"], "Record ID": CL2}))
+        sink = self.roles(rec(RO1, **{**ROLE["fields"], "record_id": CL2}))
         error = self.fails("record_id_mismatch", sink.delete, "program_roles", RO1, expected=ROLE_SEEN)
         self.assertEqual(error.message, "This row's Record ID does not match its Airtable id. Nothing was written.")
         self.assertEqual(error.details["row_id"], RO1)
@@ -1173,29 +1246,29 @@ class ReadBeforeWriteTests(SinkCase):
             return rec(RO1, **{k: v for k, v in {**ROLE["fields"], **changes}.items() if v is not ...})
 
         same = [
-            ({"Employee Record ID": EM1}, {"Employee Record ID": [EM1]}),
-            ({"Employee Record ID": [EM1]}, {"Employee Record ID": EM1}),
-            ({"Employee Record ID": f" {EM1} "}, {"Employee Record ID": [EM1]}),
-            ({"Employee Record ID": [EM1, PR1]}, {"Employee Record ID": [PR1, EM1]}),
-            ({"Employee Record ID": f"{EM1}, {PR1}"}, {"Employee Record ID": [PR1, EM1]}),
-            ({"Designation": " Member "}, {"Designation": "Member"}),
+            ({"employee_record_id": EM1}, {"employee_record_id": [EM1]}),
+            ({"employee_record_id": [EM1]}, {"employee_record_id": EM1}),
+            ({"employee_record_id": f" {EM1} "}, {"employee_record_id": [EM1]}),
+            ({"employee_record_id": [EM1, PR1]}, {"employee_record_id": [PR1, EM1]}),
+            ({"employee_record_id": f"{EM1}, {PR1}"}, {"employee_record_id": [PR1, EM1]}),
+            ({"designation": " Member "}, {"designation": "Member"}),
         ]
         for seen, live in same:
             sink = self.roles(row(**live))
             self.assertTrue(sink.delete("program_roles", RO1, expected={**ROLE_SEEN, **seen}).written, (seen, live))
         for empty in (None, "", "  ", []):
-            sink = self.roles(rec(RO1))  # every cell is empty: Airtable leaves them out
-            all_empty = {"Employee Record ID": empty, "Original Program Record ID": empty, "Designation": empty if empty != [] else None}
+            sink = self.roles(rec(RO1, record_id=RO1))  # every other cell is empty: Airtable leaves them out
+            all_empty = {"employee_record_id": empty, "original_program_record_id": empty, "designation": empty if empty != [] else None}
             self.assertTrue(sink.delete("program_roles", RO1, expected=all_empty).written)
             for live in ([], "", None):
-                sink = self.roles(row(**{"Employee Record ID": live}))
-                self.assertTrue(sink.delete("program_roles", RO1, expected={**ROLE_SEEN, "Employee Record ID": empty}).written)
+                sink = self.roles(row(**{"employee_record_id": live}))
+                self.assertTrue(sink.delete("program_roles", RO1, expected={**ROLE_SEEN, "employee_record_id": empty}).written)
         different = [
-            ({"Employee Record ID": EM1}, {"Employee Record ID": [EM1, PR1]}),
-            ({"Employee Record ID": []}, {"Employee Record ID": [EM1]}),
-            ({"Designation": "Member"}, {"Designation": ...}),  # the cell was emptied
-            ({"Designation": "member"}, {"Designation": "Member"}),
-            ({"Program": "A"}, {"Program": "B"}),  # not a field the Hub writes: compared as text
+            ({"employee_record_id": EM1}, {"employee_record_id": [EM1, PR1]}),
+            ({"employee_record_id": []}, {"employee_record_id": [EM1]}),
+            ({"designation": "Member"}, {"designation": ...}),  # the cell was emptied
+            ({"designation": "member"}, {"designation": "Member"}),
+            ({"program": "A"}, {"program": "B"}),  # not a field the Hub writes: compared as text
         ]
         for seen, live in different:
             sink = self.roles(row(**live))
@@ -1219,16 +1292,16 @@ class CallCase(SinkCase):
         return self.sink({"GET /program-roles": [Reply(200, recs(ROLE))], f"{method} /program-roles": list(replies)}, profile=profile)
 
     def patch(self, sink):
-        return lambda: sink.update("clusters", CL1, {"Name": "New", "Origin": "Hub"}, expected=CLUSTER_SEEN)
+        return lambda: sink.update("clusters", CL1, {"name": "New"}, expected=CLUSTER_SEEN)
 
     def delete(self, sink):
         return lambda: sink.delete("program_roles", RO1, expected=ROLE_SEEN)
 
     def post(self, sink):
-        return lambda: sink.create("clusters", {"Name": "New", "Origin": "Hub"})
+        return lambda: sink.create("clusters", {"name": "New", "origin": "Hub"})
 
     def get(self, sink):
-        return lambda: sink.read_table("clusters", ["Name", "Origin"])
+        return lambda: sink.read_table("clusters", ["name", "origin"])
 
 
 class ErrorTests(CallCase):
@@ -1244,43 +1317,43 @@ class ErrorTests(CallCase):
         for method, call in (("POST", self.post), ("PATCH", self.patch)):
             error = self.fails("field_not_writable", call(self.cluster_sink(method, Reply(403, FIELDS_403))))
             # "Budget" is the middleware's word, not a field the Hub sent.
-            self.assertEqual(error.details["fields"], ["Origin"])
-            self.assertEqual(error.message, "The middleware does not let the Hub write 'Origin' in the Airtable Clusters table.")
+            self.assertEqual(error.details["fields"], ["name"])
+            self.assertEqual(error.message, "The middleware does not let the Hub write 'Name' in the Airtable Clusters table.")
             self.assertFalse(ms.is_general_middleware_failure(error))
             self.assertEqual(self.writes(), [method])
 
     def test_403_fields_not_allowed_on_a_read_is_general(self) -> None:
         sink = self.sink({"GET /clusters": [Reply(403, FIELDS_403)]})
         error = self.fails("middleware_failed", self.get(sink))
-        self.assertEqual(error.message, "The middleware does not let the Hub read 'Origin' in the Airtable Clusters table.")
-        self.assertEqual(error.details["fields"], ["Origin"])
+        self.assertEqual(error.message, "The middleware does not let the Hub read 'Name' in the Airtable Clusters table.")
+        self.assertEqual(error.details["fields"], ["name"])
         self.assertTrue(ms.is_general_middleware_failure(error))
         error = self.fails("middleware_failed", self.patch(sink))  # the read before a write too
         self.assertEqual(self.writes(), [])
 
     def test_403_records_on_patch_and_delete(self) -> None:
-        program = rec(PR1, **{"Record ID": PR1, "Name": "Rural Clinics"})
+        program = rec(PR1, **{"record_id": PR1, "name": "Rural Clinics"})
         sink = self.sink({"GET /programs": [Reply(200, recs(program))], "PATCH /programs": [Reply(403, RECORDS_403)]})
-        error = self.fails("record_outside_view", sink.update, "programs", PR1, {"Name": "x"}, expected={"Name": "Rural Clinics"})
+        error = self.fails("record_outside_view", sink.update, "programs", PR1, {"name": "x"}, expected={"name": "Rural Clinics"})
         self.assertEqual(error.message, "This program is not in the Airtable view the Hub syncs, so the Hub can't change it.")
         self.assertFalse(ms.is_general_middleware_failure(error))
         self.assertFalse(ms.stops_job(error))
 
     def test_403_records_is_the_view_rule_only_for_programs_with_ids(self) -> None:
-        program = rec(PR1, **{"Record ID": PR1, "Name": "Rural Clinics"})
+        program = rec(PR1, **{"record_id": PR1, "name": "Rural Clinics"})
         for records in ([], None, "all", {}):  # names no record
             reply = Reply(403, {"detail": {"error": "RECORDS_NOT_IN_VIEW", "records": records}})
             sink = self.sink({"GET /programs": [Reply(200, recs(program))], "PATCH /programs": [reply]})
-            error = self.fails("middleware_refused", sink.update, "programs", PR1, {"Name": "x"}, expected={"Name": "Rural Clinics"})
+            error = self.fails("middleware_refused", sink.update, "programs", PR1, {"name": "x"}, expected={"name": "Rural Clinics"})
             self.assertEqual(error.message, "The middleware refused this change on the Airtable Programs table.")
         # Only programs are read through a view.
         self.fails("middleware_refused", self.patch(self.cluster_sink("PATCH", Reply(403, RECORDS_403))))
         self.fails("middleware_refused", self.delete(self.role_sink("DELETE", Reply(403, RECORDS_403))))
         sink = self.role_sink("PATCH", Reply(403, RECORDS_403))
-        self.fails("middleware_refused", sink.update, "program_roles", RO1, {"Designation": "Lead"}, expected=ROLE_SEEN)
+        self.fails("middleware_refused", sink.update, "program_roles", RO1, {"designation": "Lead"}, expected=ROLE_SEEN)
         with mock.patch.object(ms, "PROGRAM_CREATE_ENABLED", True):
             sink = self.sink({"POST /programs": [Reply(403, RECORDS_403)]})
-            self.fails("middleware_refused", sink.create, "programs", {"Name": "Rural Clinics"})
+            self.fails("middleware_refused", sink.create, "programs", {"name": "Rural Clinics"})
 
     def test_an_unrecognised_403_on_a_read_is_general(self) -> None:
         for reply in (Reply(403, {"detail": "Forbidden"}), Reply(403, {"detail": {"error": "SOMETHING_NEW"}}),
@@ -1294,7 +1367,7 @@ class ErrorTests(CallCase):
             error = self.fails("middleware_failed", self.patch(sink))  # the read before a write too
             self.assertEqual(self.writes(), [])
         sink = self.sink({"GET /programs": [Reply(403, RECORDS_403)]})
-        error = self.fails("middleware_failed", sink.read_table, "programs", ["Name"])
+        error = self.fails("middleware_failed", sink.read_table, "programs", ["name"])
         self.assertEqual(error.message, "The middleware answered HTTP 403 while reading the Airtable Programs table.")
 
     def test_any_other_403_is_never_general(self) -> None:
@@ -1302,7 +1375,7 @@ class ErrorTests(CallCase):
             Reply(403, {"detail": "Forbidden"}),
             Reply(403, {"detail": {"error": "SOMETHING_NEW"}}),
             Reply(403, raw=b"<html>forbidden</html>"),
-            Reply(403, {"detail": {"error": "FIELDS_NOT_ALLOWED_V2", "fields": ["Origin"]}}),
+            Reply(403, {"detail": {"error": "FIELDS_NOT_ALLOWED_V2", "fields": ["origin"]}}),
         ]
         for reply in bodies:
             for method, call in (("PATCH", self.patch), ("POST", self.post)):
@@ -1325,12 +1398,12 @@ class ErrorTests(CallCase):
 
     def test_a_program_that_is_gone_is_gone_from_the_view(self) -> None:
         text = "This program is no longer in the Airtable view the Hub syncs. Run the sync, then try again."
-        program = rec(PR1, **{"Record ID": PR1, "Name": "Rural Clinics"})
+        program = rec(PR1, **{"record_id": PR1, "name": "Rural Clinics"})
         sink = self.sink({"GET /programs": [Reply(200, recs(program))], "PATCH /programs": [Reply(404, {"detail": "Not Found"})]})
-        error = self.fails("airtable_record_not_found", sink.update, "programs", PR1, {"Name": "x"}, expected={"Name": "Rural Clinics"})
+        error = self.fails("airtable_record_not_found", sink.update, "programs", PR1, {"name": "x"}, expected={"name": "Rural Clinics"})
         self.assertEqual(error.message, text)
         sink = self.sink({"GET /programs": [Reply(200, recs())]})  # the read before the write does not find it
-        error = self.fails("airtable_record_not_found", sink.update, "programs", PR1, {"Name": "x"}, expected={"Name": "Rural Clinics"})
+        error = self.fails("airtable_record_not_found", sink.update, "programs", PR1, {"name": "x"}, expected={"name": "Rural Clinics"})
         self.assertEqual(error.message, text)
         self.assertFalse(ms.is_general_middleware_failure(error))
         for entity, label in (("clusters", "Clusters"), ("users", "Users"), ("program_roles", "Program Roles")):
@@ -1523,7 +1596,7 @@ class UnconfirmedTests(CallCase):
         self.fails("middleware_failed", self.get(sink))
 
     def test_a_200_that_does_not_name_the_record(self) -> None:
-        patch_bodies = (Reply(200, raw=b"ok"), Reply(200, recs()), Reply(200, recs(rec(CL2, Name="x"))), Reply(200, {"data": []}),
+        patch_bodies = (Reply(200, raw=b"ok"), Reply(200, recs()), Reply(200, recs(rec(CL2, name="x"))), Reply(200, {"data": []}),
                         Reply(200, [1]), Reply(200, recs("x", 5)), Reply(200, recs(rec(CL1 + "\n"))))
         for reply in patch_bodies:
             sink = self.cluster_sink("PATCH", reply)
@@ -1572,7 +1645,7 @@ class ProfileTests(CallCase):
         for profile, timeout in (("run", (10, 120)), ("click", (5, 20))):
             sink = self.cluster_sink("PATCH", Reply(200, recs(CLUSTER)), profile=profile)
             self.patch(sink)()
-            sink.read_table("clusters", ["Name"])
+            sink.read_table("clusters", ["name"])
             self.assertEqual(self.timeouts(), {timeout}, profile)
             sink = self.role_sink("DELETE", Reply(200, deleted(RO1)), profile=profile)
             self.delete(sink)()
@@ -1594,7 +1667,7 @@ class ProfileTests(CallCase):
         self.assertEqual((self.sleeps, self.writes()), ([30, 30, 30], ["PATCH"] * 4))
 
         sink = self.sink({"GET /clusters": [busy, Reply(200, recs(CLUSTER))]})
-        self.assertEqual(len(sink.read_table("clusters", ["Name"])), 1)
+        self.assertEqual(len(sink.read_table("clusters", ["name"])), 1)
         self.assertEqual(self.sleeps, [30])
 
     def test_run_backs_off_5_15_45(self) -> None:
@@ -1611,7 +1684,7 @@ class ProfileTests(CallCase):
             self.assertEqual((self.sleeps, self.writes()), ([5, 15, 45], ["DELETE"] * 4))
 
             sink = self.sink({"GET /clusters": [failure, Reply(200, recs(CLUSTER))]})
-            sink.read_table("clusters", ["Name"])
+            sink.read_table("clusters", ["name"])
             self.assertEqual(self.sleeps, [5])
 
     def test_run_counts_429_and_502_apart(self) -> None:
@@ -1649,7 +1722,7 @@ class ProfileTests(CallCase):
             self.assertEqual((self.sleeps, self.writes()), ([2], ["DELETE", "DELETE"]))
 
             sink = self.sink({"GET /clusters": [failure, Reply(200, recs(CLUSTER))]}, profile="click")
-            sink.read_table("clusters", ["Name"])
+            sink.read_table("clusters", ["name"])
             self.assertEqual((self.sleeps, self.methods()), ([2], ["GET", "GET"]))
 
     def test_click_never_retries_a_connection_error(self) -> None:
@@ -1728,7 +1801,7 @@ class PostTests(CallCase):
             Reply(201, {"ok": True}),
             Reply(201, recs()),
             Reply(201, recs(rec(NEW), rec(CL2))),  # not exactly the one record sent
-            Reply(201, recs({"fields": {"Name": "New"}})),
+            Reply(201, recs({"fields": {"name": "New"}})),
             Reply(201, recs(rec("rec123"))),
             Reply(201, recs(rec("../clusters"))),
             Reply(201, recs("recN1e2W3n4E5w6N7")),
@@ -1743,7 +1816,7 @@ class PostTests(CallCase):
 
     def test_200_and_201_both_create(self) -> None:
         for status in (200, 201):
-            result = self.post(self.cluster_sink("POST", Reply(status, recs(rec(NEW, Name="New")))))()
+            result = self.post(self.cluster_sink("POST", Reply(status, recs(rec(NEW, name="New")))))()
             self.assertEqual((result.row_id, result.status), (NEW, "written"))
 
     def test_retried_on_a_connect_timeout(self) -> None:
@@ -1870,7 +1943,7 @@ class SecretTests(CallCase):
             requests.exceptions.ReadTimeout(f"read {KEY}"),
             requests.exceptions.RequestException(f"odd {KEY}"),
             *(Reply(status, leaky) for status in (302, 400, 401, 403, 404, 405, 422, 429, 500, 502, 503)),
-            Reply(403, {"detail": {"error": "FIELDS_NOT_ALLOWED", "fields": [KEY, "Origin"]}}),
+            Reply(403, {"detail": {"error": "FIELDS_NOT_ALLOWED", "fields": [KEY, "origin"]}}),
             Reply(200, raw=f"<html>{KEY}</html>".encode()),
             Reply(201, raw=f"<html>{KEY}</html>".encode()),
             Reply(200, {"records": [{"id": KEY}]}),
@@ -1949,8 +2022,8 @@ class SecretTests(CallCase):
 
     def test_validation_messages_are_clean(self) -> None:
         sink = self.sink()
-        self.fails("invalid_value", sink.create, "clusters", {"Name": ""})
-        self.fails("delete_not_allowed", sink.delete, "clusters", CL1, expected={"Name": "x"})
+        self.fails("invalid_value", sink.create, "clusters", {"name": ""})
+        self.fails("delete_not_allowed", sink.delete, "clusters", CL1, expected={"name": "x"})
         self.assertNotIn(KEY, repr(sink.config))
 
 
@@ -2012,6 +2085,305 @@ class WiredTests(unittest.TestCase):
 
         self.assertIs(ms.PROGRAM_CREATE_ENABLED, False)
         self.assertIs(designations.DESIGNATION_OPTIONS_READY, False)
+
+
+# ---------------------------------------------------------
+# Field keys on the write side (MW41)
+# ---------------------------------------------------------
+
+# Every Airtable field name the Hub knows (the labels), and every key.
+_LABELS = frozenset(airtable_reader.MIDDLEWARE_FIELD_LABELS.values())
+_KEYS = frozenset(k for keys in airtable_reader.MIDDLEWARE_DOCUMENTED_FIELDS.values() for k in keys)
+
+
+class FieldKeyTests(SinkCase):
+    """What leaves the sink names fields by the middleware's KEYS only: the
+    query of every GET, the fields of every POST and PATCH. Record-id fields
+    are arrays (MW17)."""
+
+    def assert_keys_only(self, entity: str, names) -> None:
+        documented = airtable_reader.MIDDLEWARE_DOCUMENTED_FIELDS[entity]
+        for name in names:
+            self.assertIn(name, documented, f"{name!r} is not a key of {entity}")
+            self.assertNotIn(name, _LABELS - _KEYS, f"{name!r} is an Airtable field name, not a key")
+
+    def assert_every_get_by_key(self, entity: str) -> None:
+        gets = [i for i, (request, _) in enumerate(self.adapter.sent) if request.method == "GET"]
+        self.assertTrue(gets)
+        for i in gets:
+            names = [v for k, v in self.query(i)]
+            self.assertEqual({k for k, v in self.query(i)}, {"fields"})
+            self.assert_keys_only(entity, names)
+
+    def created_fields(self, entity: str) -> dict:
+        (record,) = self.body()["records"]
+        self.assertEqual(set(record), {"fields"})
+        self.assert_keys_only(entity, record["fields"])
+        return record["fields"]
+
+    def updated_fields(self, entity: str, rid: str) -> dict:
+        (record,) = self.body()["records"]
+        self.assertEqual(record["id"], rid)
+        self.assert_keys_only(entity, record["fields"])
+        return record["fields"]
+
+    # -- create ----------------------------------------------------------
+
+    def test_a_cluster_is_created_with_name_and_origin_hub(self) -> None:
+        sink = self.sink({"GET /clusters": [Reply(200, recs())], "POST /clusters": [Reply(201, recs(rec(NEW, name="Health")))]})
+        result = w.AirtableWriter(sink).create_scope("clusters", "Health")
+        self.assertEqual(result.row_id, NEW)
+        self.assertEqual(self.created_fields("clusters"), {"name": "Health", "origin": "Hub"})
+        self.assert_every_get_by_key("clusters")
+
+    def test_a_program_is_created_with_name_clusters_as_an_array_and_origin_hub(self) -> None:
+        sink = self.sink(
+            {"GET /programs": [Reply(200, recs())], "POST /programs": [Reply(201, recs(rec(NEW, cluster_record_id=[CL1])))]}
+        )
+        with mock.patch.object(ms, "PROGRAM_CREATE_ENABLED", True):
+            w.AirtableWriter(sink).create_scope("programs", "Rural Clinics", [CL1])
+        self.assertEqual(
+            self.created_fields("programs"), {"name": "Rural Clinics", "cluster_record_id": [CL1], "origin": "Hub"}
+        )
+        self.assert_every_get_by_key("programs")
+
+    def test_a_user_is_created_with_first_and_last_name_never_name(self) -> None:
+        sink = self.sink({"POST /users": [Reply(201, recs(rec(NEW)))]})
+        sink.create(
+            "users",
+            {"first_name": "Jane", "last_name": "Doe", "work_email": "jane@example.org", "alias_email": "jdoe@example.org"},
+        )
+        fields = self.created_fields("users")
+        self.assertEqual(
+            fields,
+            {"first_name": "Jane", "last_name": "Doe", "work_email": "jane@example.org", "alias_email": "jdoe@example.org"},
+        )
+        self.assertNotIn("name", fields)
+
+    def test_a_program_roles_row_is_created_with_the_three_keys_ids_as_arrays(self) -> None:
+        sink = self.sink(
+            {"GET /program-roles": [Reply(200, recs())], "POST /program-roles": [Reply(201, recs(rec(NEW)))]}
+        )
+        w.AirtableWriter(sink).create_program_role(EM1, PR1, "Program Lead")
+        self.assertEqual(
+            self.created_fields("program_roles"),
+            {"employee_record_id": [EM1], "original_program_record_id": [PR1], "designation": "Program Lead"},
+        )
+        self.assert_every_get_by_key("program_roles")
+
+    # -- update ----------------------------------------------------------
+
+    def test_a_scope_name_update_sends_only_the_name_key(self) -> None:
+        sink = self.sink({"GET /clusters": [Reply(200, recs(CLUSTER))], "PATCH /clusters": [Reply(200, recs(rec(CL1, name="New")))]})
+        writer = w.AirtableWriter(sink)
+        writer.update_located(writer.locate("clusters", CL1, ["name"]), {"name": "New"})
+        self.assertEqual(self.updated_fields("clusters", CL1), {"name": "New"})
+        self.assert_every_get_by_key("clusters")
+
+    def test_a_cluster_link_update_sends_the_whole_list_as_an_array(self) -> None:
+        program = rec(PR1, record_id=PR1, cluster_record_id=[CL1])
+        sink = self.sink({"GET /programs": [Reply(200, recs(program))], "PATCH /programs": [Reply(200, recs(rec(PR1)))]})
+        writer = w.AirtableWriter(sink)
+        writer.update_located(writer.locate("programs", PR1, ["cluster_record_ids"]), {"cluster_record_ids": [CL1, CL2]})
+        self.assertEqual(self.updated_fields("programs", PR1), {"cluster_record_id": [CL1, CL2]})
+        self.assert_every_get_by_key("programs")
+
+    def test_a_program_roles_update_sends_the_designation_alone(self) -> None:
+        sink = self.sink({"GET /program-roles": [Reply(200, recs(ROLE))], "PATCH /program-roles": [Reply(200, recs(rec(RO1)))]})
+        writer = w.AirtableWriter(sink)
+        row = writer.locate_pair(EM1, PR1)
+        writer.update_located(row, {"designation": "Program Lead"})
+        self.assertEqual(self.updated_fields("program_roles", RO1), {"designation": "Program Lead"})
+        self.assert_every_get_by_key("program_roles")
+        # Any other Program Roles field: refused before any HTTP call (MW15).
+        sent = len(self.adapter.sent)
+        error = self.fails("field_not_writable", writer.update_located, row, {"employee_record_id": [CL1]})
+        self.assertEqual(error.details["fields"], ["employee_record_id"])
+        self.assertEqual(len(self.adapter.sent), sent)
+
+    # -- delete ----------------------------------------------------------
+
+    def test_a_program_roles_delete_reads_by_key_and_sends_only_the_id(self) -> None:
+        sink = self.sink({"GET /program-roles": [Reply(200, recs(ROLE))], "DELETE /program-roles": [Reply(200, deleted(RO1))]})
+        writer = w.AirtableWriter(sink)
+        writer.delete_located(writer.locate_pair(EM1, PR1))
+        self.assertEqual(self.methods(), ["GET", "GET", "DELETE"])
+        self.assertEqual(self.query(), [("ids", RO1)])
+        self.assertIsNone(self.request().body)
+        self.assert_every_get_by_key("program_roles")
+        fresh = [v for k, v in self.query(1)]
+        self.assertEqual(
+            sorted(fresh), sorted(["employee_record_id", "original_program_record_id", "designation", "record_id"])
+        )
+
+    # -- old names -------------------------------------------------------
+
+    def test_an_old_field_name_is_refused_before_any_http_call(self) -> None:
+        sink = self.sink({})
+        error = self.fails(
+            "field_not_writable",
+            sink.create,
+            "program_roles",
+            {"Employee Record ID": [EM1], "Original Program Record ID": [PR1], "Designation": "Lead"},
+        )
+        self.assertEqual(error.details["fields"], ["Employee Record ID", "Original Program Record ID", "Designation"])
+        self.fails("field_not_writable", sink.update, "program_roles", RO1, {"Designation": "Lead"}, expected={"Designation": "Member"})
+        self.fails(
+            "field_not_writable", sink.update, "programs", PR1, {"Cluster Record ID": [CL1]}, expected={"Cluster Record ID": []}
+        )
+        self.fails("field_not_writable", sink.create, "clusters", {"Name": "Health", "Origin": "Hub"})
+        with self.assertRaises(ValueError):
+            sink.read_table("program_roles", ["Designation"])
+        with self.assertRaises(ValueError):
+            sink.delete(
+                "program_roles", RO1,
+                expected={"Employee Record ID": [EM1], "Original Program Record ID": [PR1], "Designation": "Member"},
+            )
+        with self.assertRaises(ValueError):  # the writer knows only logical names
+            w.AirtableWriter(sink).cells("program_roles", {"Designation": "Lead"})
+        self.assertEqual(self.adapter.sent, [])
+
+    # -- the Record ID safety rule (C-2) ---------------------------------
+
+    def test_a_row_is_located_by_its_record_id_key(self) -> None:
+        sink = self.sink({"GET /clusters": [Reply(200, recs(CLUSTER))]})
+        row = w.AirtableWriter(sink).locate("clusters", CL1, ["name"])
+        self.assertEqual((row.row_id, row.value("name")), (CL1, "Health"))
+        self.assertEqual(self.query(), [("fields", "name"), ("fields", "record_id")])
+
+    def test_a_record_id_that_differs_from_the_row_id_writes_nothing(self) -> None:
+        other = rec(CL1, record_id=CL2, name="Health", origin="Hub")
+        sink = self.sink({"GET /clusters": [Reply(200, recs(other))]})
+        self.fails("record_id_mismatch", sink.update, "clusters", CL1, {"name": "New"}, expected={"name": "Health"})
+        self.assertEqual(self.writes(), [])
+        self.assertIn(("fields", "record_id"), self.query())
+
+    def test_a_created_row_is_linked_only_when_its_record_id_is_its_own_id(self) -> None:
+        cases = [
+            ("clusters", "GET /clusters", NEW, NEW),
+            ("clusters", "GET /clusters", CL2, None),
+            ("program_roles", "GET /program-roles", [NEW], NEW),
+            ("program_roles", "GET /program-roles", [CL2], None),
+        ]
+        for entity, path, shown, expected in cases:
+            with self.subTest(entity=entity, shown=shown):
+                sink = self.sink({path: [Reply(200, recs(rec(NEW, record_id=shown)))]})
+                created = w.WriteResult("create", entity, NEW, None, {}, w.WRITTEN)
+                self.assertEqual(w.AirtableWriter(sink).linkable_row_id(created), expected)
+                self.assertEqual(self.query(), [("fields", "record_id")])
+
+    # -- texts -----------------------------------------------------------
+
+    def assert_label_text(self, error: AirtableSyncError, text: str) -> None:
+        self.assertEqual(error.message, text)
+        for key in _KEYS - _LABELS:
+            self.assertNotIn(f"'{key}'", error.message)
+
+    def test_every_text_that_names_a_field_shows_its_label(self) -> None:
+        sink = self.sink({})
+        writer = w.AirtableWriter(sink)
+        role = {"employee_record_id": [EM1], "original_program_record_id": [PR1], "designation": "Lead"}
+        # The sink's value checks.
+        error = self.fails("invalid_value", sink.create, "program_roles", {**role, "designation": " "})
+        self.assert_label_text(error, "The value for the Airtable field 'Designation' must not be blank.")
+        self.assertEqual(error.details["field"], "designation")  # details keep the key
+        error = self.fails("invalid_value", sink.create, "program_roles", {**role, "employee_record_id": [EM1, CL1]})
+        self.assert_label_text(error, "The value for the Airtable field 'Employee Record ID' must be exactly one record id.")
+        error = self.fails("invalid_value", sink.create, "clusters", {"name": 5, "origin": "Hub"})
+        self.assert_label_text(error, "The value for the Airtable field 'Name' must be text.")
+        error = self.fails("invalid_value", sink.update, "programs", PR1, {"cluster_record_id": 5}, expected={"cluster_record_id": []})
+        self.assert_label_text(
+            error, "The value for the Airtable field 'Cluster Record ID' must be a record id or a list of record ids."
+        )
+        # The sink's field check.
+        error = self.fails("field_not_writable", sink.create, "users", {"name": "Jane Doe", "work_email": "j@example.org"})
+        self.assert_label_text(error, "The middleware does not let the Hub write 'Name' in the Airtable Users table.")
+        self.assertEqual(error.details["fields"], ["name"])
+        # The writer's own checks.
+        error = self.fails("field_not_writable", writer.cells, "users", {"name": "Jane"})
+        self.assert_label_text(error, "The middleware does not let the Hub write 'Name' in the Airtable Users table.")
+        error = self.fails(
+            "invalid_value", writer.cells, "program_roles",
+            {"employee_record_id": [], "program_record_id": [PR1], "designation": "Lead"},
+        )
+        self.assert_label_text(error, "The value for the Airtable field 'Employee Record ID' must be exactly one record id.")
+        error = self.fails("invalid_value", writer.cells, "clusters", {"name": " ", w.ORIGIN_FIELD: "Hub"})
+        self.assert_label_text(error, "The value for the Airtable field 'Name' must not be blank.")
+        self.assertEqual(self.adapter.sent, [])
+
+    def test_a_403_names_the_label_of_the_key_the_middleware_refused(self) -> None:
+        refused = {"detail": {"error": "FIELDS_NOT_ALLOWED", "fields": ["designation"]}}
+        sink = self.sink({"GET /program-roles": [Reply(200, recs(ROLE))], "PATCH /program-roles": [Reply(403, refused)]})
+        error = self.fails("field_not_writable", sink.update, "program_roles", RO1, {"designation": "Lead"}, expected={"designation": "Member"})
+        self.assert_label_text(error, "The middleware does not let the Hub write 'Designation' in the Airtable Program Roles table.")
+        self.assertEqual(error.details["fields"], ["designation"])
+        refused = {"detail": {"error": "FIELDS_NOT_ALLOWED", "fields": ["record_id"]}}
+        sink = self.sink({"GET /clusters": [Reply(403, refused)]})
+        error = self.fails("middleware_failed", sink.read_table, "clusters", ["name", "record_id"])
+        self.assert_label_text(error, "The middleware does not let the Hub read 'Record ID' in the Airtable Clusters table.")
+
+
+class KeyConstantTests(unittest.TestCase):
+    """Each key is defined once, in airtable_reader (MW41)."""
+
+    def test_the_write_side_takes_its_keys_from_the_reader(self) -> None:
+        fields = airtable_reader.MIDDLEWARE_FIELDS
+        self.assertEqual(ms.RECORD_ID_FIELD, airtable_reader.MIDDLEWARE_RECORD_ID_KEY)
+        self.assertEqual(ms.ORIGIN_FIELD, airtable_reader.MIDDLEWARE_ORIGIN_KEY)
+        self.assertEqual(w.ORIGIN_FIELD, airtable_reader.MIDDLEWARE_ORIGIN_KEY)
+        self.assertEqual(ms.DESIGNATION_FIELD, fields["program_roles"]["designation"])
+        self.assertEqual(
+            ms.ENTITIES["programs"].create,
+            {fields["programs"]["name"]: ms.TEXT, fields["programs"]["cluster_record_ids"]: ms.RECORD_IDS, ms.ORIGIN_FIELD: ms.SELECT},
+        )
+        self.assertEqual(
+            ms.ENTITIES["program_roles"].delete_expected,
+            tuple(fields["program_roles"][n] for n in ("employee_record_id", "program_record_id", "designation")),
+        )
+        for entity, spec in ms.ENTITIES.items():
+            documented = airtable_reader.MIDDLEWARE_DOCUMENTED_FIELDS[entity]
+            for name in (*spec.create, *spec.update, *spec.create_required, *spec.delete_expected):
+                self.assertIn(name, documented, (entity, name))
+                self.assertIn(name, airtable_reader.MIDDLEWARE_FIELD_LABELS, (entity, name))
+            self.assertIn(ms.RECORD_ID_FIELD, documented)
+        self.assertNotIn(fields["users"]["name"], ms.ENTITIES["users"].create)  # MW3: never the formula
+        self.assertEqual(dict(ms.ENTITIES["program_roles"].update), {ms.DESIGNATION_FIELD: ms.SELECT})  # MW15
+
+
+class SourceScanTests(unittest.TestCase):
+    """No Airtable field name, and no middleware key that differs from the
+    Hub's own logical name, as a string literal in the write-side modules
+    (MW41): they come from airtable_reader's constants. Keys equal to a
+    logical name ("name", "designation") can't be told from the logical name
+    and are not scanned. ALLOWED lists the literals that are the Hub's own
+    record keys, not middleware fields, with how often each appears."""
+
+    MODULES = ("middleware_sink", "airtable_writer", "two_way", "additions", "sent_markers")
+    ALLOWED = {
+        # base["cluster_record_id"] of a program record that is a cluster's alias (scopes_step)
+        ("two_way", "cluster_record_id"): 2,
+        # latest_airtable["record_id"]: the logical name the 1-way records use
+        ("two_way", "record_id"): 1,
+        # the click outcome's "origin" (the scope's origin in the Hub), not a field
+        ("two_way", "origin"): 1,
+    }
+
+    def test_no_field_name_or_differing_key_outside_the_constants(self) -> None:
+        import ast
+        import pathlib
+
+        fields = airtable_reader.MIDDLEWARE_FIELDS
+        differing = {key for table in fields.values() for logical, key in table.items() if logical != key}
+        differing |= {airtable_reader.MIDDLEWARE_RECORD_ID_KEY, airtable_reader.MIDDLEWARE_ORIGIN_KEY}
+        forbidden = differing | set(airtable_reader.MIDDLEWARE_FIELD_LABELS.values())
+        folder = pathlib.Path(ms.__file__).parent
+        found: dict[tuple[str, str], int] = {}
+        for module in self.MODULES:
+            tree = ast.parse((folder / f"{module}.py").read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in forbidden:
+                    found[(module, node.value)] = found.get((module, node.value), 0) + 1
+        self.assertEqual(found, self.ALLOWED)
 
 
 if __name__ == "__main__":

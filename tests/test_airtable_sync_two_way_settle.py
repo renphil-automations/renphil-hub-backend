@@ -1036,7 +1036,7 @@ class RowIdsSourceTests(MiddlewareRunCase):
     def test_the_middleware_source(self) -> None:
         tables = mw_tables()
         tables["program_roles"].append(
-            ("recR9", {"Employee Record ID": ["recU1"], "Original Program Record ID": ["recP1"], "Designation": "Member"})
+            ("recR9", {"employee_record_id": ["recU1"], "original_program_record_id": ["recP1"], "designation": "Member"})
         )
         self.source = entity_source(tables)
         run = self.run_once()
