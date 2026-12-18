@@ -1780,8 +1780,8 @@ class VotersResolveAccessOffTheLoopTests(_VoterFixture):
     """L1b fix A: on the voters routes the hub-user resolution, the View As
     verification and the access resolution run in a worker thread, not on
     the event loop. Detected by whether the spied function sees a running
-    event loop; `list_comments` (still on the `Depends` path) is the
-    control that shows the detector does see the loop."""
+    event loop; the control test shows the detector does see a running
+    loop."""
 
     @staticmethod
     def _on_loop() -> bool:
@@ -1850,9 +1850,16 @@ class VotersResolveAccessOffTheLoopTests(_VoterFixture):
                 self.assertTrue(seen.get(name), f"{name} never ran")
                 self.assertEqual(set(seen[name]), {False}, f"{name} ran on the event loop")
 
-    def test_control_list_comments_still_resolves_on_the_loop(self) -> None:
-        """The same spies DO see the loop on the unchanged `Depends` path:
-        proves the detector works, and that `list_comments` was not moved."""
+    def test_control_list_comments_dependencies_also_run_off_the_loop(self) -> None:
+        """Control: the detector does see a running loop when there is one,
+        and the shared View As dependencies on `list_comments`' `Depends`
+        path, being plain `def`, run in FastAPI's threadpool too."""
+        import asyncio
+
+        async def probe() -> bool:
+            return self._on_loop()
+
+        self.assertTrue(asyncio.run(probe()))
         self._seed_pair()
         seen = self._spy_resolvers()
         for params in ({}, {"view_as": "member:progA"}):
@@ -1861,7 +1868,7 @@ class VotersResolveAccessOffTheLoopTests(_VoterFixture):
         for name in ("_ensure_hub_user", "is_hub_admin", "resolve_viewer_access", "resolve_view_as_selection", "resolve_view_as_access"):
             with self.subTest(spy=name):
                 self.assertTrue(seen.get(name), f"{name} never ran")
-                self.assertEqual(set(seen[name]), {True}, f"{name} did not run on the event loop")
+                self.assertEqual(set(seen[name]), {False}, f"{name} ran on the event loop")
 
     def test_errors_raised_in_the_worker_thread_reach_the_client_unchanged(self) -> None:
         """An HTTPException from inside `asyncio.to_thread` (View As 400,

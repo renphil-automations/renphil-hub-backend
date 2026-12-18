@@ -225,9 +225,8 @@ def _list_voters_sync(
     """The voters routes' whole request in ONE `asyncio.to_thread` call:
     the access `Depends(get_view_as_access)` would resolve (hub user, View
     As pairs, access: `resolve_view_as_access_sync`, same functions in the
-    same order), then the service call. The shared dependencies are
-    `async def` with blocking queries, so resolving them through `Depends`
-    would stall the event loop on every click."""
+    same order), then the service call. One thread for the whole request
+    instead of one threadpool hop per `Depends`."""
     view_as_access = resolve_view_as_access_sync(user, db, view_as_query, anonymous)
     result = list_voters(db, target_id, value, cursor, access=view_as_access.access)
     return result.model_copy(
