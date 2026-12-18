@@ -11,6 +11,7 @@ from typing import Annotated, Callable
 import anyio
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -27,6 +28,7 @@ from app.services import mcp_day
 from app.services.mcp_anomaly_notifications import notify_session_ended_for_anomaly
 from app.services.mcp_access_policy import EXTERNAL_PROVIDERS, EXTERNAL_TOOL_NAMES, admit_client, load_approved_clients
 from app.services.rbac_graph_service import RbacClosures, held_assignments
+from app.services.task_flow_knowledge_documents import authorized_document_ids
 from app.services.user_db_service import find_user_by_email
 
 
@@ -451,3 +453,34 @@ def get_verified_granted_nodes(
     if client_kind is not None:
         response["client_kind"] = client_kind
     return response
+
+
+class TaskFlowDocumentAccessRequest(BaseModel):
+    document_ids: list[str] = Field(..., max_length=200)
+
+
+@router.post("/task-flow-documents", include_in_schema=False)
+def authorize_task_flow_documents(
+    body: TaskFlowDocumentAccessRequest,
+    identity: AgentIdentity = Depends(require_agent_identity),
+    db: Session = Depends(get_db_v2),
+) -> dict[str, object]:
+    """Which Task Flow / flow blueprint documents this user may see now.
+
+    The Agent calls this for every retrieved flow or blueprint chunk before
+    it reaches an answer, so ownership, assignment, component grants and
+    deletions take effect immediately, whatever the vectors still say.
+    Everything is resolved from Postgres; the signed role snapshot is not
+    used. Unknown, malformed or forbidden ids are simply not returned.
+    """
+    hub_user = _signed_in_hub_user(db, identity.email)
+    closures = RbacClosures(db)
+    current = CurrentHubUser(
+        info=UserInfo(email=identity.email, name=hub_user.name or "Hub user", roles=[]),
+        hub_user_id=hub_user.id,
+        email=identity.email,
+    )
+    admin = is_hub_admin(db, current, closures=closures)
+    access = resolve_viewer_access(db, hub_user.id, is_admin=admin, closures=closures)
+    allowed = authorized_document_ids(db, body.document_ids, hub_user_id=hub_user.id, access=access)
+    return {"email": identity.email, "allowed_document_ids": allowed}
