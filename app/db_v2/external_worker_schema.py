@@ -1,8 +1,11 @@
 """Idempotent PostgreSQL schema for the external-resource worker.
 
-Single source of truth used by scripts/create_content_link_tables.py and the
-Alembic revision ``0002_external_worker``. Every statement can run any number
-of times, so either path (or both) leaves the same schema.
+Single source of truth applied by ``python -m scripts.setup_external_worker_operations
+--expected-host <host> --expected-database <database>`` (together with the
+operational schema), and also by scripts/create_content_link_tables.py, which
+applies only these registry statements. There is no Alembic revision for this
+schema on sandbox. Every statement can run any number of times, so either path
+(or both) leaves the same schema.
 """
 
 from __future__ import annotations

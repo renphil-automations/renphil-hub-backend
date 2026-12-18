@@ -64,6 +64,16 @@ class BuiltinPageAnalyticsTests(unittest.TestCase):
         self.assertEqual(row.properties, {"view": "worker"})
         self.assertIsNone(row.target_id)
 
+    def test_rebuild_control_is_accepted_and_unknown_controls_are_dropped(self) -> None:
+        self.current = ADMIN
+        accepted = self._ingest(
+            control("external_resources", "rebuild", "/admin/bot-management", view="resources"),
+            control("external_resources", "rebuild_everything", "/admin/bot-management", view="resources"),
+        )
+        self.assertEqual(accepted.json()["accepted"], 2, accepted.json())
+        controls = sorted((row.properties or {}).get("control", "") for row in self._rows())
+        self.assertEqual(controls, ["", "rebuild"])
+
     def test_built_in_routes_keep_their_names(self) -> None:
         for path, template in (
             ("/threads/review", "/threads/review"), ("/threads/my-revisions", "/threads/my-revisions"),

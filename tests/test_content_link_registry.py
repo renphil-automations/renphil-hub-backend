@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 from sqlalchemy import create_engine
@@ -27,6 +28,8 @@ from app.db_v2.models.nav_tab import NavTabV2  # noqa: E402
 from app.db_v2.models.page_content import PageContentV2  # noqa: E402
 from app.db_v2.models.tab import TabV2  # noqa: E402
 from app.services.content_link_registry import (  # noqa: E402
+    _normalized_url,
+    canonical_registry_key,
     mark_component_links_deleted,
     mark_components_acl_refresh,
     sync_component_links,
@@ -220,3 +223,187 @@ class ContentLinkRegistryTests(unittest.TestCase):
             self.db.query(ContentLinkV2).one().normalized_url,
             "https://example.org/title.pdf",
         )
+
+
+FILE_ID = "1AbC-dEf_GhIjKlMnOp"
+FOLDER_ID = "0BxYz_Folder-12345"
+
+
+class GoogleUrlCanonicalizationTests(unittest.TestCase):
+    def test_drive_file_spellings_share_one_key(self) -> None:
+        expected = f"https://drive.google.com/file/d/{FILE_ID}/view"
+        for url in (
+            f"https://drive.google.com/file/d/{FILE_ID}/view",
+            f"https://drive.google.com/file/d/{FILE_ID}/edit",
+            f"https://drive.google.com/file/d/{FILE_ID}/view?usp=sharing",
+            f"https://drive.google.com/file/d/{FILE_ID}/view?usp=drive_link",
+            f"https://drive.google.com/file/d/{FILE_ID}/preview",
+            f"https://drive.google.com/file/d/{FILE_ID}",
+            f"https://drive.google.com/file/d/{FILE_ID}/view#heading",
+            f"https://drive.google.com/open?id={FILE_ID}",
+            f"https://drive.google.com/uc?id={FILE_ID}&export=download",
+            f"https://drive.google.com/uc?export=download&id={FILE_ID}",
+            f"https://drive.google.com/u/0/file/d/{FILE_ID}/view?usp=sharing",
+            f"https://drive.google.com/file/u/0/d/{FILE_ID}/view",
+            f"https://drive.google.com/u/0/open?id={FILE_ID}",
+            f"https://www.drive.google.com/file/d/{FILE_ID}/view",
+            f"http://DRIVE.google.com/file/d/{FILE_ID}/view",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(_normalized_url(url), expected)
+
+    def test_docs_sheets_and_slides_keep_their_kind(self) -> None:
+        for kind in ("document", "spreadsheets", "presentation"):
+            expected = f"https://docs.google.com/{kind}/d/{FILE_ID}/edit"
+            for url in (
+                f"https://docs.google.com/{kind}/d/{FILE_ID}/edit",
+                f"https://docs.google.com/{kind}/d/{FILE_ID}/edit?usp=sharing",
+                f"https://docs.google.com/{kind}/d/{FILE_ID}/edit#heading=h.abc123",
+                f"https://docs.google.com/{kind}/d/{FILE_ID}/edit#gid=0",
+                f"https://docs.google.com/{kind}/d/{FILE_ID}/view",
+                f"https://docs.google.com/{kind}/d/{FILE_ID}/preview",
+                f"https://docs.google.com/{kind}/d/{FILE_ID}",
+                f"https://docs.google.com/{kind}/u/1/d/{FILE_ID}/edit",
+                f"https://docs.google.com/u/1/{kind}/d/{FILE_ID}/edit?usp=drive_link",
+            ):
+                with self.subTest(url=url):
+                    self.assertEqual(_normalized_url(url), expected)
+        # Same ID, different host/kind: deliberately not merged (see report).
+        self.assertNotEqual(
+            _normalized_url(f"https://docs.google.com/document/d/{FILE_ID}/edit"),
+            _normalized_url(f"https://drive.google.com/file/d/{FILE_ID}/view"),
+        )
+        self.assertNotEqual(
+            _normalized_url(f"https://docs.google.com/document/d/{FILE_ID}/edit"),
+            _normalized_url(f"https://docs.google.com/spreadsheets/d/{FILE_ID}/edit"),
+        )
+
+    def test_drive_folder_spellings_share_one_key(self) -> None:
+        expected = f"https://drive.google.com/drive/folders/{FOLDER_ID}"
+        for url in (
+            f"https://drive.google.com/drive/folders/{FOLDER_ID}",
+            f"https://drive.google.com/drive/folders/{FOLDER_ID}?usp=sharing",
+            f"https://drive.google.com/drive/folders/{FOLDER_ID}?usp=drive_link",
+            f"https://drive.google.com/drive/u/0/folders/{FOLDER_ID}",
+            f"https://drive.google.com/drive/u/2/folders/{FOLDER_ID}?usp=sharing",
+            f"https://drive.google.com/u/0/drive/folders/{FOLDER_ID}",
+            f"https://www.drive.google.com/drive/folders/{FOLDER_ID}/",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(_normalized_url(url), expected)
+
+    def test_non_google_and_unrecognised_google_urls_keep_current_behaviour(self) -> None:
+        cases = {
+            "https://Example.org/Guide.pdf?b=2&a=1#frag": "https://example.org/Guide.pdf?b=2&a=1",
+            "HTTP://example.org": "http://example.org/",
+            "https://example.org:8443/file/d/abc/view": "https://example.org:8443/file/d/abc/view",
+            "https://example.org/file/d/1AbC-dEf_GhIjKlMnOp/edit?usp=sharing": "https://example.org/file/d/1AbC-dEf_GhIjKlMnOp/edit?usp=sharing",
+            # Short IDs are not Google IDs; published docs ("d/e/...") stay as authored.
+            "https://docs.google.com/document/d/abc/edit#heading": "https://docs.google.com/document/d/abc/edit",
+            "https://docs.google.com/document/d/e/2PACX-1vLong_Published-Id/pub?embedded=true": "https://docs.google.com/document/d/e/2PACX-1vLong_Published-Id/pub?embedded=true",
+            "https://docs.google.com/forms/d/1AbC-dEf_GhIjKlMnOp/viewform?usp=sf_link": "https://docs.google.com/forms/d/1AbC-dEf_GhIjKlMnOp/viewform?usp=sf_link",
+            "https://drive.google.com/drive/my-drive": "https://drive.google.com/drive/my-drive",
+            "https://drive.google.com/open?id=short": "https://drive.google.com/open?id=short",
+            "https://drive.google.com:443/file/d/1AbC-dEf_GhIjKlMnOp/view": "https://drive.google.com:443/file/d/1AbC-dEf_GhIjKlMnOp/view",
+        }
+        for url, expected in cases.items():
+            with self.subTest(url=url):
+                self.assertEqual(_normalized_url(url), expected)
+        self.assertIsNone(_normalized_url("ftp://drive.google.com/file/d/1AbC-dEf_GhIjKlMnOp/view"))
+        self.assertIsNone(_normalized_url("https://example.org:invalid/bad.pdf"))
+
+    def test_folder_child_keys_are_unchanged_and_never_canonicalised(self) -> None:
+        child_key = f"https://drive.google.com/file/d/{FILE_ID}/view#hub-folder-42"
+        # An authored link still drops the fragment, exactly as before.
+        self.assertEqual(_normalized_url(child_key), f"https://drive.google.com/file/d/{FILE_ID}/view")
+        # A stored worker folder-child key is never folded into an authored link.
+        self.assertIsNone(canonical_registry_key(child_key))
+        self.assertIsNone(canonical_registry_key(f"https://drive.google.com/open?id={FILE_ID}#hub-merged-into-7"))
+        self.assertEqual(
+            canonical_registry_key(f"https://drive.google.com/file/d/{FILE_ID}/edit?usp=sharing"),
+            f"https://drive.google.com/file/d/{FILE_ID}/view",
+        )
+
+
+class GoogleUrlRegistrySyncTests(unittest.TestCase):
+    """Registration reuses rows stored under an older spelling of one file."""
+
+    setUp = ContentLinkRegistryTests.setUp
+    tearDown = ContentLinkRegistryTests.tearDown
+
+    def _set_links(self, *urls: str) -> None:
+        self.component.description = ""
+        self.component.props = {}
+        self.db.get(PageContentV2, self.component.page_content_id).content = {"links": list(urls)}
+
+    def _row(self, normalized_url: str, **values) -> ContentLinkV2:
+        row = ContentLinkV2(normalized_url=normalized_url, url=normalized_url, provider="Google Drive",
+                            resource_type="application/pdf", created_at=datetime.now(timezone.utc),
+                            updated_at=datetime.now(timezone.utc), **values)
+        self.db.add(row)
+        self.db.flush()
+        return row
+
+    def test_spellings_in_one_component_register_one_row(self) -> None:
+        self._set_links(
+            f"https://drive.google.com/file/d/{FILE_ID}/view?usp=sharing",
+            f"https://drive.google.com/open?id={FILE_ID}",
+            f"https://drive.google.com/u/0/file/d/{FILE_ID}/edit",
+        )
+        self.assertEqual(sync_component_links(self.db, self.component), 1)
+        self.db.flush()
+        row = self.db.query(ContentLinkV2).one()
+        self.assertEqual(row.normalized_url, f"https://drive.google.com/file/d/{FILE_ID}/view")
+
+    def test_other_component_spelling_reuses_the_reviewed_row(self) -> None:
+        legacy = self._row(f"https://drive.google.com/open?id={FILE_ID}", ingestion_enabled=True,
+                           reviewed_at=datetime.now(timezone.utc), ingested=True)
+        self._set_links(f"https://drive.google.com/file/d/{FILE_ID}/view?usp=drive_link")
+        self.assertEqual(sync_component_links(self.db, self.component), 1)
+        self.db.flush()
+        self.assertEqual(self.db.query(ContentLinkV2).count(), 1)
+        self.assertEqual(self.db.query(ComponentLinkMapV2).one().link_id, legacy.id)
+        self.assertTrue(legacy.ingestion_enabled and legacy.ingested)
+
+    def test_a_folder_child_row_is_never_reused_for_a_direct_link(self) -> None:
+        child = self._row(f"https://drive.google.com/file/d/{FILE_ID}/view#hub-folder-99")
+        self._set_links(f"https://drive.google.com/file/d/{FILE_ID}/view?usp=sharing")
+        sync_component_links(self.db, self.component)
+        self.db.flush()
+        direct = self.db.query(ContentLinkV2).filter(ContentLinkV2.id != child.id).one()
+        self.assertEqual(direct.normalized_url, f"https://drive.google.com/file/d/{FILE_ID}/view")
+        self.assertEqual(self.db.query(ComponentLinkMapV2).one().link_id, direct.id)
+        self.assertFalse(child.deleted)
+
+    def test_mapped_legacy_row_is_kept_and_removed_when_the_link_is_removed(self) -> None:
+        legacy = self._row(f"https://drive.google.com/file/d/{FILE_ID}/edit", ingestion_enabled=True,
+                           reviewed_at=datetime.now(timezone.utc))
+        self.db.add(ComponentLinkMapV2(component_id=self.component.id, link_id=legacy.id))
+        self.db.flush()
+        self._set_links(f"https://drive.google.com/file/d/{FILE_ID}/view")
+        self.assertEqual(sync_component_links(self.db, self.component), 1)
+        self.db.flush()
+        self.assertEqual(self.db.query(ContentLinkV2).count(), 1)
+        self.assertFalse(legacy.deleted)
+        self._set_links()
+        self.assertEqual(sync_component_links(self.db, self.component), 0)
+        self.db.flush()
+        self.assertTrue(legacy.deleted)
+        self.assertEqual(self.db.query(ComponentLinkMapV2).count(), 0)
+
+    def test_two_mapped_legacy_duplicates_are_left_for_the_merge_script(self) -> None:
+        first = self._row(f"https://drive.google.com/file/d/{FILE_ID}/edit")
+        second = self._row(f"https://drive.google.com/open?id={FILE_ID}")
+        for row in (first, second):
+            self.db.add(ComponentLinkMapV2(component_id=self.component.id, link_id=row.id))
+        self.db.flush()
+        self._set_links(f"https://drive.google.com/file/d/{FILE_ID}/view")
+        sync_component_links(self.db, self.component)
+        self.db.flush()
+        self.assertEqual(self.db.query(ComponentLinkMapV2).count(), 2)
+        self.assertFalse(first.deleted or second.deleted)
+        self._set_links()
+        sync_component_links(self.db, self.component)
+        self.db.flush()
+        self.assertTrue(first.deleted and second.deleted)
+        self.assertEqual(self.db.query(ComponentLinkMapV2).count(), 0)
