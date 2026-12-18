@@ -693,11 +693,11 @@ def get_view_as_access_sync(
     db: Session,
 ) -> ViewAsAccess:
     """The body of `get_view_as_access` above as a plain function (same
-    logic). The one line that awaited `get_viewer_access` now calls its
-    body, `get_viewer_access_sync`, directly."""
+    logic). Calls `get_viewer_access_sync`, the body of `get_viewer_access`,
+    directly."""
     if selection is None:
         if not anonymous:
-            return ViewAsAccess(access=get_viewer_access(current=current, db=db), view_as=False)
+            return ViewAsAccess(access=get_viewer_access_sync(current, db), view_as=False)
         closures = RbacClosures(db)
         if is_hub_admin(db, current, closures=closures):
             access = resolve_viewer_access(db, current.hub_user_id, is_admin=True, closures=closures)
@@ -712,11 +712,12 @@ def get_view_as_access_sync(
 
 # ── View As off the event loop (thread voters routes only) ──────────────
 #
-# The dependencies above are `async def` running synchronous queries, so
-# FastAPI runs them on the event loop. A route that must not stall the loop
-# takes the raw View As parameters from `get_view_as_query` (no IO) and calls
-# `resolve_view_as_access_sync` inside its own `asyncio.to_thread`. Every
-# other route keeps the dependencies above, unchanged.
+# The dependencies above are plain `def`, so FastAPI runs each one in the
+# threadpool separately. The voters routes instead take the raw View As
+# parameters from `get_view_as_query` (no IO) and call
+# `resolve_view_as_access_sync` inside their own single `asyncio.to_thread`,
+# together with the service call. Every other route keeps the dependencies
+# above, unchanged.
 
 
 @dataclass
