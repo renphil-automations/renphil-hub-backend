@@ -190,7 +190,8 @@ def _config_error(settings: Any) -> str | None:
 
 
 def _two_way_source_error(db: Session, settings: Any) -> str | None:
-    """2-way switched on while the sync reads through the middleware."""
+    """2-way switched on while the sync does not read through the
+    middleware (the direct source, or a source that can't be read)."""
     row = settings_service.get_settings_row(db)
     if (row.sync_mode or settings_service.DEFAULT_SYNC_MODE) != "two_way":
         return None

@@ -386,8 +386,9 @@ class SinkWriteTests(SinkWriterBase):
         self.assertEqual(self.fake.writes(), [])
 
     def test_a_program_is_not_created_while_the_constant_is_off(self):
-        self.assertFalse(middleware_sink.PROGRAM_CREATE_ENABLED)
-        self.fails(middleware_sink.PROGRAM_CREATE_OFF, self.writer().create_scope, "programs", "New Program", [REC1])
+        # (Rewritten for C-3: the constant is on in the source, MW40; off is patched.)
+        with mock.patch.object(middleware_sink, "PROGRAM_CREATE_ENABLED", False):
+            self.fails(middleware_sink.PROGRAM_CREATE_OFF, self.writer().create_scope, "programs", "New Program", [REC1])
         self.assertEqual(self.fake.calls, [])  # refused before any read
 
     def test_a_program_is_created_with_its_clusters_once_the_constant_allows_it(self):

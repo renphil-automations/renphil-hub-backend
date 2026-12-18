@@ -584,6 +584,11 @@ class ClickTests(LinkFixture):
     def test_already_equal_writes_nothing(self) -> None:
         item = self.added()
         self.set_cri(P_OCEAN, [C_SPACE, C_AI])
+        # C-3: as a run would leave it, the record's last read shows the
+        # same list as the item (the click checks the two agree). Set before
+        # the payload: `rec` expires the session, dropping unsaved changes.
+        rec = self.rec("program", P_OCEAN)
+        rec.latest_airtable = {**(rec.latest_airtable or {}), "cluster_record_ids": [C_SPACE, C_AI]}
         row = self.db.get(AirtableSyncItemV2, item.id)
         row.payload = {**row.payload, "cluster_record_ids": [C_SPACE, C_AI]}
         self.db.commit()

@@ -458,26 +458,27 @@ def sync_source(settings: Any) -> str:
     return value
 
 
-# The guard: 2-way and the middleware source are refused together, on the
-# mode switch, at the start of a run, in the status and in the writer. The
-# 2-way writer goes through the middleware sink now (the direct writer, its
-# bridge fields and its matching by copy row id are gone), but each item
-# kind's rules still have to be moved onto that path: the owner lifts this
-# guard when they are.
+# The guard (middleware plan phase C-3, owner 2026-12-18): 2-way needs the
+# middleware source, the only path its writes go through. With the direct
+# source (or a source setting that can't be read) 2-way is refused on the
+# mode switch (switching it OFF is always allowed), named in the status, and
+# the writer refuses, so Accept Hub is not offered and a run's additions stop
+# once. A run that is already in 2-way keeps running there (its 1-way side
+# goes on). Real writes still need AIRTABLE_MIDDLEWARE_WRITES=on and the
+# table's own switch (airtable_writer.simulated_reason).
 TWO_WAY_SOURCE_CODE = "two_way_source_not_supported"
-TWO_WAY_SOURCE_MESSAGE = (
-    "2-way sync is not available yet while the sync reads through the middleware. Keep the sync mode on 1-way."
-)
+DIRECT_SOURCE_REFUSAL = "2-way sync is not available while the sync reads Airtable directly."
 
 
 def two_way_source_problem(settings: Any) -> str | None:
-    """Why 2-way can't be used with these settings, or None. A source
-    setting that can't be read counts as a problem (fail closed)."""
+    """Why 2-way can't be used with these settings, or None (the middleware
+    source). A source setting that can't be read counts as a problem (fail
+    closed)."""
     try:
         source = sync_source(settings)
     except AirtableSyncConfigError as exc:
         return str(exc)
-    return TWO_WAY_SOURCE_MESSAGE if source == SOURCE_MIDDLEWARE else None
+    return None if source == SOURCE_MIDDLEWARE else DIRECT_SOURCE_REFUSAL
 
 
 def configured_source() -> str:

@@ -468,9 +468,9 @@ class AirtableWriter:
         return self.sink.delete(row.entity, row.row_id, expected=expected)
 
     def refuse_program_create(self, entity: str) -> None:
-        """Creating a program stays off (R22) until the constant in the sink
-        says otherwise: refused here before any read (the sink refuses the
-        POST again)."""
+        """Creating a program is refused while the sink's constant
+        (`PROGRAM_CREATE_ENABLED`, MW40) is off: here before any read (the
+        sink refuses the POST again)."""
         sink = _sink_module()
         if entity == "programs" and not sink.PROGRAM_CREATE_ENABLED:
             raise AirtableSyncError(

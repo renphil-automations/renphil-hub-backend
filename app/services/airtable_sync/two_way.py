@@ -154,8 +154,9 @@ EXCLUDED_HR_FIELDS = frozenset({"headshot", "is_fellow", "name"})
 # Users table (owner, 2026-12-14).
 HR_ACCEPT_HUB_WITHDRAWN = "The Hub can't change HR fields in Airtable. Use Accept Airtable, or change the field in Airtable."
 # 2-way has no writer while the sync reads Airtable directly (owner,
-# 2026-12-14). Raised with `airtable_reader.TWO_WAY_SOURCE_CODE`.
-DIRECT_SOURCE_REFUSAL = "2-way sync is not available while the sync reads Airtable directly."
+# 2026-12-14). Raised with `airtable_reader.TWO_WAY_SOURCE_CODE`. Defined
+# once, with the guard (`airtable_reader.two_way_source_problem`).
+DIRECT_SOURCE_REFUSAL = airtable_reader.DIRECT_SOURCE_REFUSAL
 
 # Production builds a MiddlewareSink from settings. Tests set this to return
 # an in-memory sink (`SINK_FACTORY(settings, profile)`): nothing is ever sent
@@ -217,6 +218,21 @@ def sync_mode(db: Session) -> str:
 
 def is_two_way(db: Session) -> bool:
     return sync_mode(db) == TWO_WAY
+
+
+def accept_hub_problem(settings: Any) -> str | None:
+    """Why Accept Hub is not offered in 2-way with these settings, or None:
+    exactly when `make_writer` would refuse (the direct source, or a source
+    that can't be read; owner 2026-12-18). A test sink (`SINK_FACTORY`) lets
+    the direct source through, as it does for `make_writer`."""
+    problem = airtable_reader.two_way_source_problem(settings)
+    if problem is None:
+        return None
+    try:
+        airtable_reader.sync_source(settings)
+    except airtable_reader.AirtableSyncConfigError:
+        return problem
+    return None if SINK_FACTORY is not None else problem
 
 
 def hr_field_of(item: AirtableSyncItemV2) -> str | None:
@@ -341,20 +357,25 @@ def make_writer(settings: Any, *, profile: str = middleware_sink.PROFILE_CLICK) 
     """One writer per click (`profile="click"`) or per run (`"run"`):
     settings are read once, here (`get_settings()` is not cached).
 
-    Refused before anything is built:
-      - while the guard holds (`airtable_reader.two_way_source_problem`):
-        2-way with the middleware source, or a source that can't be read
-      - with the direct source: 2-way has no writer there. (Tests inject an
+    Refused before anything is built (`airtable_reader.two_way_source_problem`):
+      - a source setting that can't be read (fail closed), always
+      - the direct source: 2-way has no writer there. (Tests inject an
         in-memory sink through `SINK_FACTORY`, which is the only way past.)
     Both refusals carry `airtable_reader.TWO_WAY_SOURCE_CODE`; a run's
-    additions stop at the first one (additions.py)."""
-    problem = airtable_reader.two_way_source_problem(settings)
-    if problem is not None:
-        raise AirtableSyncError(airtable_reader.TWO_WAY_SOURCE_CODE, problem)
+    additions stop at the first one (additions.py).
+
+    The middleware source builds the real sink. Its writes are live only
+    with AIRTABLE_MIDDLEWARE_WRITES=on and the table's switch
+    (`airtable_writer.simulated_reason`); otherwise it reads, checks and
+    returns a simulated result."""
+    try:
+        source = airtable_reader.sync_source(settings)
+    except airtable_reader.AirtableSyncConfigError as exc:
+        raise AirtableSyncError(airtable_reader.TWO_WAY_SOURCE_CODE, str(exc)) from None
+    if source != airtable_reader.SOURCE_MIDDLEWARE and SINK_FACTORY is None:
+        raise AirtableSyncError(airtable_reader.TWO_WAY_SOURCE_CODE, DIRECT_SOURCE_REFUSAL)
     if SINK_FACTORY is not None:
         return AirtableWriter(SINK_FACTORY(settings, profile))
-    if airtable_reader.sync_source(settings) != airtable_reader.SOURCE_MIDDLEWARE:
-        raise AirtableSyncError(airtable_reader.TWO_WAY_SOURCE_CODE, DIRECT_SOURCE_REFUSAL)
     return AirtableWriter(middleware_sink.MiddlewareSink(middleware_sink.build_sink_config(settings), profile=profile))
 
 
@@ -378,6 +399,82 @@ def _stale_if_changed(what: str, **details: Any) -> Iterator[None]:
         if exc.code != middleware_sink.AIRTABLE_CHANGED:
             raise
         raise _stale(what, side="airtable", **details, changed=exc.details.get("fields")) from exc
+
+
+# ---------------------------------------------------------
+# Before any call: the item still shows the last run's read (phase C-3)
+# ---------------------------------------------------------
+#
+# A run refreshes an open item's payload every time it raises it again, and
+# supersedes it when Airtable's side changed, so the item's Airtable side
+# equals the record's `latest_airtable` (the same run wrote both). A click
+# checks that first, before any call: a value that differs, is missing on
+# either side, or has a shape that can't be compared is `item_stale`
+# (`side: "airtable"`), which the next run raises again. Never an error,
+# never a pass (owner, 2026-12-18). Only the fields the click writes from
+# are compared, normalised as the steps compare them; they are the Hub's
+# own logical names, which no key switch changed.
+
+
+def _stale_vs_latest(what: str, field: str, shown: Any, now: Any) -> AirtableSyncError:
+    return _stale(what, field=field, shown=shown, now=now, side="airtable", reason="not_latest_read")
+
+
+def _check_latest_name(record: AirtableSyncRecordV2, shown: Any) -> None:
+    """A scope name item: what it showed as Airtable's name, against the
+    record's last read."""
+    latest = record.latest_airtable if isinstance(record.latest_airtable, Mapping) else None
+    now = latest.get("name") if latest is not None else None
+    if not isinstance(shown, str) or not isinstance(now, str) or normalize.text(shown) != normalize.text(now):
+        raise _stale_vs_latest("Airtable name", "name", shown, now)
+
+
+def _check_latest_clusters(record: AirtableSyncRecordV2 | None, shown: Any) -> None:
+    """A cluster link item: the program's cluster list it showed, against
+    the program record's last read (as sets: the order is Airtable's)."""
+    latest = record.latest_airtable if record is not None and isinstance(record.latest_airtable, Mapping) else None
+    now = latest.get("cluster_record_ids") if latest is not None else None
+
+    def ids(value: Any) -> frozenset[str] | None:
+        if not isinstance(value, (list, tuple)) or not all(isinstance(c, str) for c in value):
+            return None
+        return frozenset(value)
+
+    a, b = ids(shown), ids(now)
+    if a is None or b is None or a != b:
+        raise _stale_vs_latest("Airtable cluster list", "cluster", shown, now)
+
+
+def _check_latest_pair(record: AirtableSyncRecordV2, key: str, shown: Any) -> None:
+    """A Program Roles item: the pair and the Designation it showed
+    (`payload["airtable"]`), against the pair record's last read."""
+    latest = record.latest_airtable if isinstance(record.latest_airtable, Mapping) else None
+    employee, program = split_key(key)
+    shown_designation = shown.get("designation") if isinstance(shown, Mapping) else None
+    now = latest.get("designation") if latest is not None else None
+    if (
+        latest is None
+        or latest.get("employee_record_id") != employee
+        or latest.get("program_record_id") != program
+        or not isinstance(shown_designation, str)
+        or not isinstance(now, str)
+        or normalize_designation(shown_designation) != normalize_designation(now)
+    ):
+        raise _stale_vs_latest("Airtable Designation", "designation", shown_designation, now)
+
+
+def _check_row_id(record: AirtableSyncRecordV2, row_id: str | None) -> None:
+    """R19, Q7 (owner 2026-12-18): the pair's row found now must be one the
+    last run read for the pair (`latest_airtable["row_ids"]`), else the row
+    was replaced since: `item_stale` (`side: "airtable"`, reason
+    `row_replaced`). SKIPPED, never refused, when the record has no usable
+    `row_ids` (read before R19, or not a non-empty list of ids)."""
+    latest = record.latest_airtable if isinstance(record.latest_airtable, Mapping) else None
+    known = latest.get(sent_markers.ROW_IDS) if latest is not None else None
+    if not isinstance(known, list) or not known or not all(isinstance(r, str) for r in known):
+        return
+    if row_id not in known:
+        raise _stale("Airtable row", field="row", side="airtable", reason="row_replaced", now=row_id)
 
 
 def _seen_run(db: Session, entity: str, actor: Actor) -> int | None:
@@ -560,6 +657,7 @@ def accept_hub_scope_name(
     record = db.query(AirtableSyncRecordV2).filter_by(entity=entity, airtable_record_id=rid).one_or_none()
     if record is None:
         raise _stale("sync record")
+    _check_latest_name(record, payload.get("airtable"))
 
     rows = [_ScopeRow(entity, rid, record, payload.get("airtable"), alias_of=alias_of)]
     own = {rid}
@@ -903,6 +1001,7 @@ def accept_hub_cluster_link(
         get_writer=lambda: make_writer(settings),
         log=log,
         actor=Actor.click(item, actor_email),
+        check_latest=True,
     )
 
 
@@ -918,9 +1017,12 @@ def send_cluster_link(
     get_writer: Callable[[], AirtableWriter],
     log: Callable[..., Any],
     actor: Actor,
+    check_latest: bool = False,
 ) -> dict:
     """Send one cluster link, for the click and for a run's automatic
-    addition (2W-9A).
+    addition (2W-9A). `check_latest` (a click): the list the item showed
+    must be the program record's last read (`_check_latest_clusters`),
+    checked after the Hub state and before any call.
 
       2. fresh Hub state: the program and the cluster are still linked to
          the item's records, the cluster is a Cluster scope, and the edge is
@@ -968,6 +1070,8 @@ def send_cluster_link(
     record = db.query(AirtableSyncRecordV2).filter_by(entity="program", airtable_record_id=rid).one_or_none()
     if record is None or record.hub_id != program.id:
         raise _stale("sync record")
+    if check_latest:
+        _check_latest_clusters(record, shown_clusters)
     entries = link_entries(record.hub_sent)
 
     # ── 3. the program's row, read now ───────────────────────────────────
@@ -1157,7 +1261,8 @@ def accept_hub_assignment(
     payload = item.payload or {}
     rid = item.airtable_record_id
     employee, program = split_key(rid)
-    shown = payload["airtable"]
+    shown_raw = payload.get("airtable")
+    shown = shown_raw if isinstance(shown_raw, Mapping) else {}
     shown_designation = shown.get("designation") or ""
 
     # ── 2. fresh Hub state ───────────────────────────────────────────────
@@ -1196,6 +1301,9 @@ def accept_hub_assignment(
         )
         if back:  # the Hub row is back (or another row gives the pair again)
             raise _stale("Hub assignment", side="hub", field="assignment", now=now_hub)
+    # The item still shows the last run's read (before the confirmation).
+    _check_latest_pair(record, rid, shown_raw)
+    if op == OP_DELETE:
         if not data.get("confirm_delete"):
             raise AirtableSyncError(
                 "confirm_needed",
@@ -1216,6 +1324,7 @@ def accept_hub_assignment(
         log("airtable_already_equal", **common, old_value=None, new_value="deleted")
         return {"field": ROW, "op": op, "sent": None, "airtable_before": None, "write": "already_equal",
                 "row_id": None, "table": label, "deleted": False}
+    _check_row_id(record, row.row_id)
     before = _designation_text(row.value("designation"))
     if op == OP_DESIGNATION and normalize_designation(before) == normalize_designation(designation or ""):
         log("airtable_already_equal", **common, old_value=before, new_value=designation)
@@ -1693,7 +1802,8 @@ def accept_hub_assignment_move(
     payload = item.payload or {}
     old_key = item.airtable_record_id
     employee, old_program = split_key(old_key)
-    shown = payload["airtable"]
+    shown_raw = payload.get("airtable")
+    shown = shown_raw if isinstance(shown_raw, Mapping) else {}
     shown_designation = shown.get("designation") or ""
     new_program = payload["move"].get("program_record_id") or ""
     new_key = pair_key(employee, new_program)
@@ -1706,6 +1816,8 @@ def accept_hub_assignment_move(
         raise _stale("Hub assignment", side="hub", field="assignment")
     _refuse_if_pair_taken(db, new_key, user.id, row.id)
     _refuse_if_sent(db, new_key, row.id)
+    # The item still shows the last run's read of the old pair.
+    _check_latest_pair(record, old_key, shown_raw)
 
     # ── 1. the Designation and the confirmation ──────────────────────────
     mapped = designations_for_role(db, row.role_id)
@@ -1731,6 +1843,7 @@ def accept_hub_assignment_move(
         writer.locate_pair(employee, old_program)  # raises airtable_record_ambiguous
     old_row = old_rows[0] if old_rows else None
     if old_row is not None:
+        _check_row_id(record, old_row.row_id)
         live = _designation_text(old_row.value("designation"))
         if normalize_designation(live) != normalize_designation(shown_designation):
             raise _stale("Airtable Designation", field="designation", shown=shown_designation, now=live, side="airtable")

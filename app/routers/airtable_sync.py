@@ -160,7 +160,7 @@ def update_sync_settings(
         409: {
             "description": (
                 "The mode can't change while \"Accept all from Hub\" is in progress, "
-                "or 2-way was asked for while the sync reads through the middleware"
+                "or 2-way was asked for while the sync does not read through the middleware"
             )
         },
     },
@@ -173,7 +173,8 @@ def update_sync_mode(
 ):
     """A full replace of `{mode, review_scopes, review_assignments}`
     (2-way plan §5.1, §5.15). Returns the same payload as GET /settings.
-    2-way is refused while the sync reads through the middleware."""
+    Switching TO 2-way needs the middleware source; switching to 1-way is
+    always allowed."""
     if request.mode == "two_way":
         problem = airtable_reader.two_way_source_problem(runner.settings_provider())
         if problem is not None:

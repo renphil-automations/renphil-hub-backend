@@ -183,19 +183,22 @@ class RaiseTests(NewScopeFixture):
 
     def test_programs_wait_while_creating_programs_is_off_and_clusters_still_go(self) -> None:
         # (Rewritten for C-2: the Origin FIELD setting is gone; what keeps a
-        # program out is the sink's constant.)
-        self.assertFalse(middleware_sink.PROGRAM_CREATE_ENABLED)  # off in the source
+        # program out is the sink's constant. Rewritten for C-3: the constant
+        # is ON in the source (MW40), so "off" is patched.)
+        off = mock.patch.object(middleware_sink, "PROGRAM_CREATE_ENABLED", False)
         cid, pid = self.ready(programs=False)
-        run = self.sync()
+        with off:
+            run = self.sync()
         self.assertEqual([i.hub_id for i in self.items(HUB_ADDED)], [cid])
         self.assertEqual(self.step(run, "programs")["hub_programs_create_off"], 1)
         self.assertNotIn("hub_added", self.step(run, "programs"))
-        # On: the next run lists it.
-        with mock.patch.object(middleware_sink, "PROGRAM_CREATE_ENABLED", True):
-            self.sync()
-            self.assertEqual(self.hub_item(pid).payload["origin"], "Hub")
-        # Off again: its open item closes (not listed, only counted).
+        # On (as in the source): the next run lists it.
+        self.assertTrue(middleware_sink.PROGRAM_CREATE_ENABLED)
         self.sync()
+        self.assertEqual(self.hub_item(pid).payload["origin"], "Hub")
+        # Off again: its open item closes (not listed, only counted).
+        with off:
+            self.sync()
         self.assertEqual([i.hub_id for i in self.items(HUB_ADDED)], [cid])
 
     def test_not_raised_while_a_row_of_either_table_has_its_name(self) -> None:

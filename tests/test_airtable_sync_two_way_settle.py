@@ -1359,11 +1359,17 @@ class RemovedDesignTests(phase6.unittest.TestCase):
             for gone in ("filterByFormula", "row_not_seen", "airtable_bridge_unchanged", "hub_programs_origin_unset", "pick_designation"):
                 self.assertNotIn(gone, text, (name, gone))
 
-    def test_the_guard_is_still_there(self) -> None:
+    def test_the_guard_and_the_switches_are_where_c3_left_them(self) -> None:
+        # (Rewritten for C-3: was "the guard is still there", with creating
+        # programs off. The guard now refuses 2-way on the direct source;
+        # creating programs is on (MW40); the options gate stays off.)
+        from types import SimpleNamespace
+
         from app.services.airtable_sync import airtable_reader
 
-        self.assertTrue(callable(airtable_reader.two_way_source_problem))
-        self.assertFalse(middleware_sink.PROGRAM_CREATE_ENABLED)
+        self.assertIsNone(airtable_reader.two_way_source_problem(SimpleNamespace(AIRTABLE_SYNC_SOURCE="middleware")))
+        self.assertIsNotNone(airtable_reader.two_way_source_problem(SimpleNamespace(AIRTABLE_SYNC_SOURCE="airtable")))
+        self.assertTrue(middleware_sink.PROGRAM_CREATE_ENABLED)
         self.assertFalse(designations.DESIGNATION_OPTIONS_READY)
 
 

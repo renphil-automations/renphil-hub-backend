@@ -371,7 +371,7 @@ class ConfigTests(SinkCase):
         self.assertEqual(dict(ms.ENTITIES["users"].update), {})
         self.assertEqual(dict(ms.ENTITIES["program_roles"].update), {"designation": "select"})
         self.assertEqual([e for e, s in ms.ENTITIES.items() if s.deletable], ["program_roles"])
-        self.assertIs(ms.PROGRAM_CREATE_ENABLED, False)
+        self.assertIs(ms.PROGRAM_CREATE_ENABLED, True)  # C-3, MW40 (was False)
         for entity, spec in ms.ENTITIES.items():  # every writable field is a documented one
             for name in {*spec.create, *spec.update}:
                 self.assertIn(name, airtable_reader.MIDDLEWARE_DOCUMENTED_FIELDS[entity])
@@ -577,6 +577,7 @@ class RequestTests(SinkCase):
         self.assertEqual([(r.operation, r.target, r.row_id, r.status) for r in results], [("create", "clusters", i, "written") for i in ids])
         self.assertEqual([dict(r.sent) for r in results], [{"name": f"C{n}", "origin": "Hub"} for n in range(3)])
 
+    @mock.patch.object(ms, "PROGRAM_CREATE_ENABLED", False)  # C-3: the off refusal, pinned with the constant off
     def test_create_many_validates_every_row_before_any_call(self) -> None:
         sink = self.everything_live({"POST /clusters": [Reply(201, recs(rec(NEW)))]})
         good = {"name": "Health"}
@@ -805,6 +806,9 @@ class RefusedOperationTests(SinkCase):
         self.assertEqual(error.message, "The middleware does not allow this change on the Airtable Users table.")
         self.assertEqual(self.adapter.sent, [])
 
+    # (Rewritten for C-3: creating programs is on in the source now, MW40;
+    # this pins the refusal while the constant is switched off.)
+    @mock.patch.object(ms, "PROGRAM_CREATE_ENABLED", False)
     def test_program_create_is_off(self) -> None:
         sink = self.sink()
         values = {"name": "Rural Clinics", "cluster_record_id": CL1, "origin": "Hub"}
@@ -854,6 +858,7 @@ class SendBackstopTests(SinkCase):
         script = {f"{method} {path}": ok for method in ("GET", "POST", "PATCH", "DELETE") for path in airtable_reader.MIDDLEWARE_PATHS.values()}
         return self.everything_live(script)
 
+    @mock.patch.object(ms, "PROGRAM_CREATE_ENABLED", False)  # C-3: the off refusal, pinned with the constant off
     def test_operations_outside_the_matrix(self) -> None:
         sink = self.all_wired()
         for entity in ("clusters", "programs", "users"):
@@ -2033,11 +2038,20 @@ class SecretTests(CallCase):
 
 
 class NotWiredTests(unittest.TestCase):
-    def test_the_source_guard_is_unchanged(self) -> None:
+    # (Rewritten for C-3: was "the source guard is unchanged", which pinned
+    # the middleware source's refusal. The guard now lets the middleware
+    # source through: its writer is the real sink, built without a call.)
+    def test_the_middleware_source_builds_the_real_sink_without_a_call(self) -> None:
         from app.services.airtable_sync import two_way
 
+        with mock.patch.object(two_way, "SINK_FACTORY", None), mock.patch(
+            "requests.Session.request", side_effect=AssertionError("a request was sent")
+        ):
+            writer = two_way.make_writer(settings())
+        self.assertIsInstance(writer.sink, ms.MiddlewareSink)
+        self.assertTrue(writer.sink.config.writes_on)  # settings() has every switch on
         with self.assertRaises(AirtableSyncError) as ctx:
-            two_way.make_writer(settings())
+            two_way.make_writer(settings(AIRTABLE_SYNC_SOURCE="copies"))
         self.assertEqual(ctx.exception.code, airtable_reader.TWO_WAY_SOURCE_CODE)
 
 
@@ -2080,10 +2094,12 @@ class WiredTests(unittest.TestCase):
                 (airtable_reader.TWO_WAY_SOURCE_CODE, two_way.DIRECT_SOURCE_REFUSAL),
             )
 
-    def test_creating_programs_and_the_designation_options_stay_off_in_the_source(self) -> None:
+    def test_creating_programs_is_on_and_the_designation_options_stay_off_in_the_source(self) -> None:
+        # (Rewritten for C-3: creating programs is on, MW40. The options
+        # gate stays off in committed code.)
         from app.services.airtable_sync import designations
 
-        self.assertIs(ms.PROGRAM_CREATE_ENABLED, False)
+        self.assertIs(ms.PROGRAM_CREATE_ENABLED, True)
         self.assertIs(designations.DESIGNATION_OPTIONS_READY, False)
 
 
@@ -2358,7 +2374,8 @@ class SourceScanTests(unittest.TestCase):
     and are not scanned. ALLOWED lists the literals that are the Hub's own
     record keys, not middleware fields, with how often each appears."""
 
-    MODULES = ("middleware_sink", "airtable_writer", "two_way", "additions", "sent_markers")
+    # C-3: the modules the click and the run go through to the sink.
+    MODULES = ("middleware_sink", "airtable_writer", "two_way", "additions", "sent_markers", "resolutions", "runner")
     ALLOWED = {
         # base["cluster_record_id"] of a program record that is a cluster's alias (scopes_step)
         ("two_way", "cluster_record_id"): 2,
@@ -2366,6 +2383,11 @@ class SourceScanTests(unittest.TestCase):
         ("two_way", "record_id"): 1,
         # the click outcome's "origin" (the scope's origin in the Hub), not a field
         ("two_way", "origin"): 1,
+        # C-3 scans resolutions too: the name-clash detail's "cluster_record_id"
+        # (a Hub key naming the clashing cluster record) ...
+        ("resolutions", "cluster_record_id"): 1,
+        # ... and the click outcome's "origin", read from and written to the Hub's own dict
+        ("resolutions", "origin"): 2,
     }
 
     def test_no_field_name_or_differing_key_outside_the_constants(self) -> None:
@@ -2384,6 +2406,29 @@ class SourceScanTests(unittest.TestCase):
                 if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in forbidden:
                     found[(module, node.value)] = found.get((module, node.value), 0) + 1
         self.assertEqual(found, self.ALLOWED)
+
+    def test_no_record_fields_read_by_a_literal(self) -> None:
+        """C-3: the click's checks compare the last run's read
+        (`latest_airtable`, logical names) with the item; they never read a
+        middleware or Airtable record's `fields` by a literal name, which
+        would tie them to one spelling of a field."""
+        import ast
+        import pathlib
+
+        folder = pathlib.Path(ms.__file__).parent
+        found = []
+        for module in self.MODULES:
+            tree = ast.parse((folder / f"{module}.py").read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Subscript):
+                    target, key = node.value, node.slice
+                elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get" and node.args:
+                    target, key = node.func.value, node.args[0]
+                else:
+                    continue
+                if isinstance(target, ast.Attribute) and target.attr == "fields" and isinstance(key, ast.Constant) and isinstance(key.value, str):
+                    found.append((module, node.lineno, key.value))
+        self.assertEqual(found, [])
 
 
 if __name__ == "__main__":

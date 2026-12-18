@@ -590,10 +590,9 @@ class SyncRunner:
             config = airtable_reader.build_config(settings)
             # In middleware mode this is the middleware's key (R7).
             secret = config.api_key
-            # A 2-way run on the middleware source fails before anything is
-            # read, while the guard holds (airtable_reader.two_way_source_problem).
-            if started.mode.sync_mode == TWO_WAY and config.source == airtable_reader.SOURCE_MIDDLEWARE:
-                raise AirtableSyncConfigError(airtable_reader.TWO_WAY_SOURCE_MESSAGE)
+            # A 2-way run on the direct source is NOT refused here (owner,
+            # 2026-12-18): its 1-way side goes on, and its additions stop
+            # once at the writer (two_way.make_writer, additions.py).
             # Snapshot first, fail fast: all four tables read and every
             # required field checked before any step writes anything.
             snapshot = airtable_reader.read_snapshot(self.source_factory(config), config)

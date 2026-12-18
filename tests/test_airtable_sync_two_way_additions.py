@@ -242,10 +242,12 @@ class ScopeAdditionTests(ScopeBase):
         self.assertEqual({r.old_value for r in self.logs(run, "would_write_scope_hub_added")}, {"simulated"})
 
     def test_a_program_while_creating_programs_is_off_is_only_counted(self) -> None:
-        # (Rewritten for C-2: was "without the origin setting". Creating
-        # programs is off in the source, a constant of the sink.)
+        # (Rewritten for C-2: was "without the origin setting". Rewritten
+        # for C-3: creating programs is ON in the source (MW40), so the
+        # constant is patched off here.)
         self.live(programs=False)
-        run = self.sync()
+        with mock.patch.object(middleware_sink, "PROGRAM_CREATE_ENABLED", False):
+            run = self.sync()
         self.assertEqual([c[1] for c in self.creates()], [E_CLUSTERS])
         self.assertEqual(self.step(run, "programs")["hub_programs_create_off"], 1)
         self.assertEqual(self.counts(run, "programs"), {})
@@ -420,6 +422,19 @@ class ScopeFailureTests(ScopeBase):
         self.assertEqual([self.sent(s) for s in (cid, second, pid)], [False] * 3)
         self.sync()  # nothing was used up: the next run sends them
         self.assertEqual([self.sent(s) for s in (cid, second, pid)], [True] * 3)
+
+    def test_the_direct_source_logs_one_stop_row_on_every_run(self) -> None:
+        """C-3 (owner 2026-12-18): a database left in 2-way on the direct
+        source keeps running; each run logs its own single stop row."""
+        cid, pid = self.live()
+        with mock.patch.object(two_way, "SINK_FACTORY", None):
+            runs = [self.sync() for _ in range(3)]
+        for run in runs:
+            self.assertEqual(run.status, "succeeded")
+            self.assertEqual(self.stopped(run), [(airtable_reader.TWO_WAY_SOURCE_CODE, "sync run")])
+        self.assertEqual(self.items(HUB_ADDED), [])
+        self.no_calls()
+        self.assertEqual([self.sent(s) for s in (cid, pid)], [False] * 2)
 
     def test_an_unexpected_error_stops_the_writes_not_the_run(self) -> None:
         self.live()

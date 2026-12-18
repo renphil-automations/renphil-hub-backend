@@ -197,6 +197,12 @@ class FakeMiddleware:
             return _response(how[0], how[1])
         return _response(int(how))
 
+    def get(self, url, params=None, headers=None, timeout=None, allow_redirects=None):
+        """The read side's call (`middleware_source.MiddlewareClient`): the
+        same GET, so a run can read these very tables through the middleware
+        source (phase C-3)."""
+        return self.request("GET", url, params=params, headers=headers, timeout=timeout, allow_redirects=allow_redirects)
+
     def request(self, method, url, params=None, json=None, headers=None, timeout=None, allow_redirects=None):  # noqa: A002
         assert url.startswith(URL), "a request for another host"
         assert (headers or {}).get("X-API-Key") == API_KEY, "the key is missing"
@@ -301,4 +307,21 @@ def install(test: Any, tables: dict, settings: Any) -> FakeMiddleware:
     return fake
 
 
-__all__ = ["API_KEY", "URL", "FakeMiddleware", "install", "make_sink", "sink_config"]
+def use_real_config(test: Any, fake: FakeMiddleware) -> None:
+    """Phase C-3: writers built from the app's OWN sink config
+    (`middleware_sink.build_sink_config(settings)`), so the environment's
+    switch AIRTABLE_MIDDLEWARE_WRITES and the source really decide whether a
+    write is sent. Still the fake's session: nothing leaves the process."""
+    previous = two_way.SINK_FACTORY
+
+    def factory(settings: Any, profile: str) -> middleware_sink.MiddlewareSink:
+        fake.profiles.append(profile)
+        return middleware_sink.MiddlewareSink(
+            middleware_sink.build_sink_config(settings), profile=profile, session=fake, sleep=lambda _seconds: None
+        )
+
+    two_way.SINK_FACTORY = factory
+    test.addCleanup(setattr, two_way, "SINK_FACTORY", previous)
+
+
+__all__ = ["API_KEY", "URL", "FakeMiddleware", "install", "make_sink", "sink_config", "use_real_config"]

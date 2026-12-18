@@ -52,7 +52,7 @@ from app.db_v2.models.scope import ORIGIN_AIRTABLE, ScopeEdgeV2, ScopeV2
 from app.db_v2.models.user import UserV2
 from app.config import get_settings
 from app.services import rbac_assignment_service, rbac_service, user_admin_service
-from app.services.airtable_sync import sent_markers
+from app.services.airtable_sync import airtable_reader, sent_markers
 from app.services.airtable_sync import two_way as two_way_service
 from app.services.airtable_sync.hr_fields import Plan
 from app.services.airtable_sync.items import NOT_REMEMBERED, ItemBook
@@ -232,8 +232,15 @@ def list_items(
     rows = query.order_by(AirtableSyncItemV2.id.asc()).limit(limit + 1).all()
     more = len(rows) > limit
     rows = rows[:limit]
-    two_way = two_way_service.is_two_way(db)
-    return {"items": [serialize_item(r, two_way) for r in rows], "next_cursor": rows[-1].id if more and rows else None}
+    offered = _accept_hub_offered(two_way_service.is_two_way(db))
+    return {"items": [serialize_item(r, offered) for r in rows], "next_cursor": rows[-1].id if more and rows else None}
+
+
+def _accept_hub_offered(two_way: bool) -> bool:
+    """Whether Accept Hub is added to items: 2-way, and a writer can be
+    built (the middleware source; `two_way.accept_hub_problem`). Settings are
+    read only in 2-way."""
+    return two_way and two_way_service.accept_hub_problem(get_settings()) is None
 
 
 # ---------------------------------------------------------
@@ -968,7 +975,11 @@ APPLIERS = {
 }
 
 
-def _check_choice(item: AirtableSyncItemV2, choice: str, two_way: bool = False) -> None:
+def _check_choice(item: AirtableSyncItemV2, choice: str, two_way: bool = False, *, mode_two_way: bool | None = None) -> None:
+    """`two_way`: Accept Hub is offered (`_accept_hub_offered`).
+    `mode_two_way`: the stored mode (defaults to `two_way`), to say why an
+    Accept Hub that 2-way would offer is refused on this source."""
+    mode = two_way if mode_two_way is None else mode_two_way
     if item.status != "open":
         raise AirtableSyncError("item_not_open", "This item is no longer open.", item_id=item.id, status=item.status)
     if item.kind in NO_CHOICES:
@@ -987,7 +998,17 @@ def _check_choice(item: AirtableSyncItemV2, choice: str, two_way: bool = False) 
         raise AirtableSyncError(
             "email_taken", "A new user can't have these emails: the candidates already have them. Link one, or Skip."
         )
-    if two_way and choice == two_way_service.ACCEPT_HUB and two_way_service.hr_field_of(item) is not None:
+    if (
+        choice == two_way_service.ACCEPT_HUB
+        and not two_way
+        and mode
+        and two_way_service.offers_accept_hub(item)
+    ):
+        # 2-way would offer it, but no writer can be built on this source:
+        # the writer's own refusal, before anything is called.
+        problem = two_way_service.accept_hub_problem(get_settings()) or two_way_service.DIRECT_SOURCE_REFUSAL
+        raise AirtableSyncError(airtable_reader.TWO_WAY_SOURCE_CODE, problem)
+    if mode and choice == two_way_service.ACCEPT_HUB and two_way_service.hr_field_of(item) is not None:
         # Accept Hub on an HR field is withdrawn: say why, not just "not a choice".
         raise AirtableSyncError(
             "invalid_choice", two_way_service.HR_ACCEPT_HUB_WITHDRAWN, choices=allowed_choices(item, two_way)
@@ -1035,7 +1056,8 @@ def resolve_item(
     if item is None:
         return None
     two_way = two_way_service.is_two_way(db)
-    _check_choice(item, choice, two_way)
+    offered = _accept_hub_offered(two_way)
+    _check_choice(item, choice, offered, mode_two_way=two_way)
 
     actor = (current.email or "").strip().lower() or None
     res = _Res(
@@ -1066,9 +1088,9 @@ def resolve_item(
         .all()
     )
     return {
-        "item": serialize_item(item, two_way),
+        "item": serialize_item(item, offered),
         "outcome": outcome,
-        "open_items": [serialize_item(i, two_way) for i in open_items],
+        "open_items": [serialize_item(i, offered) for i in open_items],
     }
 
 

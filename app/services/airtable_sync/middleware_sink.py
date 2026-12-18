@@ -3,8 +3,9 @@
 middleware's API reference of 2026-12-07 plus MW3, MW15 and MW17).
 
 The ONLY module that sends POST, PATCH or DELETE to the middleware.
-`middleware_source.py` stays GET-only. NOT WIRED YET: nothing calls this
-module (two_way.make_writer still refuses 2-way with the middleware source).
+`middleware_source.py` stays GET-only. Wired since phase C-3:
+two_way.make_writer builds this sink when the sync reads through the
+middleware (2-way on the direct source is refused before it gets here).
 
 The rules it keeps:
   - Every request leaves from `MiddlewareSink._send`, which enforces the whole
@@ -32,7 +33,7 @@ The rules it keeps:
     nor the middleware's body text. The log names the method, the path and
     the status or the exception's class, nothing else. Nothing is cached.
 
-Usage (later phases):
+Usage:
     sink = MiddlewareSink(build_sink_config(get_settings()), profile="click")
     sink.update("clusters", "rec...", {"name": "New"}, expected={"name": "Old"})
 
@@ -154,10 +155,12 @@ RECORD_ID_FIELD = airtable_reader.MIDDLEWARE_RECORD_ID_KEY
 ORIGIN_FIELD = airtable_reader.MIDDLEWARE_ORIGIN_KEY
 MAX_BATCH = 10  # the middleware takes 1 to 10 records per request
 
-# R22: a program the view does not admit can't be read back or changed, so
-# creating programs stays off until the colleague confirms the view admits
-# them. A code constant, not a setting.
-PROGRAM_CREATE_ENABLED = False
+# MW40 (phase C-3): creating programs is on. A program created with origin
+# "Hub" is always in the middleware's scope (MW35), so it can be read back
+# and changed. This constant is the one off switch: False refuses every
+# program create (click and run) before any call. A code constant, not a
+# setting.
+PROGRAM_CREATE_ENABLED = True
 
 
 @dataclass(frozen=True)

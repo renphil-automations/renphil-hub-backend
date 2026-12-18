@@ -74,8 +74,21 @@ class ModeFixture(Phase7Fixture):
         return {}
 
     def put_mode(self, mode="two_way", review_scopes=False, review_assignments=False, email=ADMIN_EMAIL, **extra):
+        # C-3: switching TO 2-way needs the middleware source. The request
+        # alone sees it (the router reads only the source); runs here still
+        # read the fake Airtable directly. The direct-source refusal is
+        # pinned in test_airtable_sync_two_way_source_guard.
         body = {"mode": mode, "review_scopes": review_scopes, "review_assignments": review_assignments, **extra}
-        return self.client.put(MODE_URL, json=body, headers=self.auth(email))
+        had = hasattr(self.settings, "AIRTABLE_SYNC_SOURCE")
+        old = getattr(self.settings, "AIRTABLE_SYNC_SOURCE", None)
+        self.settings.AIRTABLE_SYNC_SOURCE = "middleware"
+        try:
+            return self.client.put(MODE_URL, json=body, headers=self.auth(email))
+        finally:
+            if had:
+                self.settings.AIRTABLE_SYNC_SOURCE = old
+            else:
+                del self.settings.AIRTABLE_SYNC_SOURCE
 
     def put_mode_ok(self, *args, **kw) -> dict:
         res = self.put_mode(*args, **kw)
