@@ -324,7 +324,11 @@ MIDDLEWARE_ORIGIN_KEY = "origin"  # Clusters and Programs: `Hub` on a row the Hu
 # or a key the middleware has not mapped (§3.9 does that).
 MIDDLEWARE_DOCUMENTED_FIELDS: dict[str, frozenset[str]] = {
     "clusters": frozenset({"record_id", "name", "origin"}),
-    "programs": frozenset({"record_id", "name", "cluster_record_id", "program_cluster", "origin"}),
+    # can_we_talk_about_it_publicly: read-only, sent only when ticked (owner,
+    # 2026-12-18, middleware docs V3.1). Listed, never requested.
+    "programs": frozenset(
+        {"record_id", "name", "cluster_record_id", "program_cluster", "origin", "can_we_talk_about_it_publicly"}
+    ),
     "users": frozenset(
         {
             "record_id", "name", "work_email", "alias_email", "first_name", "last_name", "employment_type",
@@ -348,6 +352,7 @@ MIDDLEWARE_FIELD_LABELS: dict[str, str] = {
     "origin": "Origin",
     "cluster_record_id": "Cluster Record ID",
     "program_cluster": "Program Cluster",
+    "can_we_talk_about_it_publicly": "Can we talk about it publicly",
     "work_email": "Work Email",
     "alias_email": "Alias Email",
     "first_name": "First Name",
