@@ -64,7 +64,9 @@ from app.db_v2.models.scope import ScopeV2  # noqa: E402
 from app.db_v2.models.thread import ThreadCommentV2, ThreadV2, ThreadVoteV2  # noqa: E402
 from app.db_v2.models.user import UserV2  # noqa: E402
 from app.dependencies import HubUserRemoved, _ensure_hub_user, get_auth_service  # noqa: E402
+from app.config import get_settings  # noqa: E402
 from app.main import create_app  # noqa: E402
+from app.services.auth_service import AuthService  # noqa: E402
 from app.models.airtable import UserUpdate  # noqa: E402
 from app.models.auth import TokenResponse, UserInfo  # noqa: E402
 from app.routers import agent_access as agent_access_router  # noqa: E402
@@ -270,6 +272,10 @@ class AdminDeleteUserFixture(unittest.TestCase):
 
     def dev_login(self, email: str):
         os.environ["DEBUG"] = "True"
+        # dev-login only redirects to an allowed origin's /auth/callback;
+        # allow its default (localhost:5000) whatever ALLOWED_ORIGINS is here.
+        settings = get_settings().model_copy(update={"ALLOWED_ORIGINS": ["http://localhost:5000"]})
+        self.app.dependency_overrides[get_auth_service] = lambda: AuthService(settings)
         try:
             return self.client.get("/auth/dev-login", params={"email": email}, follow_redirects=False)
         finally:
@@ -665,6 +671,25 @@ class TestRestore(AdminDeleteUserFixture):
         self.assertEqual([a["id"] for a in mine.json()["data"]], [pair])
         found = self.client.get("/v2/rbac/hub-users", params={"q": "guest"}, headers=self.admin).json()["data"]
         self.assertIn(GUEST_EMAIL, {u["email"] for u in found})
+
+    def test_delete_and_restore_logs_name_users_by_id_never_by_email(self) -> None:
+        with self.assertLogs("app.services.user_admin_service", level="INFO") as deleted:
+            self.assertEqual(self.delete(self.guest_id).status_code, 204)
+        with self.assertLogs("app.services.user_admin_service", level="INFO") as restored:
+            self.assertEqual(self.restore(self.guest_id).status_code, 200)
+        self.assertTrue(
+            any(f"soft-deleted by user {self.admin_id}: id={self.guest_id};" in line for line in deleted.output),
+            deleted.output,
+        )
+        self.assertTrue(
+            any(
+                f"restored by user {self.admin_id}: id={self.guest_id} " in line
+                and line.endswith(f"by user {self.admin_id})")
+                for line in restored.output
+            ),
+            restored.output,
+        )
+        self.assertFalse(any("@" in line for line in deleted.output + restored.output))
 
     def test_restoring_a_user_who_is_not_deleted_is_409(self) -> None:
         res = self.restore(self.guest_id)
