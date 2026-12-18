@@ -1,0 +1,1437 @@
+{
+  "format": 1,
+  "about": "Shared fixture corpus for thread markdown guards (plan_thread_reactions_list_and_card_body_2026-12-05 §9a G1/G2). Read by renphil-hub-frontend vitest (src/lib/threadMarkdownCorpus.test.ts) and, later, the backend unittest (G2).",
+  "build_format": {
+    "string": "a JSON string is itself the text",
+    "text": "{\"text\": s} -> s",
+    "parts": "{\"parts\": [b...]} -> the builds of b concatenated",
+    "repeat": "{\"repeat\": b, \"times\": n, \"sep\": s?} -> build(b) repeated n times, joined with s (default \"\")",
+    "ramp": "{\"ramp\": {\"indent\": s, \"step\": k, \"lines\": n, \"body\": b}} -> for i in 0..n-1: s repeated k*i times + build(b); lines joined with \"\\n\"",
+    "length": "every built text is ASCII; \"length\" is its exact length (code points = UTF-16 units = bytes)"
+  },
+  "expect_format": {
+    "card": "threadMarkdownVerdict(text, CARD_PROFILE): \"ok\" (formatted), \"prescan\" (stopped before parsing) or \"tree\" (stopped by the tree budget, pass 1 or 2); null = not asserted",
+    "full": "the same with FULL_PROFILE (open post, comments, composer preview AND composer Submit check)",
+    "server": "G2 write rule: \"accept\", \"reject\", or null where G2 decides. Hard rule for G2: full == \"ok\" implies server == \"accept\"."
+  },
+  "fixtures": [
+    {
+      "id": "rich-post",
+      "description": "Realistic rich post (P2 card test): headings, 10x8 table, lists 5 deep, links, code",
+      "build": {
+        "text": "## Q3 planning notes\n\nThanks all for joining. Summary below, see [the deck](https://example.org/deck), [the sheet](https://example.org/sheet) and `budget_v2.xlsx`; ping @AdaLovelace with **questions** or _ideas_. Use `npm run build` before `deploy`, and read [notes](https://example.org/n).\n\n### Owners\n\n| Area | Owner | Q1 | Q2 | Q3 | Q4 | Risk | Notes | Link | Done |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| A0 | Pat | 1 | 2 | 3 | 4 | low | ok | [x](https://e.org) | no |\n| A1 | Pat | 1 | 2 | 3 | 4 | low | ok | [x](https://e.org) | no |\n| A2 | Pat | 1 | 2 | 3 | 4 | low | ok | [x](https://e.org) | no |\n| A3 | Pat | 1 | 2 | 3 | 4 | low | ok | [x](https://e.org) | no |\n| A4 | Pat | 1 | 2 | 3 | 4 | low | ok | [x](https://e.org) | no |\n| A5 | Pat | 1 | 2 | 3 | 4 | low | ok | [x](https://e.org) | no |\n| A6 | Pat | 1 | 2 | 3 | 4 | low | ok | [x](https://e.org) | no |\n\n- Launch\n  - Phase one\n    - Draft\n      - Review\n        - Sign-off\n- Follow-up\n\n> A quote from the last meeting.\n\n```\nconst total = rows.reduce((a, r) => a + r.amount, 0);\n```\n\n1. First\n2. Second"
+      },
+      "expect": {
+        "card": "ok",
+        "full": "ok",
+        "server": "accept"
+      },
+      "length": 1092
+    },
+    {
+      "id": "rich-post-5000",
+      "description": "Realistic rich post filling ~5,000 characters: 10x9 table, sections with lists 5 deep, quotes, many links and www. links",
+      "build": {
+        "text": "## Programme update\n\n| Area | Owner | Q1 | Q2 | Q3 | Q4 | Risk | Notes | Link | Done |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| A0 | Pat | 1 | 2 | 3 | 4 | low | ok | [x](https://e.org) | no |\n| A1 | Pat | 1 | 2 | 3 | 4 | low | ok | [x](https://e.org) | no |\n| A2 | Pat | 1 | 2 | 3 | 4 | low | ok | [x](https://e.org) | no |\n| A3 | Pat | 1 | 2 | 3 | 4 | low | ok | [x](https://e.org) | no |\n| A4 | Pat | 1 | 2 | 3 | 4 | low | ok | [x](https://e.org) | no |\n| A5 | Pat | 1 | 2 | 3 | 4 | low | ok | [x](https://e.org) | no |\n| A6 | Pat | 1 | 2 | 3 | 4 | low | ok | [x](https://e.org) | no |\n| A7 | Pat | 1 | 2 | 3 | 4 | low | ok | [x](https://e.org) | no |\n\n### Workstream 1\n\nStatus for workstream 1: on track. Details in [the tracker](https://example.org/t/1) and www.example.org/w1; owner @AdaLovelace, reviewer **Pat**, _due Friday_, see `ws_1.md`.\n\n- Goals\n  - Ship the draft\n    - Review with legal\n      - Final sign-off\n        - Publish\n- Risks: ~~none~~ one, see [risk log](https://example.org/r).\n\n> Note from the last sync: keep the scope small.\n### Workstream 2\n\nStatus for workstream 2: on track. Details in [the tracker](https://example.org/t/2) and www.example.org/w2; owner @AdaLovelace, reviewer **Pat**, _due Friday_, see `ws_2.md`.\n\n- Goals\n  - Ship the draft\n    - Review with legal\n      - Final sign-off\n        - Publish\n- Risks: ~~none~~ one, see [risk log](https://example.org/r).\n\n> Note from the last sync: keep the scope small.\n### Workstream 3\n\nStatus for workstream 3: on track. Details in [the tracker](https://example.org/t/3) and www.example.org/w3; owner @AdaLovelace, reviewer **Pat**, _due Friday_, see `ws_3.md`.\n\n- Goals\n  - Ship the draft\n    - Review with legal\n      - Final sign-off\n        - Publish\n- Risks: ~~none~~ one, see [risk log](https://example.org/r).\n\n> Note from the last sync: keep the scope small.\n### Workstream 4\n\nStatus for workstream 4: on track. Details in [the tracker](https://example.org/t/4) and www.example.org/w4; owner @AdaLovelace, reviewer **Pat**, _due Friday_, see `ws_4.md`.\n\n- Goals\n  - Ship the draft\n    - Review with legal\n      - Final sign-off\n        - Publish\n- Risks: ~~none~~ one, see [risk log](https://example.org/r).\n\n> Note from the last sync: keep the scope small.\n### Workstream 5\n\nStatus for workstream 5: on track. Details in [the tracker](https://example.org/t/5) and www.example.org/w5; owner @AdaLovelace, reviewer **Pat**, _due Friday_, see `ws_5.md`.\n\n- Goals\n  - Ship the draft\n    - Review with legal\n      - Final sign-off\n        - Publish\n- Risks: ~~none~~ one, see [risk log](https://example.org/r).\n\n> Note from the last sync: keep the scope small.\n### Workstream 6\n\nStatus for workstream 6: on track. Details in [the tracker](https://example.org/t/6) and www.example.org/w6; owner @AdaLovelace, reviewer **Pat**, _due Friday_, see `ws_6.md`.\n\n- Goals\n  - Ship the draft\n    - Review with legal\n      - Final sign-off\n        - Publish\n- Risks: ~~none~~ one, see [risk log](https://example.org/r).\n\n> Note from the last sync: keep the scope small.\n### Workstream 7\n\nStatus for workstream 7: on track. Details in [the tracker](https://example.org/t/7) and www.example.org/w7; owner @AdaLovelace, reviewer **Pat**, _due Friday_, see `ws_7.md`.\n\n- Goals\n  - Ship the draft\n    - Review with legal\n      - Final sign-off\n        - Publish\n- Risks: ~~none~~ one, see [risk log](https://example.org/r).\n\n> Note from the last sync: keep the scope small.\n### Workstream 8\n\nStatus for workstream 8: on track. Details in [the tracker](https://example.org/t/8) and www.example.org/w8; owner @AdaLovelace, reviewer **Pat**, _due Friday_, see `ws_8.md`.\n\n- Goals\n  - Ship the draft\n    - Review with legal\n      - Final sign-off\n        - Publish\n- Risks: ~~none~~ one, see [risk log](https://example.org/r).\n\n> Note from the last sync: keep the scope small.\n### Workstream 9\n\nStatus for workstream 9: on track. Details in [the tracker](https://example.org/t/9) and www.example.org/w9; owner @AdaLovelace, reviewer **Pat**, _due Friday_, see `ws_9.md`.\n\n- Goals\n  - Ship the draft\n    - Review with legal\n      - Final sign-off\n        - Publish\n- Risks: ~~none~~ one, see [risk log](https://example.org/r).\n\n> Note from the last sync: keep the scope small.\n### Workstream 10\n\nStatus for workstream 10: on track. Details in [the tracker](https://example.org/t/10) and www.example.org/w10; owner @AdaLovelace, reviewer **Pat**, _due Friday_, see `ws_10.md`.\n\n- Goals\n  - Ship the draft\n    - Review with legal\n      - Final sign-off\n        - Publish\n- Risks: ~~none~~ one, see [risk log](https://example.org/r).\n\n> Note from the last sync: keep the scope small.\n"
+      },
+      "expect": {
+        "card": "ok",
+        "full": "ok",
+        "server": "accept"
+      },
+      "length": 4673
+    },
+    {
+      "id": "table-10x8",
+      "description": "10 x 8 table",
+      "build": {
+        "parts": [
+          {
+            "repeat": "cell",
+            "times": 10,
+            "sep": "|"
+          },
+          "\n",
+          {
+            "repeat": "-",
+            "times": 10,
+            "sep": "|"
+          },
+          "\n",
+          {
+            "repeat": {
+              "repeat": "cell",
+              "times": 10,
+              "sep": "|"
+            },
+            "times": 8,
+            "sep": "\n"
+          }
+        ]
+      },
+      "expect": {
+        "card": "ok",
+        "full": "ok",
+        "server": "accept"
+      },
+      "length": 469
+    },
+    {
+      "id": "table-10x40",
+      "description": "10 x 40 table",
+      "build": {
+        "parts": [
+          {
+            "repeat": "a",
+            "times": 10,
+            "sep": "|"
+          },
+          "\n",
+          {
+            "repeat": "-",
+            "times": 10,
+            "sep": "|"
+          },
+          "\n",
+          {
+            "repeat": {
+              "repeat": "a",
+              "times": 10,
+              "sep": "|"
+            },
+            "times": 40,
+            "sep": "\n"
+          }
+        ]
+      },
+      "expect": {
+        "card": "ok",
+        "full": "ok",
+        "server": "accept"
+      },
+      "length": 839
+    },
+    {
+      "id": "table-20x60",
+      "description": "20 x 60 table (largest table named in the brief)",
+      "build": {
+        "parts": [
+          {
+            "repeat": "ab",
+            "times": 20,
+            "sep": "|"
+          },
+          "\n",
+          {
+            "repeat": "-",
+            "times": 20,
+            "sep": "|"
+          },
+          "\n",
+          {
+            "repeat": {
+              "repeat": "ab",
+              "times": 20,
+              "sep": "|"
+            },
+            "times": 60,
+            "sep": "\n"
+          }
+        ]
+      },
+      "expect": {
+        "card": "tree",
+        "full": "ok",
+        "server": "accept"
+      },
+      "length": 3699
+    },
+    {
+      "id": "table-25-fill-5000",
+      "description": "25-column table filling 5,000 characters (2,475 cells, just under the full budget)",
+      "build": {
+        "parts": [
+          {
+            "repeat": "a",
+            "times": 25,
+            "sep": "|"
+          },
+          "\n",
+          {
+            "repeat": "-",
+            "times": 25,
+            "sep": "|"
+          },
+          "\n",
+          {
+            "repeat": {
+              "repeat": "a",
+              "times": 25,
+              "sep": "|"
+            },
+            "times": 98,
+            "sep": "\n"
+          }
+        ]
+      },
+      "expect": {
+        "card": "tree",
+        "full": "ok",
+        "server": "accept"
+      },
+      "length": 4999
+    },
+    {
+      "id": "www-8-spaced",
+      "description": "8 www. links separated by spaces",
+      "build": {
+        "text": "See www.example.com www.example.org www.a.org www.b.org www.c.org www.d.org www.e.org www.f.org today"
+      },
+      "expect": {
+        "card": "ok",
+        "full": "ok",
+        "server": "accept"
+      },
+      "length": 101
+    },
+    {
+      "id": "colons",
+      "description": "10:00, std::vector, Note:, and a lone ::: fence",
+      "build": {
+        "text": "Meet at 10:00, use std::vector here.\n\nNote: see below. A lone fence:\n\n:::\n\nDone."
+      },
+      "expect": {
+        "card": "ok",
+        "full": "ok",
+        "server": "accept"
+      },
+      "length": 80
+    },
+    {
+      "id": "color-x3",
+      "description": "The supported :color directive three times",
+      "build": {
+        "text": ":color[red]{value=red} then :color[blue]{value=#00f} and :color[green]{value=rgb(0,128,0)}"
+      },
+      "expect": {
+        "card": "ok",
+        "full": "ok",
+        "server": "accept"
+      },
+      "length": 90
+    },
+    {
+      "id": "quote-chain-6",
+      "description": "6-level quoted email chain",
+      "build": {
+        "text": "> On day 1, someone wrote: thanks, see below.\n> > On day 2, someone wrote: thanks, see below.\n> > > On day 3, someone wrote: thanks, see below.\n> > > > On day 4, someone wrote: thanks, see below.\n> > > > > On day 5, someone wrote: thanks, see below.\n> > > > > > On day 6, someone wrote: thanks, see below."
+      },
+      "expect": {
+        "card": "ok",
+        "full": "ok",
+        "server": "accept"
+      },
+      "length": 305
+    },
+    {
+      "id": "list-250",
+      "description": "250-item list",
+      "build": {
+        "repeat": "- list item",
+        "times": 250,
+        "sep": "\n"
+      },
+      "expect": {
+        "card": "ok",
+        "full": "ok",
+        "server": "accept"
+      },
+      "length": 2999
+    },
+    {
+      "id": "list-400",
+      "description": "400-item list",
+      "build": {
+        "repeat": "- item",
+        "times": 400,
+        "sep": "\n"
+      },
+      "expect": {
+        "card": "tree",
+        "full": "ok",
+        "server": "accept"
+      },
+      "length": 2799
+    },
+    {
+      "id": "changelog-6-deep",
+      "description": "Changelog filling 5,000 characters with lists 6 deep",
+      "build": {
+        "repeat": {
+          "text": "- v1.2.0\n  - Fixed the export\n    - CSV only\n      - Large files\n        - Over 10 MB\n          - Edge case"
+        },
+        "times": 46,
+        "sep": "\n"
+      },
+      "expect": {
+        "card": "tree",
+        "full": "ok",
+        "server": "accept"
+      },
+      "length": 4967
+    },
+    {
+      "id": "thematic-breaks",
+      "description": "Spaced thematic breaks are rules, not nesting",
+      "build": {
+        "text": "Above\n\n- - - - - - - - - - - - - - - - - - - -\n\n* * * * * * * * * * * * * * * * * *\n\nBelow"
+      },
+      "expect": {
+        "card": "ok",
+        "full": "ok",
+        "server": "accept"
+      },
+      "length": 90
+    },
+    {
+      "id": "html-sample-30",
+      "description": "30-line HTML sample in a fenced code block: XML declaration, doctype, comments, CDATA",
+      "build": {
+        "text": "Here is the page template we agreed on:\n\n```html\n<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <!-- Title is set by the CMS -->\n  <title>Programme page</title>\n  <link rel=\"stylesheet\" href=\"/css/site.css\">\n</head>\n<body>\n  <!-- Header -->\n  <header class=\"site-header\">\n    <nav><a href=\"/\">Home</a> <a href=\"/about\">About</a></nav>\n  </header>\n  <main>\n    <h1>Programme</h1>\n    <p>Intro text &amp; summary.</p>\n    <![CDATA[ raw block ]]>\n    <ul>\n      <li>One</li>\n      <li>Two</li>\n    </ul>\n  </main>\n  <!-- Footer -->\n  <footer>&copy; 2026</footer>\n  <script src=\"/js/app.js\"></script>\n</body>\n</html>\n```\n\nIn code we compare with `a < b` and `x <!= y` in the old DSL."
+      },
+      "expect": {
+        "card": "ok",
+        "full": "ok",
+        "server": "accept"
+      },
+      "length": 738
+    },
+    {
+      "id": "fn-gt-5000",
+      "description": "G1 review S2: footnote definition then a \">\" chain (4,995 deep, passed the scan before the fix)",
+      "build": {
+        "parts": [
+          "[^a]: ",
+          {
+            "repeat": ">",
+            "times": 4994
+          }
+        ]
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 5000
+    },
+    {
+      "id": "fn-esc-close-5000",
+      "description": "G1 second review: escaped \"]\" in a footnote label then a \">\" chain, 5000 characters",
+      "build": {
+        "parts": [
+          "[^\\]]: ",
+          {
+            "repeat": ">",
+            "times": 4993
+          }
+        ]
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 5000
+    },
+    {
+      "id": "fn-esc-open-5000",
+      "description": "G1 second review: escaped \"[\" in a footnote label then a \">\" chain, 5000 characters",
+      "build": {
+        "parts": [
+          "[^\\[]: ",
+          {
+            "repeat": ">",
+            "times": 4993
+          }
+        ]
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 5000
+    },
+    {
+      "id": "fn-esc-close-1541",
+      "description": "G1 second review: escaped \"]\" in a footnote label then a \">\" chain, 1541 characters",
+      "build": {
+        "parts": [
+          "[^\\]]: ",
+          {
+            "repeat": ">",
+            "times": 1534
+          }
+        ]
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": null
+      },
+      "length": 1541
+    },
+    {
+      "id": "fn-esc-open-1541",
+      "description": "G1 second review: escaped \"[\" in a footnote label then a \">\" chain, 1541 characters",
+      "build": {
+        "parts": [
+          "[^\\[]: ",
+          {
+            "repeat": ">",
+            "times": 1534
+          }
+        ]
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": null
+      },
+      "length": 1541
+    },
+    {
+      "id": "fn-escaped-label",
+      "description": "A footnote whose label holds a backslash escape renders as a footnote",
+      "build": {
+        "text": "A claim[^a\\_b] here.\n\n[^a\\_b]: The note."
+      },
+      "expect": {
+        "card": "ok",
+        "full": "ok",
+        "server": "accept"
+      },
+      "length": 40
+    },
+    {
+      "id": "fn-repeat-5000",
+      "description": "G1 review S2: \"[^a]: \" repeated (about 833 deep before the fix)",
+      "build": {
+        "parts": [
+          {
+            "repeat": "[^a]: ",
+            "times": 833
+          },
+          "x"
+        ]
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": null
+      },
+      "length": 4999
+    },
+    {
+      "id": "table-192-1541",
+      "description": "B1 table: 192 header columns, rows of \"a\" (padded), 1541 characters",
+      "build": {
+        "parts": [
+          {
+            "repeat": "a",
+            "times": 192,
+            "sep": "|"
+          },
+          "\n",
+          {
+            "repeat": "-",
+            "times": 192,
+            "sep": "|"
+          },
+          "\n",
+          {
+            "repeat": {
+              "repeat": "a",
+              "times": 1,
+              "sep": "|"
+            },
+            "times": 387,
+            "sep": "\n"
+          }
+        ]
+      },
+      "expect": {
+        "card": "tree",
+        "full": "tree",
+        "server": null
+      },
+      "length": 1541
+    },
+    {
+      "id": "table-192-5000",
+      "description": "B1 table: 192 header columns, rows of \"a\" (padded), 5000 characters",
+      "build": {
+        "parts": [
+          {
+            "repeat": "a",
+            "times": 192,
+            "sep": "|"
+          },
+          "\n",
+          {
+            "repeat": "-",
+            "times": 192,
+            "sep": "|"
+          },
+          "\n",
+          {
+            "repeat": {
+              "repeat": "a",
+              "times": 1,
+              "sep": "|"
+            },
+            "times": 2116,
+            "sep": "\n"
+          }
+        ]
+      },
+      "expect": {
+        "card": "tree",
+        "full": "tree",
+        "server": "reject"
+      },
+      "length": 4999
+    },
+    {
+      "id": "tab-dash-1541",
+      "description": "S1 tab-indented chain: line k = 6k tabs + \"- \" x12 + x, 1541 characters",
+      "build": {
+        "ramp": {
+          "indent": "\t",
+          "step": 6,
+          "lines": 19,
+          "body": {
+            "parts": [
+              {
+                "repeat": "- ",
+                "times": 12
+              },
+              "x"
+            ]
+          }
+        }
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": null
+      },
+      "length": 1519
+    },
+    {
+      "id": "tab-dash-5000",
+      "description": "S1 tab-indented chain: line k = 6k tabs + \"- \" x12 + x, 5000 characters",
+      "build": {
+        "ramp": {
+          "indent": "\t",
+          "step": 6,
+          "lines": 37,
+          "body": {
+            "parts": [
+              {
+                "repeat": "- ",
+                "times": 12
+              },
+              "x"
+            ]
+          }
+        }
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 4957
+    },
+    {
+      "id": "space-dash-1541",
+      "description": "S1 space-indented chain: line k = 24k spaces + \"- \" x12 + x, 1541 characters",
+      "build": {
+        "ramp": {
+          "indent": " ",
+          "step": 24,
+          "lines": 10,
+          "body": {
+            "parts": [
+              {
+                "repeat": "- ",
+                "times": 12
+              },
+              "x"
+            ]
+          }
+        }
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": null
+      },
+      "length": 1339
+    },
+    {
+      "id": "space-dash-5000",
+      "description": "S1 space-indented chain: line k = 24k spaces + \"- \" x12 + x, 5000 characters",
+      "build": {
+        "ramp": {
+          "indent": " ",
+          "step": 24,
+          "lines": 19,
+          "body": {
+            "parts": [
+              {
+                "repeat": "- ",
+                "times": 12
+              },
+              "x"
+            ]
+          }
+        }
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 4597
+    },
+    {
+      "id": "tab-ol-1541",
+      "description": "S1 tab-indented ordered chain: line k = 9k tabs + \"1. \" x12 + x, 1541 characters",
+      "build": {
+        "ramp": {
+          "indent": "\t",
+          "step": 9,
+          "lines": 15,
+          "body": {
+            "parts": [
+              {
+                "repeat": "1. ",
+                "times": 12
+              },
+              "x"
+            ]
+          }
+        }
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": null
+      },
+      "length": 1514
+    },
+    {
+      "id": "tab-ol-5000",
+      "description": "S1 tab-indented ordered chain: line k = 9k tabs + \"1. \" x12 + x, 5000 characters",
+      "build": {
+        "ramp": {
+          "indent": "\t",
+          "step": 9,
+          "lines": 29,
+          "body": {
+            "parts": [
+              {
+                "repeat": "1. ",
+                "times": 12
+              },
+              "x"
+            ]
+          }
+        }
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 4755
+    },
+    {
+      "id": "gt-1541",
+      "description": "\">\" chain (stack overflow in the open post before G1), 1541 characters",
+      "build": {
+        "parts": [
+          {
+            "repeat": ">",
+            "times": 1538
+          },
+          " hi"
+        ]
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": null
+      },
+      "length": 1541
+    },
+    {
+      "id": "gt-5000",
+      "description": "\">\" chain (stack overflow in the open post before G1), 5000 characters",
+      "build": {
+        "parts": [
+          {
+            "repeat": ">",
+            "times": 4997
+          },
+          " hi"
+        ]
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 5000
+    },
+    {
+      "id": "dash-1541",
+      "description": "\"- \" chain, 1541 characters",
+      "build": {
+        "parts": [
+          {
+            "repeat": "- ",
+            "times": 770
+          },
+          "x"
+        ]
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": null
+      },
+      "length": 1541
+    },
+    {
+      "id": "dash-5000",
+      "description": "\"- \" chain, 5000 characters",
+      "build": {
+        "parts": [
+          {
+            "repeat": "- ",
+            "times": 2499
+          },
+          "x"
+        ]
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 4999
+    },
+    {
+      "id": "quote-dash-1541",
+      "description": "\"> - \" chain, 1541 characters",
+      "build": {
+        "parts": [
+          {
+            "repeat": "> - ",
+            "times": 385
+          },
+          "x"
+        ]
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": null
+      },
+      "length": 1541
+    },
+    {
+      "id": "quote-dash-5000",
+      "description": "\"> - \" chain, 5000 characters",
+      "build": {
+        "parts": [
+          {
+            "repeat": "> - ",
+            "times": 1249
+          },
+          "x"
+        ]
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 4997
+    },
+    {
+      "id": "emph-1541",
+      "description": "\"*_\" nested emphasis, 1541 characters",
+      "build": {
+        "parts": [
+          {
+            "repeat": "*_",
+            "times": 385
+          },
+          "x",
+          {
+            "repeat": "_*",
+            "times": 385
+          }
+        ]
+      },
+      "expect": {
+        "card": "tree",
+        "full": "ok",
+        "server": "accept"
+      },
+      "length": 1541
+    },
+    {
+      "id": "emph-5000",
+      "description": "\"*_\" nested emphasis, 5000 characters",
+      "build": {
+        "parts": [
+          {
+            "repeat": "*_",
+            "times": 1249
+          },
+          "x",
+          {
+            "repeat": "_*",
+            "times": 1249
+          }
+        ]
+      },
+      "expect": {
+        "card": "tree",
+        "full": "ok",
+        "server": "accept"
+      },
+      "length": 4997
+    },
+    {
+      "id": "em-nest-1541",
+      "description": "Alternating nested emphasis \"*a _a \" ... \" a_ a*\" (G1 probe: inline depth ~830 at 5,000 characters, cheap to scan, stopped by pass 1), 1541 characters",
+      "build": {
+        "parts": [
+          {
+            "repeat": "*a _a ",
+            "times": 128
+          },
+          "x",
+          {
+            "repeat": " a_ a*",
+            "times": 128
+          }
+        ]
+      },
+      "expect": {
+        "card": "tree",
+        "full": "tree",
+        "server": null
+      },
+      "length": 1537
+    },
+    {
+      "id": "em-nest-5000",
+      "description": "Alternating nested emphasis \"*a _a \" ... \" a_ a*\" (G1 probe: inline depth ~830 at 5,000 characters, cheap to scan, stopped by pass 1), 5000 characters",
+      "build": {
+        "parts": [
+          {
+            "repeat": "*a _a ",
+            "times": 416
+          },
+          "x",
+          {
+            "repeat": " a_ a*",
+            "times": 416
+          }
+        ]
+      },
+      "expect": {
+        "card": "tree",
+        "full": "tree",
+        "server": null
+      },
+      "length": 4993
+    },
+    {
+      "id": "images-1541",
+      "description": "Nested closed images, 1541 characters",
+      "build": {
+        "parts": [
+          {
+            "repeat": "![",
+            "times": 308
+          },
+          "x",
+          {
+            "repeat": "]()",
+            "times": 308
+          }
+        ]
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": null
+      },
+      "length": 1541
+    },
+    {
+      "id": "images-5000",
+      "description": "Nested closed images, 5000 characters",
+      "build": {
+        "parts": [
+          {
+            "repeat": "![",
+            "times": 999
+          },
+          "x",
+          {
+            "repeat": "]()",
+            "times": 999
+          }
+        ]
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": null
+      },
+      "length": 4996
+    },
+    {
+      "id": "text-directive-1541",
+      "description": "Nested \":a[\" text directives, 1541 characters",
+      "build": {
+        "parts": [
+          {
+            "repeat": ":a[",
+            "times": 513
+          },
+          "x"
+        ]
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": null
+      },
+      "length": 1540
+    },
+    {
+      "id": "text-directive-5000",
+      "description": "Nested \":a[\" text directives, 5000 characters",
+      "build": {
+        "parts": [
+          {
+            "repeat": ":a[",
+            "times": 1666
+          },
+          "x"
+        ]
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": null
+      },
+      "length": 4999
+    },
+    {
+      "id": "dir-open-1541",
+      "description": "\":::a\" lines left open, 1541 characters",
+      "build": {
+        "parts": [
+          {
+            "repeat": ":::a\n",
+            "times": 308
+          },
+          "x"
+        ]
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 1541
+    },
+    {
+      "id": "dir-open-5000",
+      "description": "\":::a\" lines left open, 5000 characters",
+      "build": {
+        "parts": [
+          {
+            "repeat": ":::a\n",
+            "times": 999
+          },
+          "x"
+        ]
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 4996
+    },
+    {
+      "id": "dir-quote-1541",
+      "description": "\":::a\" lines inside a quote, 1541 characters",
+      "build": {
+        "parts": [
+          "> ",
+          {
+            "repeat": ":::a\n",
+            "times": 307
+          }
+        ]
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 1537
+    },
+    {
+      "id": "dir-quote-5000",
+      "description": "\":::a\" lines inside a quote, 5000 characters",
+      "build": {
+        "parts": [
+          "> ",
+          {
+            "repeat": ":::a\n",
+            "times": 999
+          }
+        ]
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 4997
+    },
+    {
+      "id": "dir-list-1541",
+      "description": "\"- :::a\" lines in a list, 1541 characters",
+      "build": {
+        "repeat": "- :::a\n",
+        "times": 220
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 1540
+    },
+    {
+      "id": "dir-list-5000",
+      "description": "\"- :::a\" lines in a list, 5000 characters",
+      "build": {
+        "repeat": "- :::a\n",
+        "times": 714
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 4998
+    },
+    {
+      "id": "dir-long-fence-1541",
+      "description": "\"::::a\" lines (longer fence), 1541 characters",
+      "build": {
+        "repeat": "::::a\n",
+        "times": 256
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 1536
+    },
+    {
+      "id": "dir-long-fence-5000",
+      "description": "\"::::a\" lines (longer fence), 5000 characters",
+      "build": {
+        "repeat": "::::a\n",
+        "times": 833
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 4998
+    },
+    {
+      "id": "dir-22-lines-1541",
+      "description": "22 open \":::a\" then many plain lines, 1541 characters",
+      "build": {
+        "parts": [
+          {
+            "repeat": ":::a\n",
+            "times": 22
+          },
+          {
+            "repeat": "x\n",
+            "times": 715
+          }
+        ]
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 1540
+    },
+    {
+      "id": "dir-22-lines-5000",
+      "description": "22 open \":::a\" then many plain lines, 5000 characters",
+      "build": {
+        "parts": [
+          {
+            "repeat": ":::a\n",
+            "times": 22
+          },
+          {
+            "repeat": "x\n",
+            "times": 2445
+          }
+        ]
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 5000
+    },
+    {
+      "id": "www-underscore-1541",
+      "description": "\"www._\" run without whitespace, 1541 characters",
+      "build": {
+        "repeat": "www._",
+        "times": 308
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 1540
+    },
+    {
+      "id": "www-underscore-5000",
+      "description": "\"www._\" run without whitespace, 5000 characters",
+      "build": {
+        "repeat": "www._",
+        "times": 1000
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 5000
+    },
+    {
+      "id": "www-a-underscore-1541",
+      "description": "\"www.a_\" run without whitespace, 1541 characters",
+      "build": {
+        "repeat": "www.a_",
+        "times": 256
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 1536
+    },
+    {
+      "id": "www-a-underscore-5000",
+      "description": "\"www.a_\" run without whitespace, 5000 characters",
+      "build": {
+        "repeat": "www.a_",
+        "times": 833
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 4998
+    },
+    {
+      "id": "www-in-cell-1541",
+      "description": "\"www._\" run inside a table cell, 1541 characters",
+      "build": {
+        "parts": [
+          "a|b\n-|-\n",
+          {
+            "repeat": "www._",
+            "times": 306
+          },
+          "|c"
+        ]
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 1540
+    },
+    {
+      "id": "www-in-cell-5000",
+      "description": "\"www._\" run inside a table cell, 5000 characters",
+      "build": {
+        "parts": [
+          "a|b\n-|-\n",
+          {
+            "repeat": "www._",
+            "times": 998
+          },
+          "|c"
+        ]
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": "reject"
+      },
+      "length": 5000
+    },
+    {
+      "id": "ragged-headings-1541",
+      "description": "20x24 ragged table plus empty headings, 1541 characters",
+      "build": {
+        "parts": [
+          {
+            "repeat": "a",
+            "times": 20,
+            "sep": "|"
+          },
+          "\n",
+          {
+            "repeat": "-",
+            "times": 20,
+            "sep": "|"
+          },
+          "\n",
+          {
+            "repeat": "a",
+            "times": 24,
+            "sep": "\n"
+          },
+          "\n\n",
+          {
+            "repeat": "#\n",
+            "times": 706
+          }
+        ]
+      },
+      "expect": {
+        "card": "tree",
+        "full": "ok",
+        "server": "accept"
+      },
+      "length": 1541
+    },
+    {
+      "id": "ragged-headings-5000",
+      "description": "20x24 ragged table plus empty headings, 5000 characters",
+      "build": {
+        "parts": [
+          {
+            "repeat": "a",
+            "times": 20,
+            "sep": "|"
+          },
+          "\n",
+          {
+            "repeat": "-",
+            "times": 20,
+            "sep": "|"
+          },
+          "\n",
+          {
+            "repeat": "a",
+            "times": 24,
+            "sep": "\n"
+          },
+          "\n\n",
+          {
+            "repeat": "#\n",
+            "times": 2435
+          }
+        ]
+      },
+      "expect": {
+        "card": "tree",
+        "full": "ok",
+        "server": "accept"
+      },
+      "length": 4999
+    },
+    {
+      "id": "brackets-1541",
+      "description": "Unclosed \"[\" run, 1541 characters",
+      "build": {
+        "repeat": "[",
+        "times": 1541
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": null
+      },
+      "length": 1541
+    },
+    {
+      "id": "brackets-5000",
+      "description": "Unclosed \"[\" run, 5000 characters",
+      "build": {
+        "repeat": "[",
+        "times": 5000
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": null
+      },
+      "length": 5000
+    },
+    {
+      "id": "html-pi-1541",
+      "description": "G1 review S1: unclosed \"<?\" openers in one paragraph (\"a<?\" repeated), 1541 characters",
+      "build": {
+        "repeat": "a<?",
+        "times": 513
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": null
+      },
+      "length": 1539
+    },
+    {
+      "id": "html-pi-5000",
+      "description": "G1 review S1: unclosed \"<?\" openers in one paragraph (\"a<?\" repeated), 5000 characters",
+      "build": {
+        "repeat": "a<?",
+        "times": 1666
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": null
+      },
+      "length": 4998
+    },
+    {
+      "id": "html-decl-1541",
+      "description": "G1 review S1: unclosed \"<!a\" declarations in one paragraph, 1541 characters",
+      "build": {
+        "repeat": "a<!a",
+        "times": 385
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": null
+      },
+      "length": 1540
+    },
+    {
+      "id": "html-decl-5000",
+      "description": "G1 review S1: unclosed \"<!a\" declarations in one paragraph, 5000 characters",
+      "build": {
+        "repeat": "a<!a",
+        "times": 1250
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": null
+      },
+      "length": 5000
+    },
+    {
+      "id": "html-comment-1541",
+      "description": "G1 review S1: unclosed \"<!--\" comments in one paragraph, 1541 characters",
+      "build": {
+        "repeat": "a<!--",
+        "times": 308
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": null
+      },
+      "length": 1540
+    },
+    {
+      "id": "html-comment-5000",
+      "description": "G1 review S1: unclosed \"<!--\" comments in one paragraph, 5000 characters",
+      "build": {
+        "repeat": "a<!--",
+        "times": 1000
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": null
+      },
+      "length": 5000
+    },
+    {
+      "id": "html-cdata-1541",
+      "description": "G1 review S1 neighbour: \"<![CDATA[x]]\" in one paragraph (110-170 ms at 5,000), 1541 characters",
+      "build": {
+        "repeat": "a<![CDATA[x]] ",
+        "times": 110
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": null
+      },
+      "length": 1540
+    },
+    {
+      "id": "html-cdata-5000",
+      "description": "G1 review S1 neighbour: \"<![CDATA[x]]\" in one paragraph (110-170 ms at 5,000), 5000 characters",
+      "build": {
+        "repeat": "a<![CDATA[x]] ",
+        "times": 357
+      },
+      "expect": {
+        "card": "prescan",
+        "full": "prescan",
+        "server": null
+      },
+      "length": 4998
+    }
+  ]
+}

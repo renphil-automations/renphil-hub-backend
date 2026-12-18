@@ -1,5 +1,8 @@
-"""Per-user write rate limiting for the Thread widget
-(plan_thread_widget_2026-08-17.md §4.7 control 2).
+"""Per-user rate limiting, first built for the Thread widget's writes
+(plan_thread_widget_2026-08-17.md §4.7 control 2). `RATE_LIMITS` now also
+holds read buckets (the thread "voters" list) and product analytics
+ingestion; the reasoning below was written for the write buckets and holds
+for the others too (fail open, consume only on success).
 
 Fixed-window counters via Upstash Redis's `INCR` + `EXPIRE` — the pattern
 the plan names explicitly, and the only rate limiting that will exist at
@@ -52,6 +55,11 @@ RATE_LIMITS: dict[str, tuple[int, int]] = {
     "thread": (10, 3600),
     "comment": (30, 3600),
     "vote": (120, 3600),
+    # The thread likes/dislikes list, a READ (plan_thread_reactions_list_and_
+    # card_body_2026-12-05.md S5). Opened on click only, never polled, so
+    # 300/hour never limits a person but caps a client walking every post.
+    # Fails open like the write buckets.
+    "voters": (300, 3600),
     # Hub product-usage analytics ingestion, per batch request. A batch holds
     # at most 25 events and the browser flushes at most every 5 s (12
     # scheduled batches/min, plus the occasional tab-hide flush), so 20/min
@@ -74,7 +82,7 @@ _INCR_AND_EXPIRE_ON_FIRST_HIT_SCRIPT = (
 
 
 class RateLimitService:
-    """Thin async wrapper around Upstash Redis for fixed-window write limits."""
+    """Thin async wrapper around Upstash Redis for fixed-window per-user limits."""
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
@@ -84,7 +92,7 @@ class RateLimitService:
         )
         if not self._enabled:
             logger.warning(
-                "Upstash Redis is not configured — write rate limiting is "
+                "Upstash Redis is not configured — per-user rate limiting is "
                 "DISABLED (fails open, same posture as an unreachable "
                 "Upstash at request time — plan §4.7)."
             )

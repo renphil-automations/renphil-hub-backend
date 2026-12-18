@@ -74,7 +74,7 @@ import re
 import unicodedata
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from typing import Any
 
 from fastapi import HTTPException, status
@@ -107,6 +107,7 @@ from app.db_v2.models.thread import (
     ThreadVoteV2,
 )
 from app.db_v2.models.user import UserV2
+from app.helpers.thread_markdown_guard import same_body, structure_violation
 from app.models.auth import UserInfo
 from app.schemas.thread import (
     MAX_MENTIONS_PER_POST,
@@ -151,6 +152,8 @@ from app.schemas.thread import (
     ThreadUpdateResult,
     ThreadWidgetCounts,
     VoteResponse,
+    VoterEntry,
+    VoterListResponse,
 )
 from app.services.access_visibility_service import (
     NodeRef,
@@ -167,6 +170,9 @@ logger = logging.getLogger(__name__)
 THREADS_PAGE_SIZE = 20
 COMMENTS_PAGE_SIZE = 50
 NOTIFICATIONS_PAGE_SIZE = 20
+# The likes/dislikes list (plan_thread_reactions_list_and_card_body_2026-12-05.md
+# S5): fixed, with no client-supplied limit.
+VOTERS_PAGE_SIZE = 50
 
 # Notification triggers. D6 (plan_thread_widget_2026-08-17.md) fixed the
 # first two as "the only two"; plan_thread_moderation_2026-09-18.md §3.2 +
@@ -463,6 +469,37 @@ def _require_approved(thread: ThreadV2) -> None:
     own author (there is nothing to discuss until it's public)."""
     if thread.status != THREAD_STATUS_APPROVED:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Thread not found")
+
+
+# plan_thread_reactions_list_and_card_body_2026-12-05.md §9a G2 — the server
+# structure rule on write (`app/helpers/thread_markdown_guard.py`). Plain
+# string `detail`, so the client's error text reads as a sentence.
+THREAD_TOO_COMPLEX_MESSAGE = "This post is too complex to format. Simplify it and try again."
+COMMENT_TOO_COMPLEX_MESSAGE = "This comment is too complex to format. Simplify it and try again."
+
+
+def _structure_problem(
+    content: str | None, message: str, baselines: Iterable[str | None] = ()
+) -> HTTPException | None:
+    """G2: a 422 when `content` breaks the structure rule, else None.
+
+    `baselines` are the stored texts this write may legitimately re-send
+    unchanged (the edit exemption: an old over-limit body can still get a
+    title-only fix). They are compared with newlines normalised (CRLF / CR →
+    LF) and only consulted when the rule fails, so a lazy iterable that
+    queries is only run then. Create paths pass none (no exemption).
+
+    Called only by the write services AFTER their authorization gates, so a
+    caller who may not write never learns anything from it. Approve,
+    decline, delete and votes never call it."""
+    if content is None or structure_violation(content) is None:
+        return None
+    for baseline in baselines:
+        if same_body(content, baseline):
+            return None
+    # A literal 422: Starlette renamed the constant (`..._ENTITY` is
+    # deprecated, `..._CONTENT` is new), so neither name is portable.
+    return HTTPException(422, message)
 
 
 def _moderated_component_ids(db: Session, access: ViewerAccess | None) -> list[int]:
@@ -886,6 +923,203 @@ def generate_preview_excerpt(content: str) -> str:
             outside_links = _EXCERPT_INLINE_LINK_RE.sub("", excerpt)
     excerpt = excerpt.rstrip()
     return excerpt + "…" if cut else excerpt
+
+
+# The widget list card's STRUCTURED preview (plan_thread_reactions_list_and_
+# card_body_2026-12-05 P1, R7): unlike `generate_preview_excerpt` above, block
+# syntax (headings, lists, quotes, fences, tables) is KEPT, so the card
+# renders it the way the modal does. Built from the PUBLISHED body only
+# (`thread.content`; staged edits live in thread_revisions and never reach
+# here, S8). S9: the input is sliced to CAP + 1 code points before any
+# pattern runs, and every pattern below is linear.
+CARD_PREVIEW_MAX_CHARS = 1500
+# A line-break cut that would keep less than this share of the cap is skipped
+# in favour of a whitespace cut: a short heading followed by one long
+# paragraph must not collapse to just the heading.
+_CARD_PREVIEW_MIN_LINE_KEEP = CARD_PREVIEW_MAX_CHARS // 2
+# A closing fence is appended only for an opener of at most this many marks
+# (it must be at least as long as the opener) and whose indent / blockquote
+# prefix is at most this long (the closer reuses the prefix), so the output
+# can never grow past `CARD_PREVIEW_MAX_OUTPUT_CHARS`. A longer opener simply
+# runs to the end of the preview.
+_CARD_PREVIEW_MAX_FENCE_LEN = 32
+_CARD_PREVIEW_MAX_FENCE_PREFIX = 8
+# The true maximum length of a preview: the cap, plus "\n", the closer's
+# prefix and the closer's marks.
+CARD_PREVIEW_MAX_OUTPUT_CHARS = (
+    CARD_PREVIEW_MAX_CHARS + 1 + _CARD_PREVIEW_MAX_FENCE_PREFIX + _CARD_PREVIEW_MAX_FENCE_LEN
+)
+# A half link is dropped only when it starts within this many code points of
+# the end of the kept text (a cut-through link is a short tail; a stray `[`
+# far above is ordinary text), and never when that would leave nothing. A cut
+# URL (`](https://...` with no whitespace) is dropped at any distance, because
+# a truncated URL is a different URL.
+_CARD_PREVIEW_HALF_LINK_MAX_TAIL = 200
+# A last line made only of these characters, left behind by a mid-line cut,
+# would render as a setext heading, rule or table separator that the author
+# never wrote.
+_CARD_PREVIEW_BLOCK_NOISE_CHARS = frozenset("-=*_|: \t")
+# Opener: optional indent / blockquote markers, then 3+ backticks or tildes.
+# `[ \t>]*` and the fence characters are disjoint, so there is no ambiguity
+# to backtrack over; it only ever runs on one line of the <= CAP + 1 slice.
+_CARD_FENCE_LINE_RE = re.compile(r"^([ \t>]*)(`{3,}|~{3,})([^\n]*)$")
+
+
+def _open_code_fence(text: str) -> tuple[str, int, str] | None:
+    """The `(mark, length, prefix)` of the fenced code block `text` ends
+    inside, or None. CommonMark: a closer uses the opener's character, is at
+    least as long, and carries nothing but whitespace after it; a backtick
+    opener's info string holds no backtick."""
+    fence: tuple[str, int, str] | None = None
+    for line in text.split("\n"):
+        m = _CARD_FENCE_LINE_RE.match(line.rstrip("\r"))
+        if m is None:
+            continue
+        prefix, marks, info = m.group(1), m.group(2), m.group(3)
+        if fence is None:
+            if marks[0] == "`" and "`" in info:
+                continue
+            fence = (marks[0], len(marks), prefix)
+        elif marks[0] == fence[0] and len(marks) >= fence[1] and not info.strip():
+            fence = None
+    return fence
+
+
+def _drop_trailing_half_link(text: str, hard_cut: bool) -> str:
+    """Drop a link (`[label](url`, `![alt](url`, `:color[label]{...`) cut
+    through by the preview cap, with everything after its `[`. Only the LAST
+    LINE is examined (a label cannot span lines in `_EXCERPT_INLINE_LINK_RE`),
+    after the last complete link on it, using that same regex.
+
+    A `[` is a half link when it has no `]`, or `](` / `]{` with no closing
+    `)` / `}`, or (only after a HARD cut, where the next character could have
+    been `(`) when its `]` is the last character. After a line or whitespace
+    cut a complete `[label]` (`arr[i]`, `[^1]`, `[click][1]`, `- [ ]`) is
+    ordinary text. The drop is skipped when it would remove more than
+    `_CARD_PREVIEW_HALF_LINK_MAX_TAIL` code points (a cut URL excepted) or
+    leave nothing. The caller never calls this inside an open code fence."""
+    line_start = text.rfind("\n") + 1
+    line = text[line_start:]
+    tail_start = 0
+    for match in _EXCERPT_INLINE_LINK_RE.finditer(line):
+        tail_start = match.end()
+    tail = line[tail_start:]
+    open_idx = tail.rfind("[")
+    if open_idx == -1:
+        return text
+    seg = tail[open_idx:]
+    close = seg.find("]")
+    url_cut = False
+    if close == -1:
+        half = True
+    elif close == len(seg) - 1:
+        half = hard_cut
+    else:
+        after = seg[close + 1]
+        rest = seg[close + 2:]
+        if after == "(":
+            half = ")" not in rest
+            url_cut = half and not any(ch.isspace() for ch in rest)
+        elif after == "{":
+            half = "}" not in rest
+        else:
+            half = False
+    if not half:
+        return text
+    idx = line_start + tail_start + open_idx
+    if idx > 0 and text[idx - 1] == "!":
+        idx -= 1
+    elif text[:idx].endswith(":color"):
+        idx -= len(":color")
+    if len(text) - idx > _CARD_PREVIEW_HALF_LINK_MAX_TAIL and not url_cut:
+        return text
+    kept = text[:idx].rstrip()
+    return kept if kept else text
+
+
+def generate_card_preview(content: str) -> tuple[str, bool]:
+    """Return `(preview, truncated)` for the widget list card.
+
+    `truncated` is True if and only if visible (non-whitespace) content was
+    dropped. The preview is at most `CARD_PREVIEW_MAX_OUTPUT_CHARS` code
+    points (the cap plus an optional closing fence) and is never empty for a
+    body with visible text.
+
+    Steps: (1) a body of at most `CARD_PREVIEW_MAX_CHARS` code points comes
+    back unchanged; (2) a longer body whose overflow is only whitespace comes
+    back right-trimmed, not truncated; (3) otherwise `_cut_card_preview`
+    keeps the first CAP code points, cut at the last line break (when that
+    keeps at least half the cap), else the last whitespace, else hard; if
+    that is blank (a body that opens with a long run of whitespace) the body
+    is stripped and returned whole when it fits, else cut again from its
+    first visible character; (4) when the last line is not inside a code
+    fence: after a whitespace or hard cut a last line made only of
+    `-=*_|: ` is dropped, and a trailing half link is dropped; (5) an open
+    code fence is closed.
+
+    Remaining imperfections: a cut inside a table can leave a partial last
+    row (never when the cut is at a line break); inline code or emphasis cut
+    mid-line can leave one unpaired marker on the last line, rendered
+    literally; a ZWJ emoji sequence or flag can be split. A cut at a line or
+    whitespace boundary never splits an `@Token`; a hard cut (one unbroken
+    run) can, only for a token that starts the body."""
+    raw = content or ""
+    cap = CARD_PREVIEW_MAX_CHARS
+    if len(raw) <= cap:
+        return raw, False
+    if not raw[cap:].strip():
+        return raw.rstrip(), False
+
+    kept, kind = _cut_card_preview(raw)
+    if not kept.strip():
+        stripped = raw.strip()
+        if len(stripped) <= cap:
+            return stripped, False
+        kept, kind = _cut_card_preview(raw.lstrip())
+
+    fence = _open_code_fence(kept)
+    if fence is None:
+        if kind != "line":
+            line_start = kept.rfind("\n") + 1
+            last_line = kept[line_start:]
+            if last_line and set(last_line) <= _CARD_PREVIEW_BLOCK_NOISE_CHARS:
+                shorter = kept[:line_start].rstrip()
+                if shorter:
+                    kept = shorter
+        return _drop_trailing_half_link(kept, kind == "hard"), True
+    char, length, prefix = fence
+    if length <= _CARD_PREVIEW_MAX_FENCE_LEN and len(prefix) <= _CARD_PREVIEW_MAX_FENCE_PREFIX:
+        kept = f"{kept}\n{prefix}{char * length}"
+    return kept, True
+
+
+def _cut_card_preview(raw: str) -> tuple[str, str]:
+    """The first-CAP-code-points cut of a body longer than the cap, as
+    `(kept, kind)`, `kind` being "line", "word" or "hard" (how the cut was
+    made). `kept` is right-trimmed and may be blank."""
+    cap = CARD_PREVIEW_MAX_CHARS
+    window = raw[: cap + 1]  # one extra code point: is the cap on a boundary?
+    head = window[:cap]
+    newline = head.rfind("\n")
+    kind = "word"
+    if window[cap] == "\n":
+        cut, kind = cap, "line"  # the cap lands exactly on a line break
+    elif newline >= _CARD_PREVIEW_MIN_LINE_KEEP:
+        cut, kind = newline, "line"
+    elif window[cap].isspace() or head[-1].isspace():
+        cut = cap  # mid-line, but on a word boundary
+    else:
+        cut = -1
+        for i in range(cap - 1, 0, -1):
+            if head[i].isspace():
+                cut = i
+                break
+        if cut == -1:
+            cut, kind = cap, "hard"  # one unbroken run
+    kept = head[:cut].rstrip()
+    if kind == "hard":
+        kept = kept.rstrip("‍")
+    return kept, kind
 
 
 def _notify_mentions(
@@ -1414,12 +1648,26 @@ def _my_vote_for_comment(db: Session, comment_id: int, caller_email: str) -> int
 
 
 def _to_thread_summary(
-    thread: ThreadV2, my_vote: int, *, pending_revision_count: int = 0
+    thread: ThreadV2,
+    my_vote: int,
+    *,
+    with_card_preview: bool,
+    pending_revision_count: int = 0,
 ) -> ThreadSummary:
     """`pending_revision_count` is computed by the CALLER (it needs `user`
     and `access` for its scoping — `_can_see_thread_revisions` — which this
     serializer deliberately doesn't take); defaults to 0, the value every
-    caller that can't or needn't scope it (moderation rows, create) sends."""
+    caller that can't or needn't scope it (moderation rows, create) sends.
+    `with_card_preview` is required so every call site decides: the widget
+    list and the thread detail build the structured card preview; moderation
+    rows (Thread Review, History, decide responses) do not, so they do not
+    carry up to 1,500 extra characters per row (plan R6)."""
+    # P1 / S8: the structured card preview comes from the same published
+    # `thread.content` as `content_excerpt`, never from a pending revision.
+    if with_card_preview:
+        content_preview, content_truncated = generate_card_preview(thread.content)
+    else:
+        content_preview, content_truncated = "", False
     return ThreadSummary(
         id=thread.id,
         component_id=thread.component_id,
@@ -1442,6 +1690,8 @@ def _to_thread_summary(
         # excerpt. `thread.content` is already loaded on this row regardless
         # (ThreadV2 has no deferred columns), so this costs no extra query.
         content_excerpt=generate_preview_excerpt(thread.content),
+        content_preview=content_preview,
+        content_truncated=content_truncated,
         pending_revision_count=pending_revision_count,
         resubmission_count=thread.resubmission_count or 0,
         submitted_at=thread.submitted_at or thread.created_at,
@@ -1494,7 +1744,10 @@ def _to_thread_detail(
                 open_declined = _to_revision_summary(row)
     return ThreadDetail(
         **_to_thread_summary(
-            thread, my_vote, pending_revision_count=len(pending_revisions)
+            thread,
+            my_vote,
+            with_card_preview=True,
+            pending_revision_count=len(pending_revisions),
         ).model_dump(),
         content=thread.content,
         pending_revisions=pending_revisions,
@@ -2044,7 +2297,7 @@ def _to_moderation_rows(
         )
         items.append(
             ThreadModerationRow(
-                **_to_thread_summary(thread, my_vote=0).model_dump(),
+                **_to_thread_summary(thread, my_vote=0, with_card_preview=False).model_dump(),
                 component_link=component.link,
                 widget_title=widget_title,
                 location_label=location_label,
@@ -2061,7 +2314,7 @@ def _to_moderation_row(db: Session, thread: ThreadV2, component: ComponentV2) ->
         db, {component.id: component}
     )[component.id]
     return ThreadModerationRow(
-        **_to_thread_summary(thread, my_vote=0).model_dump(),
+        **_to_thread_summary(thread, my_vote=0, with_card_preview=False).model_dump(),
         component_link=component.link,
         widget_title=widget_title,
         location_label=location_label,
@@ -2164,7 +2417,10 @@ def list_threads_for_link(
     revision_counts = _pending_revision_counts(db, page, component, user, access=access)
     items = [
         _to_thread_summary(
-            t, my_votes.get(t.id, 0), pending_revision_count=revision_counts.get(t.id, 0)
+            t,
+            my_votes.get(t.id, 0),
+            with_card_preview=True,
+            pending_revision_count=revision_counts.get(t.id, 0),
         )
         for t in page
     ]
@@ -2211,6 +2467,13 @@ def create_thread_for_link(
     # (plan §4.7) must not leave a half-built thread behind (nothing is
     # `db.add`ed yet at this point).
     resolved = _validate_and_resolve_mentions(db, mentions or [], content, component=component)
+
+    # G2 structure rule: always on create (no stored baseline), after the
+    # 404/403 gates and the mention-cap 400 (the resubmit order), before
+    # anything is written.
+    problem = _structure_problem(content, THREAD_TOO_COMPLEX_MESSAGE)
+    if problem is not None:
+        raise problem
 
     # plan_thread_moderation_2026-09-18.md §0.1(1)/(2), §4.1 — an editor of
     # the widget or any of its ancestors auto-approves; a granted VIEWER's
@@ -2353,6 +2616,10 @@ def update_thread_by_id(
             "This thread was not approved and can no longer be edited",
         )
 
+    # G2 structure rule: runs inside each branch below, LAST among that
+    # branch's checks (after every existing 400/409) and before its first
+    # write, so it never changes which error an existing request gets.
+
     if thread.status == THREAD_STATUS_APPROVED:
         # plan_thread_edit_versioning §4.2 (owner decision 2) — the SAME
         # `_is_component_editor(component, access)` predicate
@@ -2420,6 +2687,14 @@ def update_thread_by_id(
                 "This is the text that was declined — change it before it goes back for review",
             )
 
+    # G2 structure rule, only when the body changes from the pending
+    # thread's own `content` (the Edit form's base). After U10, before any
+    # write.
+    problem = _structure_problem(content, THREAD_TOO_COMPLEX_MESSAGE, _thread_edit_baselines(db, thread))
+    if problem is not None:
+        db.rollback()  # release the lock before raising
+        raise problem
+
     # U9 — the stale-check token moves on every REAL change (title, content
     # or the set of mentioned emails), not on an unchanged resend: the
     # composer sends every field on each save, and a no-op must not make a
@@ -2460,6 +2735,33 @@ def update_thread_by_id(
         ),
         revision=None,
     )
+
+
+def _thread_edit_baselines(db: Session, thread: ThreadV2) -> Iterable[str | None]:
+    """G2: the stored texts a PATCH may re-send unchanged — the thread's own
+    `content` first, then (lazily, only if needed) every PENDING revision's
+    content (the "Update pending edit" form's base; on a legacy thread with
+    several pending edits any of them)."""
+    yield thread.content
+    rows = (
+        db.query(ThreadRevisionV2.content)
+        .filter(
+            ThreadRevisionV2.thread_id == thread.id,
+            ThreadRevisionV2.status == REVISION_STATUS_PENDING,
+        )
+        .all()
+    )
+    for (content,) in rows:
+        yield content
+
+
+def _stage_structure_check(db: Session, thread: ThreadV2, content: str | None) -> None:
+    """G2 on `_stage_thread_edit`'s PATCH paths: 422 (lock released) when
+    the changed body breaks the structure rule."""
+    problem = _structure_problem(content, THREAD_TOO_COMPLEX_MESSAGE, _thread_edit_baselines(db, thread))
+    if problem is not None:
+        db.rollback()  # release the locks before raising
+        raise problem
 
 
 def _ensure_original_revision(db: Session, thread: ThreadV2) -> None:
@@ -2731,6 +3033,23 @@ def _apply_editor_edit(
         db.rollback()  # release the lock before raising
         raise conflict
 
+    # G2 structure rule, after the 409 above and before any write, only when
+    # the body changes from its baselines:
+    # - PATCH: the live `content` or a pending revision's (publishing a
+    #   pending edit's own text equals approving it);
+    # - an editor-author's rework (`resubmission_of`, from
+    #   `resubmit_revision`, which leaves this branch's check to here so the
+    #   409 keeps its precedence): the declined edit's content or the live
+    #   `content`, the same baselines as the staged rework.
+    if resubmission_of is None:
+        baselines = [thread.content, *(row.content for row in pending)]
+    else:
+        baselines = [resubmission_of.content, thread.content]
+    problem = _structure_problem(content, THREAD_TOO_COMPLEX_MESSAGE, baselines)
+    if problem is not None:
+        db.rollback()  # release the lock before raising
+        raise problem
+
     _ensure_original_revision(db, thread)
     now = _utc_now()
     editor_email = _norm_email(user.email)
@@ -2933,6 +3252,10 @@ def _stage_thread_edit(
             if _is_unchanged(new_title, new_content, new_mentions, thread):
                 db.rollback()
                 raise _conflict("no_change", "This is already the published version of the thread")
+        # G2 structure rule ("Update pending edit"), only when the body
+        # changes from the live `content` or a pending edit's. After U4,
+        # before any write.
+        _stage_structure_check(db, thread, content)
         # A PLAIN edit updated back to the live text stays pending (U7).
         latest_pending.title = new_title
         latest_pending.content = new_content
@@ -2968,6 +3291,10 @@ def _stage_thread_edit(
             )
             db.rollback()
             raise conflict
+        # G2 structure rule (a new staged edit), only when the body changes
+        # from the live `content`. After U5, before any write. A rework
+        # (`resubmission_of`) was already checked by `resubmit_revision`.
+        _stage_structure_check(db, thread, content)
 
     # A pre-versioning thread gets its v1 first, so the history never
     # starts at v2 (a no-op after the migration's backfill).
@@ -3117,6 +3444,12 @@ def resubmit_thread(
     if _is_unchanged(title, content, resolved, thread):
         db.rollback()
         raise _conflict("unchanged_resubmission", "Change the thread before resubmitting")
+    # G2 structure rule, only when the body changes from the declined
+    # thread's `content` (the resubmit form's base). Nothing written yet.
+    problem = _structure_problem(content, THREAD_TOO_COMPLEX_MESSAGE, (thread.content,))
+    if problem is not None:
+        db.rollback()  # release the lock before raising
+        raise problem
 
     now = _utc_now()
     thread.title = title
@@ -3321,9 +3654,24 @@ def resubmit_revision(
     if _is_unchanged(title, content, resolved, thread):
         db.rollback()
         raise _conflict("no_change", "This is already the published version of the thread")
+    is_editor = _is_component_editor(component, access)
+    # G2 structure rule, only when the body changes from the declined edit's
+    # content (the rework form's base) or from the live thread's content
+    # (also stored text, shown beside the form). Nothing written yet. The
+    # staged branch has no later 409, so it is checked here; the editor
+    # branch is checked inside `_apply_editor_edit` with the same baselines,
+    # AFTER its 409 `earlier_revisions_pending`, so that 409 keeps its
+    # precedence.
+    if not is_editor:
+        problem = _structure_problem(
+            content, THREAD_TOO_COMPLEX_MESSAGE, (revision.content, thread.content)
+        )
+        if problem is not None:
+            db.rollback()  # release the locks before raising
+            raise problem
 
     try:
-        if _is_component_editor(component, access):
+        if is_editor:
             return _apply_editor_edit(
                 db, thread_id, component, user, title, content, None,
                 overwrite=overwrite, access=access,
@@ -5717,6 +6065,12 @@ def create_comment_for_thread(
     # leave a half-built comment or a bumped comment_count behind.
     resolved = _validate_and_resolve_mentions(db, mentions or [], content, component=component)
 
+    # G2 structure rule: always on create, after the 404/403 gates and the
+    # mention-cap 400, before anything is written.
+    problem = _structure_problem(content, COMMENT_TOO_COMPLEX_MESSAGE)
+    if problem is not None:
+        raise problem
+
     # Lock the parent thread before the recompute below, same reasoning as
     # the vote recipe (plan §4.4): the recompute's snapshot must be taken
     # after any concurrent comment-create/delete on this same thread has
@@ -5783,13 +6137,24 @@ def update_comment_by_id(
     _require_approved(thread)
     _require_author(comment.author_email, user)
 
-    # Same effective-content reasoning as update_thread_by_id.
+    # Same effective-content reasoning as update_thread_by_id. Resolved (a
+    # read, may 400 on the cap) before the G2 check below, nothing written.
+    resolved = None
     if mentions is not None:
         effective_content = content if content is not None else comment.content
-        previous_mentions = comment.mentions
         resolved = _validate_and_resolve_mentions(
             db, mentions, effective_content, component=component
         )
+
+    # G2 structure rule, only when the body changes from the stored comment
+    # (the edit form's base; comments have no revisions). After the
+    # 404/403 gates and the mention-cap 400, before any write.
+    problem = _structure_problem(content, COMMENT_TOO_COMPLEX_MESSAGE, (comment.content,))
+    if problem is not None:
+        raise problem
+
+    if resolved is not None:
+        previous_mentions = comment.mentions
         comment.mentions = resolved
         # plan §5.7 — same "only newly added mentions" rule as thread edits.
         _notify_newly_added_mentions(
@@ -5894,8 +6259,12 @@ def _cast_vote(
     else:
         now = _utc_now()
         if existing_vote is not None:
-            existing_vote.value = value
-            existing_vote.updated_at = now
+            # Only a real switch moves the vote time: a same-value re-vote
+            # leaves the row untouched, so the voters list (ordered by
+            # `updated_at`) does not jump the person to "just now".
+            if existing_vote.value != value:
+                existing_vote.value = value
+                existing_vote.updated_at = now
         else:
             db.add(
                 ThreadVoteV2(
@@ -5981,6 +6350,127 @@ def vote_on_comment(
         user=user,
         value=value,
     )
+
+
+# ---------------------------------------------------------
+# Who voted (plan_thread_reactions_list_and_card_body_2026-12-05.md L1).
+# Reading the list is gated exactly like reading the post: the same
+# resolve -> `_check_view_access` -> `_require_approved` chain as
+# `list_comments_for_thread`, run BEFORE any read of `thread_votes` (S1).
+# `access` is keyword-only with no default, so a caller cannot drop the gate
+# by forgetting the argument. One side per call (S3), a fixed page (S5), and
+# each entry is built field by field from a column-limited `users` query (S4).
+# Landmine 5: `rekey_email` does not rewrite `thread_votes.voter_email`, so
+# after an email change the old votes list under the old address.
+# ---------------------------------------------------------
+
+
+def list_voters_for_thread(
+    db: Session,
+    thread_id: int,
+    value: int,
+    cursor: str | None,
+    *,
+    access: ViewerAccess | None,
+) -> VoterListResponse:
+    thread, component = _require_thread_and_component(db, thread_id)
+    _check_view_access(component, access)
+    _require_approved(thread)
+    return _list_voters(db, ThreadVoteV2.thread_id == thread.id, value, cursor)
+
+
+def list_voters_for_comment(
+    db: Session,
+    comment_id: int,
+    value: int,
+    cursor: str | None,
+    *,
+    access: ViewerAccess | None,
+) -> VoterListResponse:
+    comment, thread, component = _require_comment_thread_and_component(db, comment_id)
+    _check_view_access(component, access)
+    _require_approved(thread)
+    return _list_voters(db, ThreadVoteV2.comment_id == comment.id, value, cursor)
+
+
+def _list_voters(db: Session, target_clause: Any, value: int, cursor: str | None) -> VoterListResponse:
+    """One page of one side's voters on one target, newest vote first.
+
+    Keyset on `(updated_at, id)` DESC with the shared cursor helpers (the
+    cursor carries `updated_at` in the slot the other lists use for
+    `created_at`). Callers have already run the gate chain."""
+    if value not in (1, -1):
+        # The router only lets 1 / -1 through; never mix sides (S3).
+        raise ValueError(f"vote side must be 1 or -1, got {value!r}")
+
+    query = db.query(ThreadVoteV2.id, ThreadVoteV2.voter_email, ThreadVoteV2.updated_at).filter(
+        target_clause, ThreadVoteV2.value == value
+    )
+    if cursor:
+        after_updated_at, after_id = _decode_cursor(cursor)
+        query = query.filter(
+            tuple_(ThreadVoteV2.updated_at, ThreadVoteV2.id) < (after_updated_at, after_id)
+        )
+    rows = (
+        query.order_by(ThreadVoteV2.updated_at.desc(), ThreadVoteV2.id.desc())
+        .limit(VOTERS_PAGE_SIZE + 1)
+        .all()
+    )
+    has_more = len(rows) > VOTERS_PAGE_SIZE
+    page = rows[:VOTERS_PAGE_SIZE]
+
+    people = _voter_people_by_email(db, {_norm_email(row.voter_email) for row in page})
+    items: list[VoterEntry] = []
+    for row in page:
+        email = _norm_email(row.voter_email)
+        person = people.get(email)
+        items.append(
+            VoterEntry(
+                name=(person.name or None) if person is not None else None,
+                email=email,
+                # D3: a soft-deleted person keeps their name, loses the headshot.
+                headshot_url=(
+                    (person.headshot or None)
+                    if person is not None and not person.is_deleted
+                    else None
+                ),
+                voted_at=row.updated_at,
+            )
+        )
+    next_cursor = _encode_cursor(page[-1].updated_at, page[-1].id) if has_more and page else None
+    return VoterListResponse(items=items, next_cursor=next_cursor)
+
+
+def _voter_people_by_email(db: Session, emails: set[str]) -> dict[str, Any]:
+    """normalized email -> a row holding ONLY `name`, `headshot`,
+    `is_deleted` (plus the two email columns used to key it). One query for
+    the whole page. Voters who lost access, or whose row is soft-deleted,
+    still resolve (D3): there is deliberately no access or `not_deleted()`
+    filter here. A work-email match wins over an alias match."""
+    emails = {email for email in emails if email}
+    if not emails:
+        return {}
+    rows = (
+        db.query(
+            UserV2.work_email,
+            UserV2.alias_email,
+            UserV2.name,
+            UserV2.headshot,
+            UserV2.is_deleted,
+        )
+        .filter(UserV2.matches_any_email(emails))
+        .all()
+    )
+    by_email: dict[str, Any] = {}
+    for row in rows:
+        alias = _norm_email(row.alias_email)
+        if alias in emails:
+            by_email[alias] = row
+    for row in rows:
+        work = _norm_email(row.work_email)
+        if work in emails:
+            by_email[work] = row
+    return by_email
 
 
 # ---------------------------------------------------------

@@ -243,6 +243,16 @@ class ThreadSummary(BaseModel):
     # links like the modal does. Revisions and notifications still use the
     # plain-text `generate_notification_excerpt`.
     content_excerpt: str = ""
+    # plan_thread_reactions_list_and_card_body P1 — the widget card's
+    # STRUCTURED preview (block markdown kept) and whether visible text was
+    # dropped to make it. At most
+    # `thread_service.CARD_PREVIEW_MAX_OUTPUT_CHARS` (1,500 + a closing fence,
+    # 1,541) code points, built from the published body only. Filled on the
+    # widget list and on ThreadDetail; moderation rows (Thread Review,
+    # History, decide responses) leave them EMPTY ("" / False). The defaults
+    # keep older response builders valid.
+    content_preview: str = ""
+    content_truncated: bool = False
     # plan_thread_edit_versioning_2026-09-22.md §3/§4.4 — how many staged
     # edits this thread has awaiting review, SCOPED server-side: non-zero
     # only for the thread's author or an editor of its widget (or any
@@ -1030,6 +1040,37 @@ class VoteResponse(BaseModel):
     up_count: int
     down_count: int
     my_vote: Literal[1, -1, 0]
+
+
+class VoterEntry(BaseModel):
+    """One person on a post's or comment's likes/dislikes list
+    (plan_thread_reactions_list_and_card_body_2026-12-05.md L1, D2/S4).
+    Exactly these four fields: the service builds each entry field by field
+    from a column-limited `users` lookup, never from a whole `UserV2` row.
+
+    `name` is None when no `users` row matches the vote's email (the client
+    shows `email` instead); a soft-deleted person keeps their name but gets
+    no headshot (D3). `voted_at` is the vote row's `updated_at`, so switching
+    sides moves the person to the top of the other list (D1)."""
+
+    name: str | None
+    email: str
+    headshot_url: str | None
+    voted_at: datetime
+
+
+class VoterListResponse(BaseModel):
+    """One page of `GET /threads/{id}/voters` or
+    `GET /threads/comments/{id}/voters`: one side only (`value` 1 or -1),
+    newest vote first, at most `thread_service.VOTERS_PAGE_SIZE` items."""
+
+    items: list[VoterEntry] = Field(default_factory=list)
+    next_cursor: str | None = None
+    view_as: bool = Field(
+        default=False,
+        description="True when computed from the View As parameters (`view_as` pairs).",
+    )
+    view_as_from: str | None = Field(default=None, description="The `view_as_from` audit email, echoed back under View As; null when none was sent or without `view_as` pairs.")
 
 
 # ---------------------------------------------------------
