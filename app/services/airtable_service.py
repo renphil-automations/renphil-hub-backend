@@ -10,6 +10,8 @@ worker thread to remain compatible with FastAPI's async event loop.
 from __future__ import annotations
 
 import asyncio
+import functools
+import hashlib
 import json
 import logging
 import random
@@ -17,7 +19,7 @@ import re
 import time
 import unicodedata
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Iterator
 
 from pyairtable import Api
@@ -28,6 +30,8 @@ from fastapi import HTTPException, status as _http_status
 from app.config import Settings, get_settings
 from app.helpers import airtable_formulas as af
 from app.helpers import airtable_ordering as ao
+from app.helpers import airtable_field_ids as fi
+from app.helpers.airtable_field_ids import FieldList
 from app.helpers.airtable_program_filter import (
     program_filter_field_usable,
     program_unmatched_entries,
@@ -304,6 +308,57 @@ def _is_unknown_field_error(exc: HTTPError) -> bool:
     return kind == "UNKNOWN_FIELD_NAME" or "unknown field name" in message.lower()
 
 
+def _airtable_error_parts(exc: HTTPError) -> tuple[str, str]:
+    """`(error.type, error.message)` of an Airtable error response, empty
+    strings when the body isn't that shape. FI-0: `fields[]` and `sort` give
+    `UNKNOWN_FIELD_NAME`, a formula gives `INVALID_FILTER_BY_FORMULA`."""
+    response = getattr(exc, "response", None)
+    try:
+        body = response.json() if response is not None else None
+    except Exception:
+        return "", ""
+    error = body.get("error") if isinstance(body, dict) else None
+    if isinstance(error, dict):
+        return str(error.get("type") or ""), str(error.get("message") or "")
+    return str(error or ""), ""
+
+
+def _options_with_names(options: dict[str, Any], names: dict[str, str]) -> dict[str, Any]:
+    """A records request with each reference `names` holds (`fields`,
+    `sort`, the formula's `{...}`) replaced by its current name (F13's name
+    fallback). `use_field_ids` stays, so rows remain keyed by ID. Raises
+    `FormulaFieldError` for a name that can't go in a formula."""
+    out = dict(options)
+    if out.get("fields"):
+        out["fields"] = [names.get(value, value) for value in out["fields"]]
+    if out.get("sort"):
+        sort: list[str] = []
+        for value in out["sort"]:
+            desc = isinstance(value, str) and value.startswith("-")
+            ref = value[1:] if desc else value
+            name = names.get(ref, ref)
+            if not desc and isinstance(name, str) and name.startswith("-"):
+                continue  # `airtable_sort_option`'s one limit: skipped
+            sort.append(("-" + name) if desc else name)
+        out["sort"] = sort
+    if out.get("formula"):
+        out["formula"] = fi.formula_ids_to_names(out["formula"], names)
+    return out
+
+
+def _parse_utc(value: Any) -> datetime | None:
+    """An ISO timestamp (or a datetime) as an aware UTC datetime, None when
+    unreadable. A naive value is read as UTC."""
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    if not isinstance(value, datetime):
+        return None
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
 def _probe_field_missing(api: Api, table: Any, column: str) -> bool | None:
     """Ask Airtable whether `column` exists in the table: one record, only
     that field, no view, formula or sort. True: Airtable answered "unknown
@@ -390,6 +445,94 @@ _FIELD_TYPE_HINTS: dict[str, str] = {
 }
 
 
+def _envelope_read_at(envelope: dict[str, Any]) -> datetime | None:
+    """When a cached entry's rows were read (`last_updated_date`, written
+    right after the walk), None when missing or unreadable."""
+    stamp = envelope.get("last_updated_date")
+    if not isinstance(stamp, str):
+        return None
+    try:
+        written = datetime.fromisoformat(stamp)
+    except ValueError:
+        return None
+    return written if written.tzinfo else written.replace(tzinfo=timezone.utc)
+
+
+def _ids_in_result(result: Any) -> set[str]:
+    """Every field ID a widget response still carries (columns, row keys,
+    the drill-down's title, the chart's group field)."""
+    found: set[str] = set()
+
+    def _add(value: Any) -> None:
+        if fi.is_field_id(value):
+            found.add(value)
+
+    for value in getattr(result, "fields", None) or []:
+        _add(value)
+    for row in getattr(result, "rows", None) or []:
+        keys = row.keys() if isinstance(row, dict) else (getattr(row, "fields", None) or {}).keys()
+        for key in keys:
+            _add(key)
+    _add(getattr(result, "title_field", None))
+    _add(getattr(result, "group_field", None))
+    return found
+
+
+def _relabel_result(result: Any, id_read: Any) -> Any:
+    """The response with every field ID turned into its label (F8, §5):
+    columns, row keys, the drill-down's title and detail fields, the chart's
+    group field. A field ID no label knows is left out (`labels_for`,
+    `relabel_row`)."""
+    update: dict[str, Any] = {}
+    fields = getattr(result, "fields", None)
+    if isinstance(fields, list):
+        update["fields"] = id_read.labels_for(fields)
+    rows = getattr(result, "rows", None)
+    if isinstance(rows, list):
+        new_rows: list[Any] = []
+        for row in rows:
+            if isinstance(row, dict):
+                new_rows.append(id_read.relabel_row(row))
+            elif hasattr(row, "fields") and hasattr(row, "model_copy"):
+                new_rows.append(row.model_copy(update={"fields": id_read.relabel_row(row.fields)}))
+            else:
+                new_rows.append(row)
+        update["rows"] = new_rows
+    for key in ("title_field", "group_field"):
+        value = getattr(result, key, None)
+        if isinstance(value, str):
+            update[key] = id_read.label(value)
+    if not update or not hasattr(result, "model_copy"):
+        return result
+    return result.model_copy(update=update)
+
+
+def _relabelled(method: Any) -> Any:
+    """For a read by field ID (`id_read=` given): the response relabelled
+    with current names once the method returns, so every computation inside
+    (filters, order, aggregation, projection) runs on IDs.
+
+    Before relabelling, a field ID no label knows triggers the request's one
+    list refresh ONLY when the list was read before the rows were (FI-1
+    note 2, `FieldIdRead.list_older_than`): a field added since. Otherwise it
+    is a deleted field still in a cached entry, and refreshing would read the
+    schema live on every view until the next re-walk. Idempotent, so a
+    relabelled response passing through a second time is unchanged."""
+
+    @functools.wraps(method)
+    async def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        result = await method(self, *args, **kwargs)
+        id_read = kwargs.get("id_read")
+        if id_read is None or result is None:
+            return result
+        unknown = {fid for fid in _ids_in_result(result) if fid not in id_read.labels}
+        if unknown and id_read.list_older_than(id_read.rows_read_at):
+            await id_read.refresh_once()
+        return _relabel_result(result, id_read)
+
+    return wrapper
+
+
 class AirtableService:
     """Async-friendly wrapper around ``pyairtable``."""
 
@@ -432,6 +575,7 @@ class AirtableService:
 
     _WIDGET_PAGE_SIZE = 100
 
+    @_relabelled
     async def fetch_widget_rows(
         self,
         *,
@@ -445,8 +589,16 @@ class AirtableService:
         cursor: str | None = None,
         order: list[dict[str, str]] | None = None,
         program_filter: ProgramFilter | None = None,
+        id_read: Any = None,
     ):
-        """One page of rows for a dashboard Airtable widget, filtered
+        """`id_read` (FI-3): a read by field ID. The settings passed are
+        resolved IDs; the request carries `use_field_ids`; the email filter is
+        checked again in Python on each row's value read by ID (F10, the same
+        `personalize_match` rule as the formula's clause), with the email
+        field fetched for it and stripped again; the response is relabelled
+        with current names (`_relabelled`).
+
+        One page of rows for a dashboard Airtable widget, filtered
         server-side under the app's own identity.
 
         The caller supplies only a page cursor — never a formula, columns,
@@ -562,15 +714,18 @@ class AirtableService:
 
         base_formula = formula
         formula = af.AND(formula, program_clause)
-        fetch_columns = row_filter.fetch_columns(selected_columns)
+        fetch_columns = row_filter.fetch_columns(
+            selected_columns, with_email_field=id_read is not None
+        )
         # The program field rides along for the Python check and so that a
         # renamed or deleted field is noticed for every viewer; it never
-        # reaches the client unless the admin selected it.
-        strip_column = (
-            program_column
-            if selected_columns and program_column and program_column not in selected_columns
-            else None
-        )
+        # reaches the client unless the admin selected it. On a read by ID
+        # the email field rides along too (F10).
+        strip_columns = [
+            column
+            for column in (fetch_columns or [])
+            if selected_columns and column not in selected_columns
+        ]
         # The read itself proves the field exists when it NAMED the field
         # (projection or clause): Airtable rejects unknown names.
         program_named = bool(program_clause) or bool(
@@ -591,6 +746,8 @@ class AirtableService:
         sort = ao.airtable_sort_option(order)
         if sort:
             options["sort"] = sort
+        if id_read is not None:
+            options["use_field_ids"] = True
 
         # `table.all()` / `.iterate()` both swallow the response's `offset`,
         # so neither can hand back a next-page cursor. Drop to the raw
@@ -598,18 +755,31 @@ class AirtableService:
         api = Api(api_key.strip(), retry_strategy=_WIDGET_RETRY_STRATEGY)
         table = api.table(base_id, table_id)
 
+        def _page(opts: dict[str, Any]) -> Any:
+            return _list_records_page_program_fallback(
+                api,
+                table,
+                opts,
+                program_clause=program_clause,
+                base_formula=base_formula,
+                program_column=program_column,
+            )
+
         follows_left = self._LIVE_EMPTY_PAGE_FOLLOWS if row_filter.program_active else 0
         while True:
             try:
-                payload = await asyncio.to_thread(
-                    _list_records_page_program_fallback,
-                    api,
-                    table,
-                    options,
-                    program_clause=program_clause,
-                    base_formula=base_formula,
-                    program_column=program_column,
-                )
+                if id_read is None:
+                    payload = await asyncio.to_thread(
+                        _list_records_page_program_fallback,
+                        api,
+                        table,
+                        options,
+                        program_clause=program_clause,
+                        base_formula=base_formula,
+                        program_column=program_column,
+                    )
+                else:
+                    payload, options = await self._records_page(_page, options, id_read=id_read)
             except _ProgramFieldMissing:
                 await self._remember_program_field(url, program_column, missing=True)
                 return _field_missing_page()
@@ -633,7 +803,12 @@ class AirtableService:
                 )
             ):
                 return _field_missing_page()
-            rows = row_filter.apply_program_only(page_rows)
+            if id_read is not None:
+                # F10: the formula is only a pre-filter on a read by ID; the
+                # email (and program) check runs on the values read by ID.
+                rows = row_filter.apply(page_rows)
+            else:
+                rows = row_filter.apply_program_only(page_rows)
             next_offset = payload.get("offset")
             if rows or not next_offset or follows_left <= 0:
                 break
@@ -641,9 +816,12 @@ class AirtableService:
             options["offset"] = next_offset
             await asyncio.sleep(self._WALK_THROTTLE_SECONDS)
 
-        if strip_column:
+        if id_read is not None:
+            id_read.rows_read_at = datetime.now(timezone.utc)
+        if strip_columns:
+            stripped = set(strip_columns)
             rows = [
-                {key: value for key, value in row.items() if key != strip_column}
+                {key: value for key, value in row.items() if key not in stripped}
                 for row in rows
             ]
 
@@ -718,6 +896,113 @@ class AirtableService:
             self._program_field_check_key(cache, url, column),
             {"missing": bool(missing)},
             ttl_seconds=self._settings.AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS,
+        )
+
+    # ── Deleted fields (plan_airtable_field_ids §4.4, FI-4) ─────────────
+    #
+    # What a field list read just now said about the references a widget
+    # reported missing: deleted, or there after all (a cached list older
+    # than the field). Per component (its `link`), by field ID (or the saved
+    # name a list could not place). Two lifetimes, kept per reference:
+    #
+    # * deleted: `AIRTABLE_DELETED_FIELD_MEMORY_SECONDS` (hours). A deletion
+    #   rarely reverses, and a short memory made a blocked widget fall back
+    #   to Airtable's 422 or a wrong number whenever the next schema read
+    #   failed or was refused;
+    # * there after all: `AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS`.
+    #
+    # `checked_at` is the read time of the list the answers came from, so a
+    # newer list read just now decides again (and renews or ends them). Only
+    # viewer reads and the index snapshot write it; previews never do (F2).
+    # Tied to the table the list was read for, so a table change ignores it.
+    _DELETED_FIELDS_ENDPOINT = "widget_deleted_fields"
+
+    def _deleted_fields_table(self, url: str) -> str | None:
+        try:
+            base_id, table_id, _view_id = self._parse_airtable_share_url(url)
+        except Exception:
+            return None
+        return f"{base_id}/{table_id}"
+
+    def _deleted_field_memory_seconds(self) -> int:
+        # `getattr`: hand-built settings stand-ins in older tests lack it.
+        return int(getattr(self._settings, "AIRTABLE_DELETED_FIELD_MEMORY_SECONDS", 21_600))
+
+    async def deleted_fields_memory(
+        self, link: str, url: str
+    ) -> tuple[dict[str, bool], datetime | None]:
+        """The remembered answers for this component that have not expired
+        (`{ref: deleted?}`) and the read time of the list they came from.
+        `({}, None)` when there are none (or the cache is off, or they were
+        for another table). Never calls Airtable."""
+        cache = get_cache_service()
+        table = self._deleted_fields_table(url)
+        if not cache.enabled or not link or table is None:
+            return {}, None
+        cached = await cache.get(cache.build_key(self._DELETED_FIELDS_ENDPOINT, {"link": link}))
+        if not isinstance(cached, dict) or cached.get("table") != table:
+            return {}, None
+        refs = cached.get("refs")
+        if not isinstance(refs, dict):
+            return {}, None
+        now = datetime.now(timezone.utc)
+        known: dict[str, bool] = {}
+        for ref, answer in refs.items():
+            # An entry written before the two lifetimes (a bare bool) is
+            # ignored: it lived a minute at most.
+            if not isinstance(answer, dict):
+                continue
+            until = _parse_utc(answer.get("until"))
+            if until is None or until <= now:
+                continue
+            known[str(ref)] = bool(answer.get("deleted"))
+        return known, _parse_utc(cached.get("checked_at"))
+
+    async def deleted_fields_known(self, link: str, url: str) -> dict[str, bool]:
+        """`deleted_fields_memory` without the read time."""
+        known, _checked_at = await self.deleted_fields_memory(link, url)
+        return known
+
+    async def remember_deleted_fields(
+        self,
+        link: str,
+        url: str,
+        refs: dict[str, bool],
+        *,
+        checked_at: datetime | None = None,
+    ) -> None:
+        """Replace this component's remembered answers with `refs`.
+        `checked_at`: the read time of the list they came from (now when not
+        given)."""
+        cache = get_cache_service()
+        table = self._deleted_fields_table(url)
+        if not cache.enabled or not link or table is None or not refs:
+            return
+        deleted = sorted(ref for ref, gone in refs.items() if gone)
+        if deleted:
+            logger.warning(
+                "Airtable widget %s names fields deleted in Airtable (%s); a "
+                "deleted field it uses blocks it until an editor picks another",
+                link,
+                ", ".join(deleted),
+            )
+        now = datetime.now(timezone.utc)
+        short = int(self._settings.AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS)
+        long = max(self._deleted_field_memory_seconds(), short)
+        await cache.set(
+            cache.build_key(self._DELETED_FIELDS_ENDPOINT, {"link": link}),
+            {
+                "table": table,
+                "checked_at": (checked_at or now).isoformat(),
+                "refs": {
+                    ref: {
+                        "deleted": bool(gone),
+                        "until": (now + timedelta(seconds=long if gone else short)).isoformat(),
+                    }
+                    for ref, gone in refs.items()
+                },
+            },
+            ttl_seconds=long if deleted else short,
         )
 
     async def _program_field_missing(
@@ -812,8 +1097,12 @@ class AirtableService:
         view_id: str | None,
         fetch_fields: list[str] | None,
         formula: str | None,
+        id_read: Any = None,
     ) -> tuple[list[dict[str, Any]], list[str], bool]:
-        """Walk every page of `table` matching `formula`, feeding each
+        """`id_read` (FI-3): the walk reads by field ID (`use_field_ids`, so
+        rows and `seen_fields` are keyed by ID) with §4.3's one retry.
+
+        Walk every page of `table` matching `formula`, feeding each
         response's `offset` back as the next page's request, throttled to
         `_WALK_THROTTLE_SECONDS`. Reuses the given `api`/`table` across every
         page rather than rebuilding per page (plan landmine L7).
@@ -840,6 +1129,10 @@ class AirtableService:
             options["fields"] = list(fetch_fields)
         if formula:
             options["formula"] = formula
+        if id_read is not None:
+            # Always together with `fields[]` by ID (FI-0 2a): without it
+            # rows come back keyed by name.
+            options["use_field_ids"] = True
 
         rows: list[dict[str, Any]] = []
         seen_fields: list[str] = []
@@ -893,9 +1186,16 @@ class AirtableService:
             last_request_at = time.monotonic()
 
             try:
-                payload = await asyncio.to_thread(
-                    _list_records_page, api, table, options
-                )
+                if id_read is None:
+                    payload = await asyncio.to_thread(
+                        _list_records_page, api, table, options
+                    )
+                else:
+                    payload, options = await self._records_page(
+                        lambda opts: _list_records_page(api, table, opts),
+                        options,
+                        id_read=id_read,
+                    )
             except RequestException as exc:
                 logger.error("Airtable widget cache walk failed: %s", exc)
                 raise AirtableError(f"Airtable API error: {exc}") from exc
@@ -945,6 +1245,68 @@ class AirtableService:
 
         return rows, seen_fields, False
 
+    async def _probe_unnamed_fields(
+        self,
+        *,
+        api: Api,
+        table: Any,
+        fetch_fields: list[str] | None,
+        id_read: Any,
+    ) -> None:
+        """Ask Airtable once about the fields this walk did not name (FI-4
+        review, plan_airtable_field_ids §4.4).
+
+        A Metric or Chart walk fetches every field (no `fields[]`), so
+        Airtable never rejects a deleted sum, count, group or click-through
+        field, and while the cached field list still shows it nothing looks
+        missing: the Metric showed 0 until the list cache expired. Checking
+        the walked rows is not enough (Airtable leaves empty cells out, so a
+        field empty in every row looks the same as a missing one), hence one
+        extra one-record read whose `fields[]` names them, per walk, never
+        per view.
+
+        A 422 for an unknown field refreshes the field list (the request's
+        one refresh) and records every probed ID the fresh list lacks in
+        `id_read.deleted_ids`: the router then blocks the widget exactly as
+        for a Table column (`confirm_from_rejection`), and the refresh has
+        rewritten the shared list, so the next view sees the field missing
+        even when this walk was the scheduled refresh. The walk itself is
+        never failed by the probe: its rows are valid either way. Any other
+        failure decides nothing. Only on a read by ID (the name path has no
+        list to confirm with, F5)."""
+        if id_read is None:
+            return
+        named = set(fetch_fields or [])
+        probe = [
+            field_id
+            for field_id in getattr(id_read, "probe_fields", ())
+            if field_id not in named and field_id not in id_read.deleted_ids
+        ]
+        if not probe:
+            return
+        options = {"fields": probe, "max_records": 1, "page_size": 1, "use_field_ids": True}
+        try:
+            await asyncio.to_thread(
+                lambda: api.request("get", table.urls.records, options=options)
+            )
+            return
+        except HTTPError as exc:
+            if not _is_unknown_field_error(exc):
+                return
+        except Exception:
+            return
+        fresh = await id_read.refresh_once()
+        if fresh is None:
+            return
+        gone = [field_id for field_id in probe if not fresh.has_id(field_id)]
+        if gone:
+            id_read.deleted_ids.update(gone)
+            logger.warning(
+                "Airtable widget walk: fields the widget reads were deleted in "
+                "Airtable (%s)",
+                ", ".join(gone),
+            )
+
     async def _build_widget_cache_envelope(
         self,
         *,
@@ -956,8 +1318,15 @@ class AirtableService:
         personalize_enabled: bool,
         personalize_column: str | None,
         program_filter_column: str | None = None,
+        id_read: Any = None,
     ) -> tuple[dict[str, Any] | None, str]:
-        """Walk the widget's FULL, unpersonalized (filters-only) row set and
+        """`id_read` (FI-3, F8): the settings passed are resolved IDs, the walk
+        reads by ID and the envelope stores rows keyed by ID (`field_ids:
+        True`); every read relabels them with the current names, so a rename
+        never needs a re-walk. `last_updated_date` is the rows' read time for
+        the `read_at` rule (`FieldIdRead.list_older_than`).
+
+        Walk the widget's FULL, unpersonalized (filters-only) row set and
         shape it into the envelope stored in the cache. Returns
         `(envelope, status)`, `status` one of:
 
@@ -1030,12 +1399,21 @@ class AirtableService:
         try:
             rows, seen_fields, oversized = await self._walk_full_table(
                 api=api, table=table, view_id=view_id, fetch_fields=fetch_fields, formula=formula,
+                id_read=id_read,
             )
+            if not oversized:
+                await self._probe_unnamed_fields(
+                    api=api, table=table, fetch_fields=fetch_fields, id_read=id_read
+                )
         finally:
             await cache.release_lock(base_lock_key, base_lock_token)
 
         if oversized:
             return None, "oversized"
+        if id_read is not None:
+            envelope_extra: dict[str, Any] = {"field_ids": True}
+        else:
+            envelope_extra = {}
 
         envelope = {
             "endpoint": "widget_rows",
@@ -1051,6 +1429,7 @@ class AirtableService:
             "rows": rows,
             "row_count": len(rows),
             "last_updated_date": datetime.now(timezone.utc).isoformat(),
+            **envelope_extra,
         }
         return envelope, "ok"
 
@@ -1135,14 +1514,86 @@ class AirtableService:
     # Self-heals in AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS (60s). Not worth
     # keying on the token, which would multiply the entry per widget. Largely
     # moot once the PAT is rotated to hold `schema.bases:read`.
+    #
+    # The marker also records WHY the read failed (`status`: `no_permission`
+    # or `failed`) and a fingerprint of the token that made it. The hints
+    # path ignores both (any marker = no hints, as before). `get_field_list`
+    # uses them: a refusal is a fact about one token, so it must not stop a
+    # widget on the same table whose own token can read the schema.
+    #
+    # A refusal is ALSO recorded under a key of its own per token (FI-2,
+    # plan_airtable_field_ids §4.2): the shared marker holds one token at a
+    # time, so two refused tokens on one table overwrote each other's and
+    # each request read live again. `get_field_list` reads the per-token key
+    # for refusals and the shared marker for `failed` reads (rate limit,
+    # network, 5xx, unknown table), which concern every token. The shared
+    # marker is still written for a refusal too, so the hints path sees
+    # exactly what it saw before.
     async def _mark_schema_unavailable(
-        self, cache: CacheService, cache_key: str, *, reason: str
+        self,
+        cache: CacheService,
+        cache_key: str,
+        *,
+        reason: str,
+        status: str = "failed",
+        api_key: str | None = None,
+        hold_seconds: int | None = None,
     ) -> None:
+        """`hold_seconds` (GF-2 G2.5, the cache refresh hook only): the
+        per-token marker is (re)written with this TTL and `hold: True`, so
+        THIS token is not tried again on this table for that long (a refusal,
+        or a table gone from the base). Another token is not stopped."""
+        fingerprint = self._token_fingerprint(api_key)
+        marker = {
+            "reason": reason,
+            "status": status,
+            "token": fingerprint,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+        ttl = self._settings.AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS
         await cache.set(
-            f"{cache_key}{self._SCHEMA_NEGATIVE_CACHE_SUFFIX}",
-            {"reason": reason, "checked_at": datetime.now(timezone.utc).isoformat()},
-            ttl_seconds=self._settings.AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS,
+            f"{cache_key}{self._SCHEMA_NEGATIVE_CACHE_SUFFIX}", marker, ttl_seconds=ttl
         )
+        if status == "no_permission" and fingerprint:
+            await cache.set(
+                self._schema_refusal_key(cache_key, fingerprint), marker, ttl_seconds=ttl
+            )
+        if hold_seconds and fingerprint:
+            await cache.set(
+                self._schema_refusal_key(cache_key, fingerprint),
+                {**marker, "hold": True},
+                ttl_seconds=int(hold_seconds),
+            )
+
+    async def field_list_held(self, *, base_id: str, table_id: str, api_key: str) -> bool:
+        """Is this token held off this table's schema read (GF-2 G2.5: the
+        hook's age check was refused, or the table was not in the base, within
+        the hold)? Cache read only; False with the cache off or no token."""
+        cache = get_cache_service()
+        fingerprint = self._token_fingerprint(api_key)
+        if not cache.enabled or not fingerprint:
+            return False
+        cache_key = cache.build_key(
+            self._SCHEMA_CACHE_ENDPOINT, {"base_id": base_id, "table_id": table_id}
+        )
+        marker = await cache.get(self._schema_refusal_key(cache_key, fingerprint))
+        return isinstance(marker, dict) and bool(marker.get("hold"))
+
+    @classmethod
+    def _schema_refusal_key(cls, cache_key: str, fingerprint: str) -> str:
+        """The per-token refusal marker's key: the table's schema key plus
+        the token's fingerprint (never the token)."""
+        return f"{cache_key}{cls._SCHEMA_NEGATIVE_CACHE_SUFFIX}:{fingerprint}"
+
+    @staticmethod
+    def _token_fingerprint(api_key: str | None) -> str | None:
+        """A short one-way fingerprint of a token, only to tell "the same
+        token" from "another token" in the schema negative marker. Never the
+        token itself."""
+        token = (api_key or "").strip()
+        if not token:
+            return None
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
 
     async def fetch_table_field_hints_with_status(
         self, *, base_id: str, table_id: str, api_key: str
@@ -1244,7 +1695,7 @@ class AirtableService:
         """
         cache = get_cache_service()
         cache_key = cache.build_key(
-            "widget_schema", {"base_id": base_id, "table_id": table_id}
+            self._SCHEMA_CACHE_ENDPOINT, {"base_id": base_id, "table_id": table_id}
         )
 
         if not force_live:
@@ -1267,40 +1718,17 @@ class AirtableService:
             if isinstance(cached, dict):
                 # No field-name list on a cache hit; only the force_live
                 # (preview) path needs it, and that path skips this shortcut.
-                return cached, [], True, None
+                return self._schema_cache_hints(cached), [], True, None
             if await cache.get(f"{cache_key}{self._SCHEMA_NEGATIVE_CACHE_SUFFIX}") is not None:
                 return {}, [], False, None
 
-        try:
-            api = Api(api_key.strip(), retry_strategy=_WIDGET_RETRY_STRATEGY)
-            table_schema = await asyncio.to_thread(
-                lambda: api.base(base_id).schema().table(table_id)
-            )
-        except RequestException as exc:
-            # PAT lacks `schema.bases:read` → 403, until the token is rotated.
-            logger.warning(
-                "Airtable schema fetch failed (base=%s table=%s): %s — no type hints",
-                base_id, table_id, exc,
-            )
-            await self._mark_schema_unavailable(cache, cache_key, reason="fetch_failed")
-            return {}, [], False, None
-        except Exception:
-            # `BaseSchema.table(id)` raises a bare KeyError (NOT
-            # RequestException) for a stale/renamed table_id — `_find` ends
-            # in a dict subscript, pyairtable/models/schema.py:115. Must be
-            # caught separately or one bad widget 500s every viewer.
-            logger.exception(
-                "Unexpected error building Airtable field hints (base=%s table=%s)",
-                base_id, table_id,
-            )
-            await self._mark_schema_unavailable(cache, cache_key, reason="unexpected_error")
+        table_schema, _status, _read_at = await self._read_table_schema_live(
+            cache, cache_key, base_id=base_id, table_id=table_id, api_key=api_key
+        )
+        if table_schema is None:
             return {}, [], False, None
 
-        hints = {
-            f.name: hint
-            for f in table_schema.fields
-            if (hint := _FIELD_TYPE_HINTS.get(f.type))
-        }
+        hints = self._hints_from_schema_fields(table_schema.fields)
         # Full ordered field-name list from the SAME schema read, so a caller
         # that needs every column (the editor preview's dropdowns) doesn't pay
         # for a second Metadata call.
@@ -1310,12 +1738,535 @@ class AirtableService:
         program_fields = [
             f.name for f in table_schema.fields if program_filter_field_usable(f)
         ]
-        await cache.set(
-            cache_key,
-            hints,
-            ttl_seconds=self._settings.AIRTABLE_SCHEMA_CACHE_TTL_SECONDS,
-        )
         return hints, field_names, True, program_fields
+
+    async def preview_schema(
+        self, *, base_id: str, table_id: str, api_key: str
+    ) -> tuple[tuple[dict[str, str], list[str], bool, list[str] | None], FieldList | None, str]:
+        """The editor preview's ONE live schema read with THIS token
+        (FI-3): `fetch_table_field_hints_with_status`'s four values, plus the
+        field list from the same read and its status. The preview passes the
+        four values back in (`schema_read`), so it makes no second read, and
+        uses the list to resolve the body's names and to report `field_list`
+        and `field_ids_enabled`. Writes the shared cache like that method."""
+        cache = get_cache_service()
+        cache_key = cache.build_key(
+            self._SCHEMA_CACHE_ENDPOINT, {"base_id": base_id, "table_id": table_id}
+        )
+        table_schema, status, read_at = await self._read_table_schema_live(
+            cache, cache_key, base_id=base_id, table_id=table_id, api_key=api_key
+        )
+        if table_schema is None:
+            return ({}, [], False, None), None, status
+        fields = list(table_schema.fields)
+        hints = self._hints_from_schema_fields(fields)
+        names = [f.name for f in fields]
+        program_fields = [f.name for f in fields if program_filter_field_usable(f)]
+        field_list = FieldList.from_schema_fields(fields, read_at=read_at)
+        return (hints, names, True, program_fields), field_list, "ok"
+
+    # ── field list cache (plan_airtable_field_ids_2026-11-26.md §4.2) ──────
+    #
+    # The schema entry holds the table's full field list
+    # `[{id, name, type, result_type}]` next to the render hints derived
+    # from it. Its key name changed with FI-3 (`widget_schema` →
+    # `widget_field_list`, owner 2026-11-30, FI-1 note 5): code from before
+    # `157c65b` read the entry under the old name as a bare `{name: hint}`
+    # dict, so an old instance sharing the key with a new one (a rolling
+    # deploy, a rollback) failed rows, full rows and drill-down for up to the
+    # 6 h TTL. With the new name each reads its own entry; the cost is one
+    # schema read per table at deploy.
+    #
+    #   {"field_list_v": 1, "hints": {name: hint}, "fields": [...],
+    #    "read_at": "<UTC ISO time Airtable was asked>"}
+    #
+    # `read_at` travels with the list (`FieldList.read_at`) so FI-3 can tell
+    # whether a refresh could explain an ID the list doesn't know.
+    #
+    # An entry written before this change is the bare hints dict. Both shapes
+    # serve the hints; only the new one serves a field list. The two can't be
+    # confused: a hints dict's values are strings, `field_list_v` is an int.
+    #
+    # The entry is shared per table by every token (schema is a fact about
+    # the table). Token rule (§4.2, owner 2026-11-28): a widget uses a field
+    # list only if ITS OWN token read the schema successfully. That is
+    # recorded per component by the callers (FI-2 / FI-5); these methods
+    # don't decide it.
+    _FIELD_LIST_CACHE_VERSION = 1
+    _SCHEMA_CACHE_ENDPOINT = "widget_field_list"
+
+    @staticmethod
+    def _hints_from_schema_fields(schema_fields: Iterable[Any]) -> dict[str, str]:
+        return {
+            f.name: hint
+            for f in schema_fields
+            if (hint := _FIELD_TYPE_HINTS.get(f.type))
+        }
+
+    @classmethod
+    def _is_field_list_entry(cls, cached: Any) -> bool:
+        return (
+            isinstance(cached, dict)
+            and cached.get("field_list_v") == cls._FIELD_LIST_CACHE_VERSION
+            and isinstance(cached.get("hints"), dict)
+            and isinstance(cached.get("fields"), list)
+        )
+
+    @classmethod
+    def _schema_cache_hints(cls, cached: dict[str, Any]) -> dict[str, str]:
+        """The render hints from either cached shape."""
+        if cls._is_field_list_entry(cached):
+            return dict(cached["hints"])
+        return cached
+
+    async def _read_table_schema_live(
+        self,
+        cache: CacheService,
+        cache_key: str,
+        *,
+        base_id: str,
+        table_id: str,
+        api_key: str,
+        also_cache: Iterable[str] = (),
+        also_lists: dict[str, FieldList] | None = None,
+        write_cache: bool = True,
+        hold_seconds: int | None = None,
+    ) -> tuple[Any | None, str, datetime]:
+        """ONE live Metadata read of the table with `api_key`, and the shared
+        cache write either way (the full entry on success, the negative
+        marker on failure). Returns `(table_schema, "ok", read_at)`, or
+        `(None, "no_permission", read_at)` when Airtable refused it
+        (401/403/404: no `schema.bases:read`, a revoked token, a base it
+        doesn't reach), or `(None, "failed", read_at)` for anything else
+        (network, rate limit, 5xx, a table id the schema doesn't list).
+        `read_at` is taken BEFORE the call, so the list is never claimed to
+        be newer than it is. Never raises.
+
+        `also_cache` (FI-5, design §3.2.1): other table IDs of the SAME base.
+        Airtable's schema call returns every table of the base, so when it
+        succeeds the entry of each of these tables found in the response is
+        written too, with the same `read_at` and TTL: one schema read then
+        serves every used table of the base. Positive entries only: another
+        table's failure marker is left as it is (a fresh entry already wins
+        over it in `get_field_list`). A table missing from the response is
+        skipped; when the REQUESTED table is missing, the others are still
+        written and the requested one fails as before. A failed base read
+        writes no sibling. The caller decides which tables (the router: the
+        tables a Table, Metric or Chart widget uses); this service never
+        reads the database. `also_lists`, when given, is filled with the
+        field list of each sibling written (the conversion script, whose
+        local cache may be off). Without either argument the behaviour is
+        exactly what it was before FI-5.
+
+        `write_cache` False (GF-2 G2.7, a script's dry run): nothing is
+        written to the shared cache, no entry, no sibling, no marker; the
+        result and `also_lists` are the same. `hold_seconds` (G2.5, the
+        hook's age check): a refusal or a table missing from the base holds
+        THIS token off the table for that long (`_mark_schema_unavailable`);
+        a transient failure keeps the 60 s marker only."""
+        read_at = datetime.now(timezone.utc)
+        siblings = tuple(
+            dict.fromkeys(
+                t for t in also_cache if isinstance(t, str) and t and t != table_id
+            )
+        )
+        try:
+            api = Api(api_key.strip(), retry_strategy=_WIDGET_RETRY_STRATEGY)
+            if not siblings:
+                table_schema = await asyncio.to_thread(
+                    lambda: api.base(base_id).schema().table(table_id)
+                )
+            else:
+                base_schema = await asyncio.to_thread(lambda: api.base(base_id).schema())
+                await self._cache_sibling_tables(
+                    cache, base_id, base_schema, siblings, read_at, also_lists,
+                    write_cache=write_cache,
+                )
+                # Requested table missing: the same KeyError as before, and
+                # the same handling below.
+                table_schema = base_schema.table(table_id)
+        except RequestException as exc:
+            # PAT lacks `schema.bases:read` → 403, until the token is rotated.
+            logger.warning(
+                "Airtable schema fetch failed (base=%s table=%s): %s — no type hints",
+                base_id, table_id, exc,
+            )
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+            refused = (
+                isinstance(exc, HTTPError) and status_code in self._SCHEMA_DENIED_STATUSES
+            )
+            outcome = "no_permission" if refused else "failed"
+            if write_cache:
+                await self._mark_schema_unavailable(
+                    cache, cache_key, reason="fetch_failed", status=outcome, api_key=api_key,
+                    hold_seconds=hold_seconds if refused else None,
+                )
+            return None, outcome, read_at
+        except Exception as exc:
+            # `BaseSchema.table(id)` raises a bare KeyError (NOT
+            # RequestException) for a stale/renamed table_id — `_find` ends
+            # in a dict subscript, pyairtable/models/schema.py:115. Must be
+            # caught separately or one bad widget 500s every viewer.
+            logger.exception(
+                "Unexpected error building Airtable field hints (base=%s table=%s)",
+                base_id, table_id,
+            )
+            if write_cache:
+                # The table is not in the base (KeyError): held like a
+                # refusal (G2.5); anything else keeps the 60 s marker.
+                await self._mark_schema_unavailable(
+                    cache, cache_key, reason="unexpected_error", api_key=api_key,
+                    hold_seconds=hold_seconds if isinstance(exc, KeyError) else None,
+                )
+            return None, "failed", read_at
+
+        fields = list(table_schema.fields)
+        if write_cache:
+            await cache.set(
+                cache_key,
+                self._field_list_entry(fields, read_at),
+                ttl_seconds=self._settings.AIRTABLE_SCHEMA_CACHE_TTL_SECONDS,
+            )
+        return table_schema, "ok", read_at
+
+    def _field_list_entry(self, fields: list[Any], read_at: datetime) -> dict[str, Any]:
+        """The shared cache entry of one table's field list (see above)."""
+        return {
+            "field_list_v": self._FIELD_LIST_CACHE_VERSION,
+            "hints": self._hints_from_schema_fields(fields),
+            "fields": FieldList.from_schema_fields(fields).to_cache(),
+            "read_at": read_at.isoformat(),
+        }
+
+    async def _cache_sibling_tables(
+        self,
+        cache: CacheService,
+        base_id: str,
+        base_schema: Any,
+        table_ids: tuple[str, ...],
+        read_at: datetime,
+        also_lists: dict[str, FieldList] | None,
+        *,
+        write_cache: bool = True,
+    ) -> None:
+        """`also_cache`'s writes: the entry of each of `table_ids` found in
+        the base schema just read (by table ID only, never by name), with
+        the read's own `read_at`. A table the response lacks is skipped.
+        `write_cache` False: `also_lists` only, nothing written."""
+        by_id = {
+            getattr(t, "id", None): t for t in (getattr(base_schema, "tables", None) or [])
+        }
+        for other in table_ids:
+            other_schema = by_id.get(other)
+            if other_schema is None:
+                continue
+            fields = list(other_schema.fields)
+            if write_cache:
+                await cache.set(
+                    cache.build_key(
+                        self._SCHEMA_CACHE_ENDPOINT, {"base_id": base_id, "table_id": other}
+                    ),
+                    self._field_list_entry(fields, read_at),
+                    ttl_seconds=self._settings.AIRTABLE_SCHEMA_CACHE_TTL_SECONDS,
+                )
+            if also_lists is not None:
+                also_lists[other] = FieldList.from_schema_fields(fields, read_at=read_at)
+
+    async def field_list_needs_refresh(
+        self, *, base_id: str, table_id: str, api_key: str, max_age_seconds: float
+    ) -> bool:
+        """The cache refresh hook's age check (FI-5, design §3.2): should the
+        table's shared field list be re-read live now? True when the cached
+        entry is older than `max_age_seconds`, has no `read_at` (written
+        before FI-3, or a bare hints entry: treated as older than any limit,
+        owner 2026-12-02) or is not there at all. False with the cache off
+        (no call on the degraded path) and when a recent read failed for
+        this token or table (`_schema_read_recently_failed`: no call until
+        that marker expires). Cache reads only; never calls Airtable."""
+        cache = get_cache_service()
+        if not cache.enabled:
+            return False
+        cache_key = cache.build_key(
+            self._SCHEMA_CACHE_ENDPOINT, {"base_id": base_id, "table_id": table_id}
+        )
+        cached = await cache.get(cache_key)
+        if self._is_field_list_entry(cached):
+            read_at = self._parse_read_at(cached.get("read_at"))
+            if read_at is not None:
+                age = (datetime.now(timezone.utc) - read_at).total_seconds()
+                if age < max_age_seconds:
+                    return False
+        return not await self._schema_read_recently_failed(cache, cache_key, api_key)
+
+    @staticmethod
+    def _parse_read_at(value: Any) -> datetime | None:
+        """An entry's `read_at` as an aware UTC time; None when missing or
+        unreadable (the age check then treats the entry as old)."""
+        if not isinstance(value, str) or not value:
+            return None
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+    async def get_field_list(
+        self, *, base_id: str, table_id: str, api_key: str
+    ) -> tuple[FieldList | None, str]:
+        """The table's field list, from the shared cache when it holds one,
+        else one live read (`refresh_field_list`). Returns `(list, "ok")`,
+        or `(None, status)`:
+
+        * `"cache_disabled"`: no cache, no Airtable call (same dampener as
+          `fetch_table_field_hints`: a per-viewer path must not fire a live
+          schema read per request while the cache is down);
+        * `"unavailable"`: a recent read failed, no Airtable call. It stops
+          the call when the failure says something about the table or about
+          THIS token: any `failed` read (rate limit, network, 5xx; the
+          shared marker), or a refusal of this same token (its own
+          per-token marker). A refusal of ANOTHER token says nothing about
+          this one, so it is ignored and this token gets its own live read,
+          once: its own refusal is then remembered under its own key, so two
+          refused tokens don't reset each other;
+        * `"no_permission"` / `"failed"`: from the live read.
+
+        An entry written before the field list existed (bare hints) counts
+        as a miss. The list is token-agnostic: callers apply §4.2's token
+        rule.
+        """
+        cache = get_cache_service()
+        if not cache.enabled:
+            return None, "cache_disabled"
+        cache_key = cache.build_key(
+            self._SCHEMA_CACHE_ENDPOINT, {"base_id": base_id, "table_id": table_id}
+        )
+        cached = await cache.get(cache_key)
+        if self._is_field_list_entry(cached):
+            field_list = FieldList.from_cache(
+                cached["fields"], read_at=cached.get("read_at")
+            )
+            if field_list is not None:
+                return field_list, "ok"
+        if await self._schema_read_recently_failed(cache, cache_key, api_key):
+            return None, "unavailable"
+        return await self.refresh_field_list(
+            base_id=base_id, table_id=table_id, api_key=api_key
+        )
+
+    async def _schema_read_recently_failed(
+        self, cache: CacheService, cache_key: str, api_key: str
+    ) -> bool:
+        """Did a recent schema read fail in a way that concerns THIS token:
+        its own refusal (the per-token marker), or a `failed` read of the
+        table (the shared marker: rate limit, network, 5xx, or a marker
+        written before it carried details)? Another token's refusal doesn't
+        count."""
+        fingerprint = self._token_fingerprint(api_key)
+        if fingerprint and await cache.get(
+            self._schema_refusal_key(cache_key, fingerprint)
+        ) is not None:
+            return True
+        marker = await cache.get(f"{cache_key}{self._SCHEMA_NEGATIVE_CACHE_SUFFIX}")
+        return marker is not None and not self._marker_is_a_refusal(marker)
+
+    async def read_field_list_for_sync(
+        self,
+        *,
+        base_id: str,
+        table_id: str,
+        api_key: str,
+        fresh: bool,
+        token_changed: bool = False,
+    ) -> tuple[FieldList | None, str]:
+        """The field list for a per-request `sync_field_ids` trigger (the
+        config save, FI-2; a background read, FI-3).
+
+        * not `fresh` (the widget has a `fieldNames` record): `get_field_list`,
+          cache-first;
+        * `fresh` (no record yet: this token has not been checked): one live
+          read with this token, never the shared cache (another token's list
+          proves nothing about this one, §4.2), UNLESS a recent read already
+          failed for this token or this table (`unavailable`, no call). Every
+          Save PUTs the config of every Airtable widget on the canvas, and a
+          widget whose token lacks the permission never gets a record, so
+          without this it would read live on every Save;
+        * `token_changed` (this request saved a new token): one live read
+          whatever the markers say, since the editor has just acted on it.
+
+        With the cache disabled it makes no Airtable call at all
+        (`cache_disabled`), like `get_field_list`: a live schema read per PUT
+        would multiply on exactly the degraded path. The cache refresh
+        hook's age check (FI-5) re-reads it once the cache is back."""
+        cache = get_cache_service()
+        if not cache.enabled:
+            return None, "cache_disabled"
+        if not fresh and not token_changed:
+            return await self.get_field_list(
+                base_id=base_id, table_id=table_id, api_key=api_key
+            )
+        if not token_changed:
+            cache_key = cache.build_key(
+                self._SCHEMA_CACHE_ENDPOINT, {"base_id": base_id, "table_id": table_id}
+            )
+            if await self._schema_read_recently_failed(cache, cache_key, api_key):
+                return None, "unavailable"
+        return await self.refresh_field_list(
+            base_id=base_id, table_id=table_id, api_key=api_key
+        )
+
+    @staticmethod
+    def _marker_is_a_refusal(marker: Any) -> bool:
+        """True for a shared marker that records a refusal (`no_permission`)
+        with the token that got it: refusals are read from their per-token
+        key, so the shared copy (kept for the hints path) never stops the
+        field list. A marker without these details (written before they
+        existed) is honoured as before, like a `failed` one."""
+        return (
+            isinstance(marker, dict)
+            and marker.get("status") == "no_permission"
+            and bool(marker.get("token"))
+        )
+
+    async def refresh_field_list(
+        self,
+        *,
+        base_id: str,
+        table_id: str,
+        api_key: str,
+        also_cache: Iterable[str] = (),
+        also_lists: dict[str, FieldList] | None = None,
+        write_cache: bool = True,
+        hold_seconds: int | None = None,
+    ) -> tuple[FieldList | None, str]:
+        """One live schema read with THIS `api_key`, bypassing the cache, and
+        the cache rewritten from it (§4.2; not with `write_cache` False, a
+        script's dry run, GF-2 G2.7; `hold_seconds`: G2.5, the hook only). Returns `(list, "ok")`, `(None,
+        "no_permission")` or `(None, "failed")`.
+
+        For: at most once per request when Airtable rejected a field
+        reference or a row carries an unknown ID (FI-3), the cache refresh
+        hook's age check and the conversion script (FI-5). Those two pass
+        `also_cache` / `also_lists` (see `_read_table_schema_live`); every
+        other caller passes neither and writes only its own table. "Deleted"
+        (§4.4) may only be decided from a list this returned with `"ok"`."""
+        cache = get_cache_service()
+        cache_key = cache.build_key(
+            self._SCHEMA_CACHE_ENDPOINT, {"base_id": base_id, "table_id": table_id}
+        )
+        table_schema, status, read_at = await self._read_table_schema_live(
+            cache,
+            cache_key,
+            base_id=base_id,
+            table_id=table_id,
+            api_key=api_key,
+            also_cache=also_cache,
+            also_lists=also_lists,
+            write_cache=write_cache,
+            hold_seconds=hold_seconds,
+        )
+        if table_schema is None:
+            return None, status
+        return FieldList.from_schema_fields(table_schema.fields, read_at=read_at), "ok"
+
+    async def refresh_field_list_unless_failed(
+        self, *, base_id: str, table_id: str, api_key: str
+    ) -> FieldList | None:
+        """The one list refresh a read by ID may make (FI-3: a rejected field
+        reference, or a row ID the list doesn't know). `refresh_field_list`,
+        unless a recent read already failed for this token or table (no
+        call: otherwise a widget whose refresh keeps failing would read the
+        schema live on every view). None when no list came back."""
+        cache = get_cache_service()
+        if not cache.enabled:
+            return None
+        cache_key = cache.build_key(
+            self._SCHEMA_CACHE_ENDPOINT, {"base_id": base_id, "table_id": table_id}
+        )
+        if await self._schema_read_recently_failed(cache, cache_key, api_key):
+            return None
+        field_list, _status = await self.refresh_field_list(
+            base_id=base_id, table_id=table_id, api_key=api_key
+        )
+        return field_list
+
+    # ── records reads by field ID (plan_airtable_field_ids §4.3, FI-3) ──────
+
+    async def _records_page(
+        self,
+        call: Any,
+        options: dict[str, Any],
+        *,
+        id_read: Any = None,
+    ) -> tuple[Any, dict[str, Any]]:
+        """One records page, `call(options)` in a worker thread, returning
+        `(payload, options used)`.
+
+        On a read by ID (`id_read`), a 422 that names a field gets the ONE
+        retry of §4.3 (F13): the field list is refreshed once (unless a recent
+        read failed), and
+
+        * a rejected ID the fresh list still has: Airtable stopped taking IDs
+          there. The request is rebuilt with current names (formula, sort,
+          `fields[]`; rows stay keyed by ID through `use_field_ids`), retried
+          once, and a warning logged. The caller keeps the returned options
+          for its next pages;
+        * a rejected ID the fresh list doesn't have: a deleted field. It is
+          added to `id_read.deleted_ids` (the router blocks the widget from
+          it, FI-4) and today's error is raised;
+        * a rejected NAME (a reference no list could place, so still saved
+          as a name): retried with that name's current name when the fresh
+          list places it now (a rename);
+        * anything else, or a second rejection: raised, as today.
+
+        Off the ID path this is exactly `asyncio.to_thread(call, options)`."""
+        try:
+            return await asyncio.to_thread(call, options), options
+        except HTTPError as exc:
+            if id_read is None or id_read.retried or not _is_unknown_field_error(exc):
+                raise
+            id_read.retried = True
+            error_type, message = _airtable_error_parts(exc)
+            rejected = fi.rejected_references(
+                error_type, message, fi.request_references(options)
+            )
+            if not rejected:
+                raise
+            fresh = await id_read.refresh_once()
+            if fresh is None:
+                raise
+            names_by_id: dict[str, str] = {}
+            for ref in rejected:
+                if fi.is_field_id(ref):
+                    current = fresh.name_of(ref)
+                    if current is None:
+                        # Deleted, confirmed by the fresh list: remembered
+                        # for the caller, which blocks the widget (FI-4,
+                        # §4.4); today's error is raised.
+                        id_read.deleted_ids.add(ref)
+                        raise
+                    names_by_id[ref] = current
+                else:
+                    placed = fi.resolve_settings(
+                        {"selectedColumns": [ref]}, id_read.field_names, fresh
+                    ).settings.get("selectedColumns") or []
+                    if not placed or not fi.is_field_id(placed[0]):
+                        raise
+                    names_by_id[ref] = fresh.name_of(placed[0]) or ref
+            if any(fi.is_field_id(ref) for ref in rejected):
+                # Every ID of the request goes by name from here on.
+                for info in fresh.fields:
+                    names_by_id.setdefault(info.id, info.name)
+                id_read.names_fallback = True
+                logger.warning(
+                    "Airtable rejected field IDs it still lists (%s): this "
+                    "request is rebuilt with current names (F13)",
+                    ", ".join(ref for ref in rejected if fi.is_field_id(ref)),
+                )
+            try:
+                retry = _options_with_names(options, names_by_id)
+            except af.FormulaFieldError:
+                raise exc
+            return await asyncio.to_thread(call, retry), retry
 
     def _base_lock_retry_delay(self) -> float:
         """One `patient` per-base-lock retry interval: the shared base
@@ -1360,6 +2311,7 @@ class AirtableService:
         allow_warm: bool = True,
         program_filter_column: str | None = None,
         patient: bool = False,
+        id_read: Any = None,
     ) -> dict[str, Any] | None:
         """Returns the cached envelope, warming it on a miss. Returns None
         when the table turned out to be oversized (never cached), the walk
@@ -1392,6 +2344,8 @@ class AirtableService:
 
         cached = await cache.get(cache_key)
         if isinstance(cached, dict) and "rows" in cached:
+            if id_read is not None:
+                id_read.rows_read_at = _envelope_read_at(cached)
             return cached
 
         if not allow_warm:
@@ -1455,6 +2409,7 @@ class AirtableService:
                         personalize_enabled=personalize_enabled,
                         personalize_column=personalize_column,
                         program_filter_column=program_filter_column,
+                        id_read=id_read,
                     )
                 except AirtableError:
                     # Every OTHER miss-path exit degrades to the live
@@ -1520,6 +2475,8 @@ class AirtableService:
                     # Opt-in, so the decorator-cached endpoints are untouched.
                     compress=True,
                 )
+                if id_read is not None:
+                    id_read.rows_read_at = _envelope_read_at(envelope)
                 return envelope
             return None
         finally:
@@ -1536,8 +2493,18 @@ class AirtableService:
         personalize_enabled: bool,
         personalize_column: str | None,
         program_filter_column: str | None = None,
+        field_ids: bool = False,
     ) -> dict[str, Any]:
-        """The ONE place a `widget_rows` cache fingerprint is shaped, for
+        """`field_ids` (FI-3, §4.3 "Cache"): the entry is labelled by field ID.
+        The caller then passes the RESOLVED settings (`resolve_read`): every
+        field reference as its ID, so a widget still holding names and the
+        same widget after its conversion (or after an old tab's save) build
+        one key, and a rename changes no key. The `fieldIds` marker keeps an
+        ID-reading widget off any entry written before FI-3 (name-labelled):
+        one re-walk per widget at deploy. Without it (the name path) the key
+        is byte-identical to before.
+
+        The ONE place a `widget_rows` cache fingerprint is shaped, for
         every widget type that caches one (Table, Metric, Chart alike).
         plan_warm_key_divergence_2026-08-14.md §3.1.
 
@@ -1599,8 +2566,11 @@ class AirtableService:
         program_column = (program_filter_column or "").strip()
         if program_column:
             fingerprint["programFilterColumn"] = program_column
+        if field_ids:
+            fingerprint["fieldIds"] = True
         return fingerprint
 
+    @_relabelled
     async def fetch_widget_rows_cached(
         self,
         *,
@@ -1615,8 +2585,13 @@ class AirtableService:
         cursor: str | None = None,
         order: list[dict[str, str]] | None = None,
         program_filter: ProgramFilter | None = None,
+        id_read: Any = None,
     ):
-        """Cache-aware sibling of `fetch_widget_rows` — same contract, same
+        """`id_read` (FI-3): the settings passed are resolved IDs; the cache
+        key gains the ID marker, the cached rows are keyed by ID, filters and
+        order run on IDs, and the response is relabelled (`_relabelled`).
+
+        Cache-aware sibling of `fetch_widget_rows` — same contract, same
         response shape, backing `GET /airtable/component/{link}/rows` once
         the cache is wired in below the endpoint's access-control check
         (plan §3.1, §4).
@@ -1696,6 +2671,7 @@ class AirtableService:
                 cursor=self._live_cursor(cursor),
                 order=order,
                 program_filter=program_filter,
+                id_read=id_read,
             )
 
         fingerprint = self._widget_cache_fingerprint(
@@ -1707,6 +2683,7 @@ class AirtableService:
             personalize_enabled=personalize_enabled,
             personalize_column=personalize_column,
             program_filter_column=row_filter.program_cache_column,
+            field_ids=id_read is not None,
         )
         cache_key = cache.build_key("widget_rows", fingerprint)
 
@@ -1719,7 +2696,10 @@ class AirtableService:
             personalize_enabled=personalize_enabled,
             personalize_column=personalize_column,
             program_filter_column=row_filter.program_cache_column,
+            id_read=id_read,
         )
+        if id_read is not None and envelope is not None:
+            id_read.rows_read_at = _envelope_read_at(envelope)
 
         if envelope is None:
             # Oversized table, or nothing to show after waiting on another
@@ -1737,6 +2717,7 @@ class AirtableService:
                 cursor=self._live_cursor(cursor),
                 order=order,
                 program_filter=program_filter,
+                id_read=id_read,
             )
 
         if await self._program_field_missing(
@@ -1803,6 +2784,7 @@ class AirtableService:
             field_types=field_types,
         )
 
+    @_relabelled
     async def fetch_widget_index_rows(
         self,
         *,
@@ -1810,8 +2792,12 @@ class AirtableService:
         api_key: str,
         selected_columns: list[str] | None = None,
         filters: af.WidgetFilters | None = None,
+        id_read: Any = None,
     ):
-        """Return one complete viewer-independent row set for shared indexing.
+        """`id_read` (FI-3): read by ID, relabelled with current names, so a
+        conversion or a rename changes nothing the Agent indexes.
+
+        Return one complete viewer-independent row set for shared indexing.
 
         Unlike ``fetch_widget_full_rows_cached`` this path is intentionally
         independent of the optional viewer cache.  It performs the same
@@ -1851,7 +2837,10 @@ class AirtableService:
             view_id=view_id,
             fetch_fields=fetch_fields,
             formula=formula,
+            id_read=id_read,
         )
+        if id_read is not None:
+            id_read.rows_read_at = datetime.now(timezone.utc)
 
         response_fields = (
             list(selected_columns)
@@ -1895,6 +2884,7 @@ class AirtableService:
         )
 
 
+    @_relabelled
     async def fetch_widget_full_rows_cached(
         self,
         *,
@@ -1907,8 +2897,11 @@ class AirtableService:
         personalize_enabled: bool = False,
         personalize_column: str | None = None,
         program_filter: ProgramFilter | None = None,
+        id_read: Any = None,
     ):
-        """Whole-table view backing the viewer Filter/Sort/Group/Search
+        """`id_read` (FI-3): as `fetch_widget_rows_cached`.
+
+        Whole-table view backing the viewer Filter/Sort/Group/Search
         toolbar (plan_airtable_widget_viewer_controls_2026-08-12.md §2.4).
 
         Reuses the EXACT cache entry `fetch_widget_rows_cached` warms — same
@@ -2000,6 +2993,7 @@ class AirtableService:
             personalize_enabled=personalize_enabled,
             personalize_column=personalize_column,
             program_filter_column=row_filter.program_cache_column,
+            field_ids=id_read is not None,
         )
         cache_key = cache.build_key("widget_rows", fingerprint)
 
@@ -2012,7 +3006,10 @@ class AirtableService:
             personalize_enabled=personalize_enabled,
             personalize_column=personalize_column,
             program_filter_column=row_filter.program_cache_column,
+            id_read=id_read,
         )
+        if id_read is not None and envelope is not None:
+            id_read.rows_read_at = _envelope_read_at(envelope)
 
         if envelope is None:
             # Oversized / locked / walk failed — no live fallback here
@@ -2301,8 +3298,14 @@ class AirtableService:
         count_field: str | None = None,
         count_distinct: bool = False,
         count_ignore_empty: bool = False,
+        id_read: Any = None,
     ):
-        """Count/Sum aggregation for a dashboard Airtable Metric widget.
+        """`id_read` (FI-3): `sum_field`, `count_field`, the filters and the
+        email and program fields are resolved IDs, the cache key gains the ID
+        marker and the cached rows are keyed by ID, so a renamed sum or count
+        field still sums or counts the same values.
+
+        Count/Sum aggregation for a dashboard Airtable Metric widget.
 
         Shares the EXACT SAME `widget_rows` cache envelope
         `fetch_widget_rows_cached` uses — same fingerprint shape, same TTL,
@@ -2385,6 +3388,7 @@ class AirtableService:
             filters=filters,
             personalize_enabled=False,
             personalize_column=None,
+            field_ids=id_read is not None,
         )
         cache_key = cache.build_key("widget_rows", fingerprint)
 
@@ -2397,6 +3401,7 @@ class AirtableService:
             personalize_enabled=False,
             personalize_column=None,
             patient=True,
+            id_read=id_read,
         )
 
         if envelope is None:
@@ -2453,7 +3458,7 @@ class AirtableService:
 
     @staticmethod
     def _chart_cache_fingerprint(
-        *, link: str, url: str, filters: af.WidgetFilters | None
+        *, link: str, url: str, filters: af.WidgetFilters | None, field_ids: bool = False
     ) -> dict[str, Any]:
         """The `widget_rows` cache fingerprint a Chart widget's aggregation
         reads — a thin, Chart-specific alias over the shared
@@ -2478,6 +3483,7 @@ class AirtableService:
             filters=filters,
             personalize_enabled=False,
             personalize_column=None,
+            field_ids=field_ids,
         )
 
     @staticmethod
@@ -2686,6 +3692,7 @@ class AirtableService:
             partial=partial,
         )
 
+    @_relabelled
     async def fetch_widget_chart_cached(
         self,
         *,
@@ -2705,8 +3712,12 @@ class AirtableService:
         count_field: str | None = None,
         count_distinct: bool = False,
         count_ignore_empty: bool = False,
+        id_read: Any = None,
     ):
-        """Grouped Count/Sum aggregation for a dashboard Airtable Chart
+        """`id_read` (FI-3): as the Metric's; `group_field` in the response
+        is relabelled.
+
+        Grouped Count/Sum aggregation for a dashboard Airtable Chart
         widget — one aggregate PER GROUP, over the SAME cached `widget_rows`
         envelope `fetch_widget_metric_cached` uses (see
         `_chart_cache_fingerprint`). No new caching mechanism.
@@ -2768,7 +3779,9 @@ class AirtableService:
             )
 
         cache = get_cache_service()
-        fingerprint = self._chart_cache_fingerprint(link=link, url=url, filters=filters)
+        fingerprint = self._chart_cache_fingerprint(
+            link=link, url=url, filters=filters, field_ids=id_read is not None
+        )
         cache_key = cache.build_key("widget_rows", fingerprint)
 
         envelope = await self._get_or_warm_widget_cache(
@@ -2780,6 +3793,7 @@ class AirtableService:
             personalize_enabled=False,
             personalize_column=None,
             patient=True,
+            id_read=id_read,
         )
 
         if envelope is None:
@@ -2828,6 +3842,7 @@ class AirtableService:
             count_ignore_empty=count_ignore_empty,
         )
 
+    @_relabelled
     async def fetch_widget_drilldown_cached(
         self,
         *,
@@ -2851,6 +3866,7 @@ class AirtableService:
         group: str | None = None,
         other: bool = False,
         count_distinct: bool = False,
+        id_read: Any = None,
     ):
         """The records behind a Metric widget's number, or behind one Chart
         group, for the click-to-open drill-down modal.
@@ -2931,6 +3947,7 @@ class AirtableService:
             filters=filters,
             personalize_enabled=False,
             personalize_column=None,
+            field_ids=id_read is not None,
         )
         cache_key = cache.build_key("widget_rows", fingerprint)
 
@@ -2943,6 +3960,7 @@ class AirtableService:
             personalize_enabled=False,
             personalize_column=None,
             patient=True,
+            id_read=id_read,
         )
         if envelope is None:
             return _empty(available=False, personalize_blocked=False)
@@ -3031,7 +4049,13 @@ class AirtableService:
             view_id=envelope.get("view_id"),
             title_field=title_field,
             fields=fields,
-            field_types={f: t for f, t in field_types.items() if f in shown},
+            # Hints are keyed by current names; on a read by ID `shown` holds
+            # IDs, relabelled afterwards (`_relabelled`).
+            field_types={
+                f: t
+                for f, t in field_types.items()
+                if f in {id_read.label(s) if id_read is not None else s for s in shown}
+            },
             rows=result_rows,
             total_rows=total_rows,
             truncated=truncated,
@@ -3052,8 +4076,13 @@ class AirtableService:
         personalize_column: str | None,
         program_filter_enabled: bool = False,
         program_filter_column: str | None = None,
+        id_read: Any = None,
     ) -> str:
-        """Used by `POST /airtable/cache/refresh` (the scheduled-refresh
+        """`id_read` (FI-3): the settings passed are resolved IDs (the SAME
+        `resolve_read` every reader uses), so the warmed key is the key a
+        viewer reads (`WarmKeyAlignmentTests`).
+
+        Used by `POST /airtable/cache/refresh` (the scheduled-refresh
         endpoint) and by `_warm_after_config_save` (warm-on-save). Builds
         the same fingerprint/key a real viewer's request would use and
         re-warms it, ignoring whatever TTL remains.
@@ -3148,6 +4177,7 @@ class AirtableService:
             personalize_enabled=personalize_enabled,
             personalize_column=personalize_column,
             program_filter_column=program_column,
+            field_ids=id_read is not None,
         )
         cache_key = cache.build_key("widget_rows", fingerprint)
 
@@ -3201,6 +4231,7 @@ class AirtableService:
                     personalize_enabled=personalize_enabled,
                     personalize_column=personalize_column,
                     program_filter_column=program_column,
+                    id_read=id_read,
                 )
             except AirtableError:
                 # Mirrors the read path's finding #2 handling: a walk
@@ -3286,6 +4317,7 @@ class AirtableService:
             written = written.replace(tzinfo=timezone.utc)
         return (datetime.now(timezone.utc) - written).total_seconds()
 
+    @_relabelled
     async def preview_widget_config(
         self,
         *,
@@ -3299,8 +4331,17 @@ class AirtableService:
         order: list[dict[str, str]] | None = None,
         program_filter: ProgramFilter | None = None,
         program_scope_names: frozenset[str] | None = None,
+        id_read: Any = None,
+        schema_read: tuple[dict[str, str], list[str], bool, list[str] | None] | None = None,
     ):
-        """Editor preview for the Property Panel.
+        """`id_read` (FI-3): the body's settings resolved to IDs; reads by ID,
+        the email filter checked again in Python (F10), relabelled.
+        `schema_read`: the caller's own live schema read with this token
+        (`preview_schema`), used instead of this method's
+        `fetch_table_field_hints_with_status`, so the preview still makes ONE
+        schema read.
+
+        Editor preview for the Property Panel.
 
         `order` (the in-progress default group + sort, plan §11.3 mode A) is
         applied as Airtable's native `sort` on both calls, so the capped
@@ -3367,6 +4408,8 @@ class AirtableService:
         sort = ao.airtable_sort_option(order)
         if sort:
             base_options["sort"] = sort
+        if id_read is not None:
+            base_options["use_field_ids"] = True
 
         api = Api(api_key.strip())
         table = api.table(base_id, table_id)
@@ -3385,15 +4428,29 @@ class AirtableService:
             if fields:
                 options["fields"] = list(fields)
             try:
-                payload = await asyncio.to_thread(
-                    _list_records_page_program_fallback,
-                    api,
-                    table,
-                    options,
-                    program_clause=program_clause,
-                    base_formula=base_formula,
-                    program_column=program_column,
-                )
+                if id_read is None:
+                    payload = await asyncio.to_thread(
+                        _list_records_page_program_fallback,
+                        api,
+                        table,
+                        options,
+                        program_clause=program_clause,
+                        base_formula=base_formula,
+                        program_column=program_column,
+                    )
+                else:
+                    payload, _used = await self._records_page(
+                        lambda opts: _list_records_page_program_fallback(
+                            api,
+                            table,
+                            opts,
+                            program_clause=program_clause,
+                            base_formula=base_formula,
+                            program_column=program_column,
+                        ),
+                        options,
+                        id_read=id_read,
+                    )
             except _ProgramFieldMissing:
                 raise
             except RequestException as exc:
@@ -3500,10 +4557,13 @@ class AirtableService:
             elif row_filter.program_has_no_names:
                 rows = []
             elif row_filter.program_active:
+                fetch = row_filter.fetch_columns(
+                    selected_columns, with_email_field=id_read is not None
+                )
                 try:
                     filtered_records = await run(
                         af.AND(formula, program_clause),
-                        row_filter.fetch_columns(selected_columns),
+                        fetch,
                         program_clause=program_clause,
                         base_formula=formula,
                         program_column=program_column,
@@ -3512,10 +4572,22 @@ class AirtableService:
                     await self._remember_program_field(url, program_column, missing=True)
                     filtered_records = []
                     personalize_blocked, blocked_reason = True, PROGRAM_FIELD_MISSING
-                rows = row_filter.apply_program_only(_rows(filtered_records))
-                strip = program_column
-                if selected_columns and strip not in selected_columns:
-                    rows = [{k: v for k, v in row.items() if k != strip} for row in rows]
+                if id_read is not None:
+                    # F10: the email half checked in Python too.
+                    rows = row_filter.apply(_rows(filtered_records))
+                else:
+                    rows = row_filter.apply_program_only(_rows(filtered_records))
+                strip = {c for c in (fetch or []) if selected_columns and c not in selected_columns}
+                if strip:
+                    rows = [{k: v for k, v in row.items() if k not in strip} for row in rows]
+            elif id_read is not None:
+                # F10 on a read by ID: the email field is fetched and every
+                # row checked in Python; the formula is only a pre-filter.
+                fetch = row_filter.fetch_columns(selected_columns, with_email_field=True)
+                rows = row_filter.apply(_rows(await run(formula, fetch)))
+                strip = {c for c in (fetch or []) if selected_columns and c not in selected_columns}
+                if strip:
+                    rows = [{k: v for k, v in row.items() if k not in strip} for row in rows]
             else:
                 rows = _rows(await run(formula))
         else:
@@ -3535,11 +4607,19 @@ class AirtableService:
         # One schema read backs the type hints, the full column list and the
         # program filter's field list below; see
         # fetch_table_field_hints_with_status.
-        field_types, schema_fields, field_types_available, program_filter_fields = (
-            await self.fetch_table_field_hints_with_status(
-                base_id=base_id, table_id=table_id, api_key=api_key
+        if schema_read is not None:
+            field_types, schema_fields, field_types_available, program_filter_fields = schema_read
+        else:
+            field_types, schema_fields, field_types_available, program_filter_fields = (
+                await self.fetch_table_field_hints_with_status(
+                    base_id=base_id, table_id=table_id, api_key=api_key
+                )
             )
-        )
+        if id_read is not None:
+            # Rows were read by ID: discovered columns get their labels
+            # before they are merged with the schema's names.
+            id_read.rows_read_at = datetime.now(timezone.utc)
+            seen_fields = id_read.labels_for(seen_fields)
 
         # Prefer the admin's explicit column order; otherwise populate the
         # dropdowns from the table's FULL schema, not just columns present in
@@ -3572,6 +4652,7 @@ class AirtableService:
             program_filter_unmatched_count=unmatched_count,
         )
 
+    @_relabelled
     async def preview_widget_chart(
         self,
         *,
@@ -3591,8 +4672,14 @@ class AirtableService:
         count_field: str | None = None,
         count_distinct: bool = False,
         count_ignore_empty: bool = False,
+        id_read: Any = None,
     ):
-        """Editor preview for a Chart widget's in-progress settings (decision
+        """`id_read` (FI-3): the body's settings resolved like the widget's
+        own read (`resolve_read`), so the cached branch builds the same key
+        as `fetch_widget_chart_cached`; the live branch reads by ID and checks
+        the email filter in Python (F10).
+
+        Editor preview for a Chart widget's in-progress settings (decision
         3, plan §3.4). Two paths, chosen by what the caller could supply
         (both apply the unsaved Count-dedupe settings — the live path reads
         every field, so the dedupe field is present there too):
@@ -3672,7 +4759,9 @@ class AirtableService:
         cache = get_cache_service()
 
         if link and cache.enabled:
-            fingerprint = self._chart_cache_fingerprint(link=link, url=url, filters=filters)
+            fingerprint = self._chart_cache_fingerprint(
+                link=link, url=url, filters=filters, field_ids=id_read is not None
+            )
             cache_key = cache.build_key("widget_rows", fingerprint)
             envelope = await self._get_or_warm_widget_cache(
                 cache_key=cache_key,
@@ -3683,6 +4772,7 @@ class AirtableService:
                 personalize_enabled=False,
                 personalize_column=None,
                 allow_warm=False,
+                id_read=id_read,
             )
             if envelope is not None:
                 if await self._program_field_missing(
@@ -3712,6 +4802,8 @@ class AirtableService:
         base_options: dict[str, Any] = {"max_records": self._PREVIEW_MAX_RECORDS}
         if view_id:
             base_options["view"] = view_id
+        if id_read is not None:
+            base_options["use_field_ids"] = True
 
         api = Api(api_key.strip())
         table = api.table(base_id, table_id)
@@ -3726,15 +4818,29 @@ class AirtableService:
             if formula:
                 options["formula"] = formula
             try:
-                payload = await asyncio.to_thread(
-                    _list_records_page_program_fallback,
-                    api,
-                    table,
-                    options,
-                    program_clause=program_clause,
-                    base_formula=base_formula,
-                    program_column=program_column,
-                )
+                if id_read is None:
+                    payload = await asyncio.to_thread(
+                        _list_records_page_program_fallback,
+                        api,
+                        table,
+                        options,
+                        program_clause=program_clause,
+                        base_formula=base_formula,
+                        program_column=program_column,
+                    )
+                else:
+                    payload, _used = await self._records_page(
+                        lambda opts: _list_records_page_program_fallback(
+                            api,
+                            table,
+                            opts,
+                            program_clause=program_clause,
+                            base_formula=base_formula,
+                            program_column=program_column,
+                        ),
+                        options,
+                        id_read=id_read,
+                    )
             except _ProgramFieldMissing:
                 raise
             except RequestException as exc:
@@ -3799,7 +4905,13 @@ class AirtableService:
                 url=url, api_key=api_key, column=program_column, rows=all_rows
             ):
                 return _field_missing(partial=True)
-            rows = row_filter.apply_program_only(all_rows)
+            if id_read is not None:
+                # F10: every field is fetched here, so the email field is in
+                # each row; checked in Python on its value read by ID.
+                id_read.rows_read_at = datetime.now(timezone.utc)
+                rows = row_filter.apply(all_rows)
+            else:
+                rows = row_filter.apply_program_only(all_rows)
 
         return self._aggregate_chart_groups(
             rows=rows,

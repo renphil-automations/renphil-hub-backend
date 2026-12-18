@@ -670,6 +670,16 @@ class SchemaPermissionPutTests(_ScopedFixture):
         warm = mock.patch("app.routers.airtable._warm_after_config_save")
         warm.start()
         self.addCleanup(warm.stop)
+        # The field-ID sync after a config save (plan_airtable_field_ids
+        # FI-2) reads the field list itself; these tests count D10's own
+        # schema calls, so that read is stubbed out (no list: nothing
+        # written). It is tested in test_airtable_field_id_sync.py.
+        field_ids_read = mock.patch(
+            "app.services.airtable_service.AirtableService.read_field_list_for_sync",
+            new=mock.AsyncMock(return_value=(None, "cache_disabled")),
+        )
+        field_ids_read.start()
+        self.addCleanup(field_ids_read.stop)
         self.component = self._seed_widget(self.LINK)
         self.admin_auth = self._auth(self.ADMIN, roles=["Hub Admin"])
         lock = self.client.put(f"/v2/tabs/{self.root['documentId']}/lock", json={},
@@ -778,7 +788,7 @@ class SchemaPermissionPutTests(_ScopedFixture):
         resp, calls = self._put(self.ON, cache=cache)
         self.assertEqual(resp.status_code, 200, resp.text)
         self.assertEqual(len(calls), 1)
-        self.assertFalse([k for k in cache.store if "widget_schema" in k], cache.store)
+        self.assertFalse([k for k in cache.store if "widget_field_list" in k], cache.store)
 
     def test_stale_edit_session_makes_no_airtable_call(self) -> None:
         before = self._stored()
@@ -808,10 +818,13 @@ class SchemaPermissionPutTests(_ScopedFixture):
                 resp, calls = self._put(body, "403")
                 self.assertEqual(resp.status_code, 200, resp.text)
                 self.assertEqual(calls, [])
-        # Filter off: a new token is not checked either.
+        # Filter off: a new token is no longer D10's business, but F5b
+        # (plan_airtable_field_ids §4.7, FI-4) checks every new token, with
+        # its own message. Tested in test_airtable_deleted_fields.py.
         resp, calls = self._put({"pat": "another"}, "403")
-        self.assertEqual(resp.status_code, 200, resp.text)
-        self.assertEqual(calls, [])
+        self.assertEqual(resp.status_code, 400, resp.text)
+        self.assertTrue(resp.json()["detail"].startswith("This Airtable token needs"), resp.text)
+        self.assertEqual(calls, [("another", "appFAKE00000000AA")])
 
     def test_blank_field_is_d9_without_an_airtable_call(self) -> None:
         before = self._stored()
@@ -821,7 +834,7 @@ class SchemaPermissionPutTests(_ScopedFixture):
 
     def test_never_trusts_the_shared_schema_cache(self) -> None:
         cache = FakeCacheService()
-        key = cache.build_key("widget_schema", {"base_id": "appFAKE00000000AA",
+        key = cache.build_key("widget_field_list", {"base_id": "appFAKE00000000AA",
                                                 "table_id": "tblFAKE00000000BB"})
         cache.store[key] = {"Name": "text"}  # a positive cached by another token
         before = self._stored()
