@@ -54,6 +54,7 @@ from app.config import get_settings
 from app.db_v2.models.component import ComponentV2
 from app.db_v2.models.page_content import PageContentV2
 from app.helpers import airtable_field_ids as fi
+from app.helpers import secret_box
 from app.helpers.airtable_field_ids import FieldList, MissingField
 from app.services.edit_lock_service import is_edit_locked
 from app.services.gridstack_service import (
@@ -231,7 +232,14 @@ def sync_field_ids(
             if not isinstance(content, dict):
                 return SyncResult(FAILED)
             as_read = copy.deepcopy(content)
-            token = content.get("pat")
+            # The stored token may be ciphertext
+            # (plan_airtable_pat_encryption_2026-12-08.md §4.3): read in
+            # clear for the field list only. `content` keeps the stored
+            # value, so the write below puts the same bytes back. An
+            # unreadable token is no token (D4).
+            token = secret_box.decrypt_secret(
+                content.get("pat"), context=f"component {component.id}"
+            )
             token = token.strip() if isinstance(token, str) else ""
             table = airtable_table_of(content.get("sourceUrl"))
             if not token or table is None:

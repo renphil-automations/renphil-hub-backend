@@ -54,6 +54,13 @@ from tests.test_airtable_field_id_reads import (
 from tests.test_airtable_personalize import _AirtableAccessControlFixture
 from tests.test_airtable_widget_cache import FakeCacheService
 
+# plan_airtable_pat_encryption_2026-12-08.md (P2): this module runs with an
+# encryption key; `TokenCheckPutNoKeyTests` re-runs TokenCheckPutTests with no key and the flag on
+# (today's behaviour, tokens in clear).
+from tests import _pat_keys as pat_keys  # noqa: E402
+
+setUpModule, tearDownModule = pat_keys.module_key_fixtures()
+
 HOUR_AGO = lambda: datetime.now(timezone.utc) - timedelta(hours=1)  # noqa: E731
 MARKER = "widget_deleted_fields"
 
@@ -913,7 +920,7 @@ class TokenCheckPutTests(_ScopedFixture):
         resp, calls = self._put({"pat": "good-pat"})
         self.assertEqual(resp.status_code, 200, resp.text)
         self.assertEqual(calls, [("good-pat", "appFAKE00000000AA")])
-        self.assertEqual(self._stored()["pat"], "good-pat")
+        pat_keys.assert_stored_token(self, self._stored()["pat"], "good-pat")
         self.assertTrue(self.sync_read.call_args.kwargs["token_changed"], "FI-2's token change kept")
 
     def test_could_not_check_saves_the_token_while_the_program_filter_is_off(self) -> None:
@@ -922,7 +929,7 @@ class TokenCheckPutTests(_ScopedFixture):
                 resp, calls = self._put({"pat": f"pat-{outcome}"}, outcome)
                 self.assertEqual(resp.status_code, 200, resp.text)
                 self.assertEqual(len(calls), 1)
-                self.assertEqual(self._stored()["pat"], f"pat-{outcome}")
+                pat_keys.assert_stored_token(self, self._stored()["pat"], f"pat-{outcome}")
 
     def test_could_not_check_is_400_while_the_program_filter_is_on(self) -> None:
         on = {"programFilterEnabled": True, "programFilterColumn": "Program"}
@@ -955,3 +962,7 @@ class TokenCheckPutTests(_ScopedFixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TokenCheckPutNoKeyTests(pat_keys.NoKeyMixin, TokenCheckPutTests):
+    """TokenCheckPutTests with no key and the flag on: tokens stored in clear."""
