@@ -191,62 +191,65 @@ class Settings(BaseSettings):
     PERMISSIONS_NAME_FIELD: str
     PERMISSIONS_DESCRIPTION_FIELD: str
 
+    # AT_F_* settings are Airtable column names. The defaults match the
+    # production bases; set the env var only to point at a renamed column.
+
     # ── Fundraising (Total Moved & Deployed) fields ───────────────────
-    AT_F_AMOUNT: str
-    AT_F_FISCAL_YEAR: str
-    AT_F_OPP_REC_TYPE: str
-    AT_F_ACCOUNT_NAME: str
+    AT_F_AMOUNT: str = "Amount"
+    AT_F_FISCAL_YEAR: str = "Fiscal Year"
+    AT_F_OPP_REC_TYPE: str = "Opportunity Record Type"
+    AT_F_ACCOUNT_NAME: str = "Account Name"
 
     # ── Fund & Program Tracker fields ─────────────────────────────────
-    AT_F_EXCLUDE_FROM_LISTS: str
-    AT_F_EXCLUDE_FROM_REPORTING: str
-    AT_F_STATUS: str
-    AT_F_FUND_STATUS: str
-    AT_F_SUB_TRACK_OF: str
-    AT_F_SHARE_PUBLICLY: str
-    AT_F_ONBOARDING_STATUS: str
-    AT_F_ADD_TO_SHAREABLE_DOC: str
-    AT_F_NAME: str
-    AT_F_SCOPING_PROP_OVERVIEW: str
-    AT_F_INITIATIVE_TYPE: str
-    AT_F_FOCUS_AREAS: str
-    AT_F_PROGRAM_LEAD_FELLOW: str
-    AT_F_DAYS_UNTIL_DEADLINE: str
-    AT_F_SUBMISSION_EXTENSION: str
-    AT_F_REPORTING_LEAD: str
-    AT_F_REPORT_COMPLETE: str
-    AT_F_FLAG_FOR_DISCUSSION: str
-    AT_F_PROGRAM_NAME: str
-    AT_F_CHECKIN_HISTORY: str
-    AT_F_CHECKIN_REPORTING_PERIOD: str
-    AT_F_CLUSTER: str
+    AT_F_EXCLUDE_FROM_LISTS: str = "Exclude from lists"
+    AT_F_EXCLUDE_FROM_REPORTING: str = "Exclude from Reporting"
+    AT_F_STATUS: str = "Status"
+    AT_F_FUND_STATUS: str = "Fund Status"
+    AT_F_SUB_TRACK_OF: str = "Sub-Track Of"
+    AT_F_SHARE_PUBLICLY: str = "Can we talk about it publicly"
+    AT_F_ONBOARDING_STATUS: str = "Onboarding status"
+    AT_F_ADD_TO_SHAREABLE_DOC: str = "Add to New Shareable Doc"
+    AT_F_NAME: str = "Name"
+    AT_F_SCOPING_PROP_OVERVIEW: str = "Scoping Proposal / Fund Overview"
+    AT_F_INITIATIVE_TYPE: str = "Initiative Type"
+    AT_F_FOCUS_AREAS: str = "Focus Area(s)"
+    AT_F_PROGRAM_LEAD_FELLOW: str = "Program Lead/Fellow"
+    AT_F_DAYS_UNTIL_DEADLINE: str = "Days Until Deadline"
+    AT_F_SUBMISSION_EXTENSION: str = "Submission Extension"
+    AT_F_REPORTING_LEAD: str = "Reporting Lead"
+    AT_F_REPORT_COMPLETE: str = "Report Complete?"
+    AT_F_FLAG_FOR_DISCUSSION: str = "Flag for Discussion?"
+    AT_F_PROGRAM_NAME: str = "Program Name"
+    AT_F_CHECKIN_HISTORY: str = "Check-In History"
+    AT_F_CHECKIN_REPORTING_PERIOD: str = "Check-In Reporting Period"
+    AT_F_CLUSTER: str = "Cluster"
     AT_F_CLUSTER_NAME: str = "Name"
-    AT_F_DASHBOARD_DISPLAY: str
-    AT_F_FOLLOWUP_INDICATED: str
-    AT_F_DEADLINE: str
-    AT_F_REVIEW_UNTIL: str
-    AT_F_PERIOD: str
+    AT_F_DASHBOARD_DISPLAY: str = "Dashboard Display"
+    AT_F_FOLLOWUP_INDICATED: str = "Followup Indicated"
+    AT_F_DEADLINE: str = "Deadline"
+    AT_F_REVIEW_UNTIL: str = "Review Until (from Check-In Reporting Period)"
+    AT_F_PERIOD: str = "Period"
 
     # Primary-key field name shared by every Airtable table looked up by ID.
     AIRTABLE_ID_FIELD: str = "Id"
 
     # ── Announcements fields ──────────────────────────────────────────
-    AT_F_ANN_TITLE: str
-    AT_F_ANN_CONTENT: str
-    AT_F_ANN_AUTHOR_EMAIL: str
-    AT_F_ANN_CATEGORY: str
-    AT_F_ANN_ATTACHMENTS: str
-    AT_F_ANN_REVIEWER_COMMENTS: str
-    AT_F_ANN_PRIORITY: str
-    AT_F_ANN_APPROVED: str
-    AT_F_ANN_STATUS: str
-    AT_F_ANN_PUBLISH_TIME: str
-    AT_F_ANN_EXPIRATION_TIME: str
-    AT_F_ANN_APPROVED_BY: str
+    AT_F_ANN_TITLE: str = "Title"
+    AT_F_ANN_CONTENT: str = "Content"
+    AT_F_ANN_AUTHOR_EMAIL: str = "Author Email"
+    AT_F_ANN_CATEGORY: str = "Category"
+    AT_F_ANN_ATTACHMENTS: str = "Attachments"
+    AT_F_ANN_REVIEWER_COMMENTS: str = "Reviewer Comments"
+    AT_F_ANN_PRIORITY: str = "Priority"
+    AT_F_ANN_APPROVED: str = "Approved"
+    AT_F_ANN_STATUS: str = "Status"
+    AT_F_ANN_PUBLISH_TIME: str = "Publish Time"
+    AT_F_ANN_EXPIRATION_TIME: str = "Expiration Time"
+    AT_F_ANN_APPROVED_BY: str = "Approved By"
 
     # ── Feedbacks fields ───────────────────────────────────────────────
-    AT_F_FEEDBACK_FROM: str
-    AT_F_FEEDBACK_MESSAGE: str
+    AT_F_FEEDBACK_FROM: str = "From"
+    AT_F_FEEDBACK_MESSAGE: str = "Message"
     AT_F_FEEDBACK_SOURCE: str = "Source"
     AT_F_FEEDBACK_IMPRESSION: str = "Impression"
     AT_F_FEEDBACK_MESSAGE_ID: str = "Message ID"
@@ -254,70 +257,70 @@ class Settings(BaseSettings):
     AT_F_FEEDBACK_RESPONSE: str = "Response"
 
     # ── Tickets fields ────────────────────────────────────────────────
-    AT_F_TICKET_TITLE: str
-    AT_F_TICKET_DESCRIPTION: str
-    AT_F_TICKET_STATUS: str
-    AT_F_TICKET_ASSIGNEE: str
-    AT_F_TICKET_ASSIGNED_BY: str
-    AT_F_TICKET_SOURCE: str
-    AT_F_TICKET_CREATED_DATE: str
-    AT_F_TICKET_DUE_DATE: str
-    AT_F_TICKET_LAST_UPDATED: str
-    AT_F_TICKET_LAST_UPDATED_BY: str
-    AT_F_TICKET_COMMENTS: str
-    AT_F_TICKET_PARENT_LINK: str
+    AT_F_TICKET_TITLE: str = "Title"
+    AT_F_TICKET_DESCRIPTION: str = "Description"
+    AT_F_TICKET_STATUS: str = "Status"
+    AT_F_TICKET_ASSIGNEE: str = "Assignee"
+    AT_F_TICKET_ASSIGNED_BY: str = "Assigned By"
+    AT_F_TICKET_SOURCE: str = "Source"
+    AT_F_TICKET_CREATED_DATE: str = "Created Date"
+    AT_F_TICKET_DUE_DATE: str = "Due Date"
+    AT_F_TICKET_LAST_UPDATED: str = "Last Updated"
+    AT_F_TICKET_LAST_UPDATED_BY: str = "Last Updated By"
+    AT_F_TICKET_COMMENTS: str = "Comments"
+    AT_F_TICKET_PARENT_LINK: str = "Parent Ticket"
 
     # ── Grant Application Resources fields ────────────────────────────
-    AT_F_GAR_DOCUMENT: str | None = None
-    AT_F_GAR_DOCUMENT_URL: str | None = None
-    AT_F_GAR_NOTES: str | None = None
-    AT_F_GAR_ENTITY: str | None = None
-    AT_F_GAR_TABS: str | None = None
+    AT_F_GAR_DOCUMENT: str = "Document"
+    AT_F_GAR_DOCUMENT_URL: str = "Document URL"
+    AT_F_GAR_NOTES: str = "Notes"
+    AT_F_GAR_ENTITY: str = "Entity"
+    AT_F_GAR_TABS: str = "Tabs"
 
     # ── Finance Links fields ──────────────────────────────────────────
-    AT_F_FL_DOCUMENT: str
-    AT_F_FL_DOCUMENT_URL: str
+    AT_F_FL_DOCUMENT: str = "Document"
+    AT_F_FL_DOCUMENT_URL: str = "Document URL"
 
     # ── Office Spaces fields ──────────────────────────────────────────
-    AT_F_OS_BRANCH: str
-    AT_F_OS_ADDRESS: str
-    AT_F_OS_DETAILS: str
+    AT_F_OS_BRANCH: str = "Branch"
+    AT_F_OS_ADDRESS: str = "Address"
+    AT_F_OS_DETAILS: str = "Details"
 
     # ── Google Docs Tabs fields ───────────────────────────────────────
-    AT_F_GDT_UI_PAGE: str
+    AT_F_GDT_UI_PAGE: str = "UI Page"
 
     # ── Quick Links fields ────────────────────────────────────────────
-    AT_F_QL_ANCHOR_TEXT: str
-    AT_F_QL_URL: str
-    AT_F_QL_EMAIL: str
-    AT_F_QL_ACTION: str
-    AT_F_QL_QUICK_ACTIONS_LINK: str
+    AT_F_QL_ANCHOR_TEXT: str = "Anchor Text"
+    AT_F_QL_URL: str = "URL"
+    AT_F_QL_EMAIL: str = "Email"
+    AT_F_QL_ACTION: str = "Action"
+    AT_F_QL_QUICK_ACTIONS_LINK: str = "Quick Actions"
 
     # ── Quick Actions fields ──────────────────────────────────────────
-    AT_F_QA_ACTION: str
+    AT_F_QA_ACTION: str = "Action"
 
     # ── Partnerships Links fields ─────────────────────────────────────
-    AT_F_PL_TEXT: str
-    AT_F_PL_LINK: str
-    AT_F_PL_CATEGORY: str
-    AT_F_PL_TYPE: str
+    AT_F_PL_TEXT: str = "Text"
+    AT_F_PL_LINK: str = "Link"
+    AT_F_PL_CATEGORY: str = "Category"
+    AT_F_PL_TYPE: str = "Type"
 
     # ── Policy Links fields ───────────────────────────────────────────
-    AT_F_POL_TEXT: str | None = None
-    AT_F_POL_URL: str | None = None
+    AT_F_POL_TEXT: str = "Text"
+    AT_F_POL_URL: str = "URL"
 
     # ── Events Quick Links fields ───────────────────────────────────
-    AT_F_EQL_TITLE: str | None = None
-    AT_F_EQL_ANCHOR_TEXT: str | None = None
-    AT_F_EQL_TYPE: str | None = None
-    AT_F_EQL_URL: str | None = None
-    AT_F_EQL_EMAIL: str | None = None
+    AT_F_EQL_TITLE: str = "Title"
+    AT_F_EQL_ANCHOR_TEXT: str = "Anchor Text"
+    AT_F_EQL_TYPE: str = "Type"
+    AT_F_EQL_URL: str = "URL"
+    AT_F_EQL_EMAIL: str = "Email"
 
     # ── Finance Quick Links fields ──────────────────────────────────
-    AT_F_FQL_ANCHOR_TEXT: str | None = None
-    AT_F_FQL_URL: str | None = None
-    AT_F_FQL_ENTITY: str | None = None
-    AT_F_FQL_TABS: str | None = None
+    AT_F_FQL_ANCHOR_TEXT: str = "Anchor Text"
+    AT_F_FQL_URL: str = "URL"
+    AT_F_FQL_ENTITY: str = "Entity"
+    AT_F_FQL_TABS: str = "Tabs"
 
     # ── Comms Quick Links fields ────────────────────────────────────
     AT_F_CQL_ANCHOR_TEXT: str = "Anchor Text"
@@ -332,25 +335,27 @@ class Settings(BaseSettings):
     AT_F_HRQL_EMAIL: str = "Email"
 
     # ── RenPhil Due Diligence Links fields ────────────────────────
-    AT_F_DDL_ANCHOR_TEXT: str | None = None
-    AT_F_DDL_URL: str | None = None
-    AT_F_DDL_ENTITY: str | None = None
-    AT_F_DDL_TABS: str | None = None
+    AT_F_DDL_ANCHOR_TEXT: str = "Anchor Text"
+    AT_F_DDL_URL: str = "URL"
+    AT_F_DDL_ENTITY: str = "Entity"
+    AT_F_DDL_TABS: str = "Tabs"
 
     # ── Board Member List fields ─────────────────────────────────────
-    AT_F_BM_TITLE: str | None = None
-    AT_F_BM_FULL_NAME: str | None = None
-    AT_F_BM_ROLE: str | None = None
-    AT_F_BM_ORGANIZATION: str | None = None
-    AT_F_BM_CONTACT: str | None = None
-    AT_F_BM_ENTITY: str | None = None
-    AT_F_BM_TABS: str | None = None
+    AT_F_BM_TITLE: str = "Title"
+    AT_F_BM_FULL_NAME: str = "Full Name"
+    AT_F_BM_ROLE: str = "Role"
+    AT_F_BM_ORGANIZATION: str = "Organization"
+    AT_F_BM_CONTACT: str = "Contact"
+    AT_F_BM_ENTITY: str = "Entity"
+    AT_F_BM_TABS: str = "Tabs"
     # ── Organization Info fields ────────────────────────────────
-    AT_F_OI_TITLE: str | None = None
-    AT_F_OI_CONTENT: str | None = None
-    AT_F_OI_ENTITY: str | None = None
-    AT_F_OI_TABS: str | None = None    # ── Onboarding Checklist fields ──────────────────────────────────
-    AT_F_OC_MASTER_LIST_FUNDS_SUBPROGRAMS: str
+    AT_F_OI_TITLE: str = "Title"
+    AT_F_OI_CONTENT: str = "Content"
+    AT_F_OI_ENTITY: str = "Entity"
+    AT_F_OI_TABS: str = "Tabs"
+
+    # ── Onboarding Checklist fields ──────────────────────────────────
+    AT_F_OC_MASTER_LIST_FUNDS_SUBPROGRAMS: str = "Master List of Funds & Sub-Programs"
     # ══════════════════════════════════════════════════════════════════
     # Slack webhook
     # ══════════════════════════════════════════════════════════════════
