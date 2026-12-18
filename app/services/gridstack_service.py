@@ -143,6 +143,17 @@ AIRTABLE_PROTECTED_DATA_FIELDS = (
     "sourceUrl",
     "personalizeEnabled",
     "personalizeColumn",
+    # Program filter (plan_airtable_program_filter_2026-11-25.md §4.1): decides
+    # which rows a viewer sees, so the canvas save must never write it.
+    "programFilterEnabled",
+    "programFilterColumn",
+)
+
+# D9 (plan_airtable_program_filter_2026-11-25.md §4.1): the program filter can
+# not be saved ON with no field. User-facing, so no em dashes.
+PROGRAM_FILTER_FIELD_REQUIRED_MESSAGE = (
+    "Select a field for the program filter, or turn it off. "
+    "This component's Airtable settings were not saved."
 )
 
 # Keys the SERVER derives on every read and must never store. `hasPat` stands
@@ -1120,6 +1131,10 @@ def _airtable_config_view(
         "sourceUrl": raw.get("sourceUrl") or "",
         "personalizeEnabled": bool(raw.get("personalizeEnabled")),
         "personalizeColumn": raw.get("personalizeColumn") or None,
+        # Absent = off, so components saved before the program filter existed
+        # read exactly as they did.
+        "programFilterEnabled": bool(raw.get("programFilterEnabled")),
+        "programFilterColumn": raw.get("programFilterColumn") or None,
         "hasPat": bool(isinstance(pat, str) and pat.strip()),
         "patHint": _pat_hint(pat),
         "patUpdatedAt": raw.get("patUpdatedAt"),
@@ -1256,6 +1271,8 @@ def update_airtable_component_config(
     pat: Any = _UNSET,
     personalize_enabled: Any = _UNSET,
     personalize_column: Any = _UNSET,
+    program_filter_enabled: Any = _UNSET,
+    program_filter_column: Any = _UNSET,
     access_control: Any = _UNSET,
     access: ViewerAccess | None = None,
     session: Any = None,
@@ -1283,6 +1300,17 @@ def update_airtable_component_config(
       * a non-empty string → replace, refreshing `patUpdatedAt`;
       * an explicit ``None`` → clear the token and its timestamp.
 
+    Program filter (plan_airtable_program_filter_2026-11-25.md §4.1, D9):
+    when this call sends `program_filter_enabled` or `program_filter_column`,
+    the RESULTING state (stored values overlaid with this partial update)
+    must not be "on with a blank field". The two settings can arrive in
+    separate requests, so the check is on the result, not on the request.
+    It raises `ValueError` before anything is written, so the WHOLE update
+    is rejected (a new token, URL or access_control sent with it included)
+    and the router turns it into a 400. A call that sends neither setting is
+    never checked, and turning the filter off is always allowed (the saved
+    field is kept).
+
     Returns the updated config (same shape as get_airtable_component_config),
     or None if the link is unknown / not an airtable widget.
     """
@@ -1299,6 +1327,21 @@ def update_airtable_component_config(
         # delete the token whenever any OTHER field is updated.
         data = dict(_raw_component_data(db, component))
 
+        # D9, checked BEFORE any field is applied or written.
+        if program_filter_enabled is not _UNSET or program_filter_column is not _UNSET:
+            resulting_enabled = (
+                bool(program_filter_enabled)
+                if program_filter_enabled is not _UNSET
+                else bool(data.get("programFilterEnabled"))
+            )
+            resulting_column = (
+                program_filter_column
+                if program_filter_column is not _UNSET
+                else data.get("programFilterColumn")
+            )
+            if resulting_enabled and not str(resulting_column or "").strip():
+                raise ValueError(PROGRAM_FILTER_FIELD_REQUIRED_MESSAGE)
+
         if source_url is not _UNSET:
             data["sourceUrl"] = (source_url or "").strip()
 
@@ -1307,6 +1350,12 @@ def update_airtable_component_config(
 
         if personalize_column is not _UNSET:
             data["personalizeColumn"] = (personalize_column or "").strip() or None
+
+        if program_filter_enabled is not _UNSET:
+            data["programFilterEnabled"] = bool(program_filter_enabled)
+
+        if program_filter_column is not _UNSET:
+            data["programFilterColumn"] = (program_filter_column or "").strip() or None
 
         if pat is not _UNSET:
             if pat is None:
