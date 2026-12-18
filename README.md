@@ -204,9 +204,13 @@ refresh row's idle and absolute expiry, and a refresh idle lifetime shorter
 than the access-token lifetime (globally or in
 `MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON`) is a configuration error.
 `MCP_OAUTH_CONSENT_REQUIRED=false` is for local development; on a non-local
-issuer Hub logs an ERROR at start-up. Switching a provider off revokes the
+issuer it is a configuration error: Hub logs an ERROR and every MCP OAuth
+endpoint answers 503 (fail closed). Switching a provider off revokes the
 families of every client mapped to it. The anomaly daily counter counts only
-calls that passed admission and the live session check.
+calls that passed admission and the live session check, per Asia/Beirut day;
+when it trips, the person and every Hub Admin get a bell notification
+(category `ai_connections`, `app/services/mcp_anomaly_notifications.py`),
+once per person, app and day.
 
 The live session check is always on while `MCP_OAUTH_REFRESH_TOKENS_ENABLED`
 is on (and an external client is mapped): every external tool call must carry
@@ -241,7 +245,7 @@ user id).
 | `session_replaced` | `session` | WARNING | A code exchange for a `MCP_OAUTH_SINGLE_FAMILY_PROVIDERS` provider revoked the user's older families (`revoked=<count>`) |
 | `session_revoked_by_admin` | `session` | INFO | `POST .../mcp/sessions/{session_id}/revoke` (`families=1` or `0`) |
 | `mcp_session_denied` | `session` | WARNING | A tool call refused by the live session check or the anomaly guard |
-| `anomaly_limit_exceeded` | `anomaly` | WARNING | `MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON` passed; that session is revoked |
+| `anomaly_limit_exceeded` | `anomaly` | WARNING | `MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON` passed; that session is revoked and the person and the Hub Admins are notified in the bell |
 | `refresh_reuse_detected` | `refresh_reuse` | WARNING | A rotated refresh token was replayed; the family is revoked |
 | `source_network_denied` | `source_network` | WARNING | `/token` from outside the provider's source networks |
 | `family_revoked` | - | INFO (WARNING for `reuse`/`anomaly`) | A session was revoked (`reason=`, `rows=`) |

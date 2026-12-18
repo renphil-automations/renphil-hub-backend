@@ -87,17 +87,24 @@ class Settings(BaseSettings):
     # receives the matching public JWKS document.
     #
     # Invalid MCP OAuth configuration (a missing or non-HTTPS issuer outside
-    # loopback, an unparsable client registry, a mapped client without valid
-    # redirect URIs, an unsafe TRUSTED_PROXY_CIDRS, or any invalid hardening
-    # setting below) never stops Hub from starting: start-up logs one ERROR
-    # naming the settings and MCP OAuth fails closed (every MCP OAuth endpoint
-    # answers 503, external MCP clients are refused). See
+    # loopback, an unparsable client registry, a client listed in
+    # MCP_OAUTH_CLIENT_PROVIDERS_JSON that is missing from
+    # MCP_OAUTH_CLIENTS_JSON or has no valid redirect URIs, an unsafe
+    # TRUSTED_PROXY_CIDRS, or any invalid hardening setting below) never stops
+    # Hub from starting: start-up logs one ERROR naming the settings and MCP
+    # OAuth fails closed for every provider, not only the misconfigured one
+    # (every MCP OAuth endpoint answers 503, external MCP clients are
+    # refused). Add a provider's MCP_OAUTH_CLIENTS_JSON entry and its
+    # MCP_OAUTH_CLIENT_PROVIDERS_JSON mapping in the same deploy. See
     # mcp_oauth_hardening.configuration_errors.
     MCP_OAUTH_ENABLED: bool = False
     MCP_OAUTH_ISSUER: str | None = None
     MCP_OAUTH_AUDIENCE: str = "renphil-data-mcp"
     # Exact clients and exact callbacks only; wildcard redirects are rejected.
     MCP_OAUTH_CLIENTS_JSON: str = "{}"
+    # {"<client_id>": "claude" | "chatgpt" | "gemini"}: each key is the exact
+    # client_id used as a key in MCP_OAUTH_CLIENTS_JSON; one client per
+    # provider; the Hub Agent client may not be mapped.
     MCP_OAUTH_CLIENT_PROVIDERS_JSON: str = "{}"
     # Authorization code lifetime, 30..600 s (out of range refuses to start).
     MCP_OAUTH_CODE_TTL_SECONDS: int = Field(default=120, ge=30, le=600)
@@ -184,7 +191,8 @@ class Settings(BaseSettings):
     # than the global ones. Invalid values make MCP OAuth fail closed.
     # "{}" (default): global.
     MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON: str = "{}"
-    # JSON {"<provider>": <max tool calls per user per UTC day>}, counted on
+    # JSON {"<provider>": <max tool calls per user per day>}, the day being
+    # MCP_DAILY_QUOTA_TIMEZONE's, counted on
     # the live ACL check (when a sid is forwarded) in the shared limiter
     # store. Exceeding it revokes that session's family and denies. "{}"
     # (default): off. This is the HIGH abuse trip-wire, not the everyday
@@ -192,6 +200,19 @@ class Settings(BaseSettings):
     # enforced at the MCP server, so set this well above it, e.g.
     # {"claude": 1000, "chatgpt": 1000, "gemini": 1000}.
     MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON: str = "{}"
+    # IANA time zone whose midnight starts the MCP day: the abuse trip-wire
+    # count, its once-a-day notifications and the "calls today" column of the
+    # Connected AI sessions panel. Set it to the MCP server's
+    # RENPHIL_MCP_DAILY_QUOTA_TIMEZONE so all of them share one day. An
+    # unknown name makes MCP OAuth fail closed (it never falls back to UTC).
+    MCP_DAILY_QUOTA_TIMEZONE: str = "Asia/Beirut"
+    # Dedicated Upstash Redis for the MCP OAuth state (endpoint rate limits,
+    # DPoP proof replay cache, abuse trip-wire counters). Set both to keep it
+    # apart from the Hub's main UPSTASH_REDIS_REST_* database; leave both
+    # empty to use the main one. Only one of the two set is a configuration
+    # error: MCP OAuth fails closed until both are set or both are empty.
+    MCP_OAUTH_UPSTASH_REDIS_REST_URL: str | None = None
+    MCP_OAUTH_UPSTASH_REDIS_REST_TOKEN: str | None = None
 
     @field_validator("MCP_OAUTH_BEARER_PROVIDERS")
     @classmethod

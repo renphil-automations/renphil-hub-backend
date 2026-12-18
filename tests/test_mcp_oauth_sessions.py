@@ -261,7 +261,9 @@ class AdminSessionsTests(unittest.TestCase):
         self._row("idle-expired", expires_at=now - timedelta(seconds=1), last_used_at=now)
         self._row("family-expired", family_expires_at=now - timedelta(seconds=1), last_used_at=now)
         self._row("agent", client_id="renphil-agent", last_used_at=now)
-        start = bot_management._beirut_day_start(now)
+        from app.services import mcp_day
+
+        start = mcp_day.day_start(now)
         runs = (
             [(MEMBER, "mcp_claude", "mcp", start + timedelta(minutes=1))] * 2
             + [("Member.Person@renphil.org", "mcp_claude", "mcp", start + timedelta(minutes=2))]

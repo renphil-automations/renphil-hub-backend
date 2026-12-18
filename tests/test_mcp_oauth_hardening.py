@@ -493,9 +493,13 @@ class LiveSessionTests(unittest.TestCase):
         sid = self._family()
         other = self._family()
         self.assertEqual([self.call(sid=sid).status_code for _ in range(3)], [200, 200, 200])
-        with patch.object(hardening, "notify_user_of_anomaly") as notify, self.assertLogs(AUDIT_LOGGER, level="WARNING") as logs:
+        from app.routers import agent_access
+
+        with patch.object(agent_access, "notify_session_ended_for_anomaly", return_value=1) as notify,                 self.assertLogs(AUDIT_LOGGER, level="WARNING") as logs:
             self.assertEqual(self.call(sid=sid).status_code, 403)
         notify.assert_called_once()
+        self.assertEqual(notify.call_args.kwargs["provider"], "claude")
+        self.assertEqual(notify.call_args.kwargs["limit"], 3)
         joined = "\n".join(logs.output)
         self.assertIn("category=anomaly", joined)
         self.assertIn("event=family_revoked reason=anomaly", joined)
@@ -506,7 +510,32 @@ class LiveSessionTests(unittest.TestCase):
         self.assertIsNone(revoked[other])  # only the offending session
         keys = [key for keys, _ in self.redis.calls for key in keys]
         self.assertTrue(all(":mcp-daily:claude:" in key for key in keys))
+        # Counted per Asia/Beirut day, like the MCP server's quota (3 Dec follow-up).
+        from datetime import datetime, timezone
+        from zoneinfo import ZoneInfo
+
+        beirut_today = datetime.now(timezone.utc).astimezone(ZoneInfo("Asia/Beirut")).strftime("%Y%m%d")
+        self.assertTrue(all(key.endswith(":" + beirut_today) for key in keys), keys)
         self.assertFalse(any(refresh_tests.USER_EMAIL in key for key in keys))
+
+    def test_anomaly_day_follows_mcp_daily_quota_timezone(self):
+        # 14 Dec follow-up: the trip-wire's day is a setting (e.g. Europe/London).
+        from zoneinfo import ZoneInfo
+
+        self.settings = self._settings(MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON=json.dumps({"claude": 3}),
+                                       MCP_DAILY_QUOTA_TIMEZONE="Pacific/Kiritimati")
+        self.assertEqual(self.call(sid=self._family()).status_code, 200)
+        keys = [key for keys, _ in self.redis.calls for key in keys]
+        today = datetime.now(timezone.utc).astimezone(ZoneInfo("Pacific/Kiritimati")).strftime("%Y%m%d")
+        self.assertTrue(keys and all(key.endswith(":" + today) for key in keys), keys)
+
+    def test_anomaly_with_an_invalid_day_timezone_fails_closed(self):
+        self.settings = self._settings(MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON=json.dumps({"claude": 3}),
+                                       MCP_DAILY_QUOTA_TIMEZONE="Mars/Olympus")
+        self.assertIn("MCP_DAILY_QUOTA_TIMEZONE", hardening.configuration_errors(self.settings))
+        response = self.call(sid=self._family())
+        self.assertNotEqual(response.status_code, 200)
+        self.assertEqual(self.redis.calls, [])
 
     def test_anomaly_store_outage_fails_closed(self):
         self.settings = self._settings(MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON=json.dumps({"claude": 3}))
