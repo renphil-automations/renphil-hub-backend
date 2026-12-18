@@ -5,8 +5,11 @@ Uses pydantic-settings so every value is validated at startup.
 
 import base64
 import re
+import ipaddress
+import os
+import threading
 from functools import lru_cache
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _ORDINALS = (
@@ -50,6 +53,22 @@ def _is_encryption_key(key: str) -> bool:
     except ValueError:
         return False
     return True
+
+IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def _parse_cidrs(value: str) -> tuple[IPNetwork, ...]:
+    """Parse a comma-separated CIDR list; ``ValueError`` names a bad entry."""
+    networks = []
+    for raw in (value or "").split(","):
+        entry = raw.strip()
+        if not entry:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError as exc:
+            raise ValueError(f"TRUSTED_PROXY_CIDRS: invalid CIDR {entry!r}") from exc
+    return tuple(networks)
 
 
 class Settings(BaseSettings):
@@ -110,6 +129,171 @@ class Settings(BaseSettings):
     JWT_SECRET_KEY: str
     JWT_ALGORITHM: str = "HS256"
     JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
+
+    # ── MCP OAuth authorization server ────────────────────────────────
+    # Hub is the issuer. The private RS256 key is held only by Hub; MCP
+    # receives the matching public JWKS document.
+    #
+    # Invalid MCP OAuth configuration (a missing or non-HTTPS issuer outside
+    # loopback, an unparsable client registry, a client listed in
+    # MCP_OAUTH_CLIENT_PROVIDERS_JSON that is missing from
+    # MCP_OAUTH_CLIENTS_JSON or has no valid redirect URIs, an unsafe
+    # TRUSTED_PROXY_CIDRS, or any invalid hardening setting below) never stops
+    # Hub from starting: start-up logs one ERROR naming the settings and MCP
+    # OAuth fails closed for every provider, not only the misconfigured one
+    # (every MCP OAuth endpoint answers 503, external MCP clients are
+    # refused). Add a provider's MCP_OAUTH_CLIENTS_JSON entry and its
+    # MCP_OAUTH_CLIENT_PROVIDERS_JSON mapping in the same deploy. See
+    # mcp_oauth_hardening.configuration_errors.
+    MCP_OAUTH_ENABLED: bool = False
+    MCP_OAUTH_ISSUER: str | None = None
+    MCP_OAUTH_AUDIENCE: str = "renphil-data-mcp"
+    # Exact clients and exact callbacks only; wildcard redirects are rejected.
+    MCP_OAUTH_CLIENTS_JSON: str = "{}"
+    # {"<client_id>": "claude" | "chatgpt" | "gemini"}: each key is the exact
+    # client_id used as a key in MCP_OAUTH_CLIENTS_JSON; one client per
+    # provider; the Hub Agent client may not be mapped.
+    MCP_OAUTH_CLIENT_PROVIDERS_JSON: str = "{}"
+    # Authorization code lifetime, 30..600 s (out of range refuses to start).
+    MCP_OAUTH_CODE_TTL_SECONDS: int = Field(default=120, ge=30, le=600)
+    # Default access-token lifetime, 60..3600 s (out of range refuses to
+    # start; it used to be clamped silently). It must agree with the MCP
+    # server: RENPHIL_MCP_OAUTH_MAX_TOKEN_LIFETIME_SECONDS (default 3600)
+    # bounds every token, and RENPHIL_MCP_BEARER_MAX_TOKEN_LIFETIME_SECONDS
+    # (default 600) every unbound token, so any MCP_OAUTH_BEARER_PROVIDERS
+    # provider's effective lifetime (this value, or its entry in
+    # MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON) above 600 s makes MCP OAuth fail
+    # closed. Also used for the Hub Agent's delegated tokens.
+    MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS: int = Field(default=300, ge=60, le=3600)
+    MCP_OAUTH_AGENT_CLIENT_ID: str = "renphil-agent"
+    MCP_OAUTH_SIGNING_PRIVATE_KEY: str | None = None
+    MCP_OAUTH_SIGNING_KEY_ID: str | None = None
+    # Key rotation overlap: JSON object {"<kid>": "<RSA public key PEM>"} of
+    # keys published in the JWKS but never used to sign - the next key before
+    # signing switches to it, or the previous key until its tokens expire.
+    # Public keys only (a private PEM is rejected); each kid must differ from
+    # MCP_OAUTH_SIGNING_KEY_ID. Empty (default): only the signing key.
+    MCP_OAUTH_SIGNING_PUBLIC_KEYS_NEXT: str = ""
+    # Comma-separated subset of claude,chatgpt,gemini whose hosted connectors
+    # cannot sign DPoP proofs. For these providers only, /token issues an
+    # unbound Bearer token when no DPoP header is sent; a DPoP header is
+    # still validated and binds the token. Empty (default): DPoP is required
+    # for every external provider. Unknown names fail start-up.
+    MCP_OAUTH_BEARER_PROVIDERS: str = ""
+    # RFC 8707: the MCP server's resource URL (e.g. https://mcp.example/mcp).
+    # A ``resource`` parameter sent to /authorize or /token must equal it
+    # (a trailing slash is ignored), otherwise ``invalid_target``. Requests
+    # without ``resource`` are unaffected. Unset: any ``resource`` is refused.
+    MCP_OAUTH_RESOURCE_URL: str | None = None
+    # Rotating refresh tokens for external MCP clients (off by default). When
+    # on, the code exchange also returns an opaque refresh token (stored only
+    # as a SHA-256 digest in mcp_oauth_refresh_tokens, which must exist
+    # first); reuse of a rotated token revokes its whole family.
+    # External clients only: /authorize binds the request to the browser with
+    # a 10-minute HttpOnly cookie, and after Hub sign-in a server-rendered
+    # consent page (provider + scope, CSRF-protected Approve/Deny) must be
+    # approved before a code is issued. The Agent token path is unaffected.
+    MCP_OAUTH_CONSENT_REQUIRED: bool = True
+    # Per verified Hub user limit on /mcp/oauth/agent-token (delegated MCP
+    # tokens for the Hub Agent), in the shared MCP OAuth limiter store.
+    MCP_OAUTH_AGENT_TOKEN_RATE_LIMIT_PER_MINUTE: int = Field(default=120, ge=1, le=100_000)
+    MCP_OAUTH_REFRESH_TOKENS_ENABLED: bool = False
+    # Idle lifetime of one refresh token (5 minutes to 30 days, default 7 days)
+    # and absolute lifetime of a login's family (1 to 90 days, default 30).
+    MCP_OAUTH_REFRESH_TOKEN_IDLE_SECONDS: int = Field(default=7 * 24 * 3600, ge=300, le=30 * 24 * 3600)
+    MCP_OAUTH_REFRESH_FAMILY_MAX_SECONDS: int = Field(default=30 * 24 * 3600, ge=3600, le=90 * 24 * 3600)
+
+    # ── External MCP client hardening (all off by default) ────────────
+    # JSON {"<provider>": ["<CIDR>", ...]} (providers: claude, chatgpt,
+    # gemini). A listed provider may use /token (authorization_code and
+    # refresh_token) only from inside its CIDRs; otherwise invalid_client.
+    # The caller address honours X-Forwarded-For ONLY when the direct peer is
+    # in TRUSTED_PROXY_CIDRS (and sends a single X-Forwarded-For line), so
+    # behind a proxy that must be set or every request is denied. Strict
+    # CIDRs, nothing broader than /16 IPv4 or /32 IPv6 (same rule as the MCP
+    # server); an invalid value makes MCP OAuth fail closed (see above).
+    # "{}" (default): off.
+    MCP_OAUTH_PROVIDER_SOURCE_CIDRS_JSON: str = "{}"
+    # Per-minute, per-network refresh limit for networks inside a provider's
+    # MCP_OAUTH_PROVIDER_SOURCE_CIDRS_JSON ranges (shared provider egress).
+    # Default: the ordinary per-network refresh limit (30).
+    MCP_OAUTH_PROVIDER_NETWORK_REFRESH_LIMIT_PER_MINUTE: int = Field(default=30, ge=1, le=100_000)
+    # Access tokens issued with a refresh token carry ``sid`` (the refresh
+    # family). The Agent's per-tool-call live ACL check then requires a live
+    # family for that sid (X-RenPhil-MCP-Sid) for external clients: revoked,
+    # expired, unknown or missing -> 403, so /revoke, admin revocation and
+    # anomaly revocation stop already-issued access tokens. This is ALWAYS ON
+    # while MCP_OAUTH_REFRESH_TOKENS_ENABLED=true and an external client is
+    # mapped; an explicit false is ignored with a start-up WARNING. The Hub
+    # Agent's own tokens are never checked. true without refresh tokens is a
+    # configuration error (MCP OAuth fails closed). Unset (default): automatic.
+    MCP_OAUTH_SESSION_LIVE_CHECK_ENABLED: bool | None = None
+    # Comma-separated providers allowed only one live refresh family per
+    # (user, client): a new code exchange revokes the older ones. Default "".
+    MCP_OAUTH_SINGLE_FAMILY_PROVIDERS: str = ""
+    # JSON {"<provider>": {"access_token_ttl_seconds": n,
+    # "refresh_idle_seconds": n, "refresh_family_max_seconds": n}} (each
+    # optional). The access-token lifetime replaces the global one for that
+    # provider (60..3600 s; at most 600 s for a MCP_OAUTH_BEARER_PROVIDERS
+    # provider, the MCP's bearer cap); refresh lifetimes may only be shorter
+    # than the global ones. Invalid values make MCP OAuth fail closed.
+    # "{}" (default): global.
+    MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON: str = "{}"
+    # JSON {"<provider>": <max tool calls per user per day>}, the day being
+    # MCP_DAILY_QUOTA_TIMEZONE's, counted on
+    # the live ACL check (when a sid is forwarded) in the shared limiter
+    # store. Exceeding it revokes that session's family and denies. "{}"
+    # (default): off. This is the HIGH abuse trip-wire, not the everyday
+    # quota: the normal daily quota (warn at 200, block at 300 calls) is
+    # enforced at the MCP server, so set this well above it, e.g.
+    # {"claude": 1000, "chatgpt": 1000, "gemini": 1000}.
+    MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON: str = "{}"
+    # IANA time zone whose midnight starts the MCP day: the abuse trip-wire
+    # count, its once-a-day notifications and the "calls today" column of the
+    # Connected AI sessions panel. Set it to the MCP server's
+    # RENPHIL_MCP_DAILY_QUOTA_TIMEZONE so all of them share one day. An
+    # unknown name makes MCP OAuth fail closed (it never falls back to UTC).
+    MCP_DAILY_QUOTA_TIMEZONE: str = "Asia/Beirut"
+    # Dedicated Upstash Redis for the MCP OAuth state (endpoint rate limits,
+    # DPoP proof replay cache, abuse trip-wire counters). Set both to keep it
+    # apart from the Hub's main UPSTASH_REDIS_REST_* database; leave both
+    # empty to use the main one. Only one of the two set is a configuration
+    # error: MCP OAuth fails closed until both are set or both are empty.
+    MCP_OAUTH_UPSTASH_REDIS_REST_URL: str | None = None
+    MCP_OAUTH_UPSTASH_REDIS_REST_TOKEN: str | None = None
+
+    @field_validator("MCP_OAUTH_BEARER_PROVIDERS")
+    @classmethod
+    def _validate_bearer_providers(cls, value: str) -> str:
+        from app.services.mcp_access_policy import parse_bearer_providers
+
+        return ",".join(sorted(parse_bearer_providers(value)))
+
+    # The hardening JSON / list settings above are deliberately NOT validated
+    # here: an invalid value must not take the whole Hub down. They are
+    # checked by mcp_oauth_hardening.configuration_errors (one start-up
+    # ERROR naming the setting; MCP OAuth fails closed until fixed).
+
+    @field_validator("MCP_OAUTH_SINGLE_FAMILY_PROVIDERS")
+    @classmethod
+    def _normalize_single_family_providers(cls, value: str) -> str:
+        from app.services.mcp_oauth_hardening import parse_provider_set
+
+        try:
+            return ",".join(sorted(parse_provider_set(value, "MCP_OAUTH_SINGLE_FAMILY_PROVIDERS")))
+        except ValueError:
+            return value  # reported by configuration_errors; fails closed
+
+    @model_validator(mode="after")
+    def _validate_mcp_oauth_signing_key(self):
+        # Only when MCP OAuth is enabled: the key must be an RSA key of at
+        # least 2048 bits that can sign RS256. Raises McpOAuthKeyError (not a
+        # ValueError) on purpose, so start-up fails with a short message and
+        # pydantic never renders the settings (and their secrets) in an error.
+        from app.services.mcp_oauth_keys import validate_signing_configuration
+
+        validate_signing_configuration(self)
+        return self
 
     # ── Google Drive ───────────────────────────────────────────────────
     GOOGLE_DRIVE_FOLDER_ID: str
@@ -239,62 +423,65 @@ class Settings(BaseSettings):
     PERMISSIONS_NAME_FIELD: str
     PERMISSIONS_DESCRIPTION_FIELD: str
 
+    # AT_F_* settings are Airtable column names. The defaults match the
+    # production bases; set the env var only to point at a renamed column.
+
     # ── Fundraising (Total Moved & Deployed) fields ───────────────────
-    AT_F_AMOUNT: str
-    AT_F_FISCAL_YEAR: str
-    AT_F_OPP_REC_TYPE: str
-    AT_F_ACCOUNT_NAME: str
+    AT_F_AMOUNT: str = "Amount"
+    AT_F_FISCAL_YEAR: str = "Fiscal Year"
+    AT_F_OPP_REC_TYPE: str = "Opportunity Record Type"
+    AT_F_ACCOUNT_NAME: str = "Account Name"
 
     # ── Fund & Program Tracker fields ─────────────────────────────────
-    AT_F_EXCLUDE_FROM_LISTS: str
-    AT_F_EXCLUDE_FROM_REPORTING: str
-    AT_F_STATUS: str
-    AT_F_FUND_STATUS: str
-    AT_F_SUB_TRACK_OF: str
-    AT_F_SHARE_PUBLICLY: str
-    AT_F_ONBOARDING_STATUS: str
-    AT_F_ADD_TO_SHAREABLE_DOC: str
-    AT_F_NAME: str
-    AT_F_SCOPING_PROP_OVERVIEW: str
-    AT_F_INITIATIVE_TYPE: str
-    AT_F_FOCUS_AREAS: str
-    AT_F_PROGRAM_LEAD_FELLOW: str
-    AT_F_DAYS_UNTIL_DEADLINE: str
-    AT_F_SUBMISSION_EXTENSION: str
-    AT_F_REPORTING_LEAD: str
-    AT_F_REPORT_COMPLETE: str
-    AT_F_FLAG_FOR_DISCUSSION: str
-    AT_F_PROGRAM_NAME: str
-    AT_F_CHECKIN_HISTORY: str
-    AT_F_CHECKIN_REPORTING_PERIOD: str
-    AT_F_CLUSTER: str
+    AT_F_EXCLUDE_FROM_LISTS: str = "Exclude from lists"
+    AT_F_EXCLUDE_FROM_REPORTING: str = "Exclude from Reporting"
+    AT_F_STATUS: str = "Status"
+    AT_F_FUND_STATUS: str = "Fund Status"
+    AT_F_SUB_TRACK_OF: str = "Sub-Track Of"
+    AT_F_SHARE_PUBLICLY: str = "Can we talk about it publicly"
+    AT_F_ONBOARDING_STATUS: str = "Onboarding status"
+    AT_F_ADD_TO_SHAREABLE_DOC: str = "Add to New Shareable Doc"
+    AT_F_NAME: str = "Name"
+    AT_F_SCOPING_PROP_OVERVIEW: str = "Scoping Proposal / Fund Overview"
+    AT_F_INITIATIVE_TYPE: str = "Initiative Type"
+    AT_F_FOCUS_AREAS: str = "Focus Area(s)"
+    AT_F_PROGRAM_LEAD_FELLOW: str = "Program Lead/Fellow"
+    AT_F_DAYS_UNTIL_DEADLINE: str = "Days Until Deadline"
+    AT_F_SUBMISSION_EXTENSION: str = "Submission Extension"
+    AT_F_REPORTING_LEAD: str = "Reporting Lead"
+    AT_F_REPORT_COMPLETE: str = "Report Complete?"
+    AT_F_FLAG_FOR_DISCUSSION: str = "Flag for Discussion?"
+    AT_F_PROGRAM_NAME: str = "Program Name"
+    AT_F_CHECKIN_HISTORY: str = "Check-In History"
+    AT_F_CHECKIN_REPORTING_PERIOD: str = "Check-In Reporting Period"
+    AT_F_CLUSTER: str = "Cluster"
     AT_F_CLUSTER_NAME: str = "Name"
-    AT_F_DASHBOARD_DISPLAY: str
-    AT_F_FOLLOWUP_INDICATED: str
-    AT_F_DEADLINE: str
-    AT_F_REVIEW_UNTIL: str
-    AT_F_PERIOD: str
+    AT_F_DASHBOARD_DISPLAY: str = "Dashboard Display"
+    AT_F_FOLLOWUP_INDICATED: str = "Followup Indicated"
+    AT_F_DEADLINE: str = "Deadline"
+    AT_F_REVIEW_UNTIL: str = "Review Until (from Check-In Reporting Period)"
+    AT_F_PERIOD: str = "Period"
 
     # Primary-key field name shared by every Airtable table looked up by ID.
     AIRTABLE_ID_FIELD: str = "Id"
 
     # ── Announcements fields ──────────────────────────────────────────
-    AT_F_ANN_TITLE: str
-    AT_F_ANN_CONTENT: str
-    AT_F_ANN_AUTHOR_EMAIL: str
-    AT_F_ANN_CATEGORY: str
-    AT_F_ANN_ATTACHMENTS: str
-    AT_F_ANN_REVIEWER_COMMENTS: str
-    AT_F_ANN_PRIORITY: str
-    AT_F_ANN_APPROVED: str
-    AT_F_ANN_STATUS: str
-    AT_F_ANN_PUBLISH_TIME: str
-    AT_F_ANN_EXPIRATION_TIME: str
-    AT_F_ANN_APPROVED_BY: str
+    AT_F_ANN_TITLE: str = "Title"
+    AT_F_ANN_CONTENT: str = "Content"
+    AT_F_ANN_AUTHOR_EMAIL: str = "Author Email"
+    AT_F_ANN_CATEGORY: str = "Category"
+    AT_F_ANN_ATTACHMENTS: str = "Attachments"
+    AT_F_ANN_REVIEWER_COMMENTS: str = "Reviewer Comments"
+    AT_F_ANN_PRIORITY: str = "Priority"
+    AT_F_ANN_APPROVED: str = "Approved"
+    AT_F_ANN_STATUS: str = "Status"
+    AT_F_ANN_PUBLISH_TIME: str = "Publish Time"
+    AT_F_ANN_EXPIRATION_TIME: str = "Expiration Time"
+    AT_F_ANN_APPROVED_BY: str = "Approved By"
 
     # ── Feedbacks fields ───────────────────────────────────────────────
-    AT_F_FEEDBACK_FROM: str
-    AT_F_FEEDBACK_MESSAGE: str
+    AT_F_FEEDBACK_FROM: str = "From"
+    AT_F_FEEDBACK_MESSAGE: str = "Message"
     AT_F_FEEDBACK_SOURCE: str = "Source"
     AT_F_FEEDBACK_IMPRESSION: str = "Impression"
     AT_F_FEEDBACK_MESSAGE_ID: str = "Message ID"
@@ -302,70 +489,70 @@ class Settings(BaseSettings):
     AT_F_FEEDBACK_RESPONSE: str = "Response"
 
     # ── Tickets fields ────────────────────────────────────────────────
-    AT_F_TICKET_TITLE: str
-    AT_F_TICKET_DESCRIPTION: str
-    AT_F_TICKET_STATUS: str
-    AT_F_TICKET_ASSIGNEE: str
-    AT_F_TICKET_ASSIGNED_BY: str
-    AT_F_TICKET_SOURCE: str
-    AT_F_TICKET_CREATED_DATE: str
-    AT_F_TICKET_DUE_DATE: str
-    AT_F_TICKET_LAST_UPDATED: str
-    AT_F_TICKET_LAST_UPDATED_BY: str
-    AT_F_TICKET_COMMENTS: str
-    AT_F_TICKET_PARENT_LINK: str
+    AT_F_TICKET_TITLE: str = "Title"
+    AT_F_TICKET_DESCRIPTION: str = "Description"
+    AT_F_TICKET_STATUS: str = "Status"
+    AT_F_TICKET_ASSIGNEE: str = "Assignee"
+    AT_F_TICKET_ASSIGNED_BY: str = "Assigned By"
+    AT_F_TICKET_SOURCE: str = "Source"
+    AT_F_TICKET_CREATED_DATE: str = "Created Date"
+    AT_F_TICKET_DUE_DATE: str = "Due Date"
+    AT_F_TICKET_LAST_UPDATED: str = "Last Updated"
+    AT_F_TICKET_LAST_UPDATED_BY: str = "Last Updated By"
+    AT_F_TICKET_COMMENTS: str = "Comments"
+    AT_F_TICKET_PARENT_LINK: str = "Parent Ticket"
 
     # ── Grant Application Resources fields ────────────────────────────
-    AT_F_GAR_DOCUMENT: str | None = None
-    AT_F_GAR_DOCUMENT_URL: str | None = None
-    AT_F_GAR_NOTES: str | None = None
-    AT_F_GAR_ENTITY: str | None = None
-    AT_F_GAR_TABS: str | None = None
+    AT_F_GAR_DOCUMENT: str = "Document"
+    AT_F_GAR_DOCUMENT_URL: str = "Document URL"
+    AT_F_GAR_NOTES: str = "Notes"
+    AT_F_GAR_ENTITY: str = "Entity"
+    AT_F_GAR_TABS: str = "Tabs"
 
     # ── Finance Links fields ──────────────────────────────────────────
-    AT_F_FL_DOCUMENT: str
-    AT_F_FL_DOCUMENT_URL: str
+    AT_F_FL_DOCUMENT: str = "Document"
+    AT_F_FL_DOCUMENT_URL: str = "Document URL"
 
     # ── Office Spaces fields ──────────────────────────────────────────
-    AT_F_OS_BRANCH: str
-    AT_F_OS_ADDRESS: str
-    AT_F_OS_DETAILS: str
+    AT_F_OS_BRANCH: str = "Branch"
+    AT_F_OS_ADDRESS: str = "Address"
+    AT_F_OS_DETAILS: str = "Details"
 
     # ── Google Docs Tabs fields ───────────────────────────────────────
-    AT_F_GDT_UI_PAGE: str
+    AT_F_GDT_UI_PAGE: str = "UI Page"
 
     # ── Quick Links fields ────────────────────────────────────────────
-    AT_F_QL_ANCHOR_TEXT: str
-    AT_F_QL_URL: str
-    AT_F_QL_EMAIL: str
-    AT_F_QL_ACTION: str
-    AT_F_QL_QUICK_ACTIONS_LINK: str
+    AT_F_QL_ANCHOR_TEXT: str = "Anchor Text"
+    AT_F_QL_URL: str = "URL"
+    AT_F_QL_EMAIL: str = "Email"
+    AT_F_QL_ACTION: str = "Action"
+    AT_F_QL_QUICK_ACTIONS_LINK: str = "Quick Actions"
 
     # ── Quick Actions fields ──────────────────────────────────────────
-    AT_F_QA_ACTION: str
+    AT_F_QA_ACTION: str = "Action"
 
     # ── Partnerships Links fields ─────────────────────────────────────
-    AT_F_PL_TEXT: str
-    AT_F_PL_LINK: str
-    AT_F_PL_CATEGORY: str
-    AT_F_PL_TYPE: str
+    AT_F_PL_TEXT: str = "Text"
+    AT_F_PL_LINK: str = "Link"
+    AT_F_PL_CATEGORY: str = "Category"
+    AT_F_PL_TYPE: str = "Type"
 
     # ── Policy Links fields ───────────────────────────────────────────
-    AT_F_POL_TEXT: str | None = None
-    AT_F_POL_URL: str | None = None
+    AT_F_POL_TEXT: str = "Text"
+    AT_F_POL_URL: str = "URL"
 
     # ── Events Quick Links fields ───────────────────────────────────
-    AT_F_EQL_TITLE: str | None = None
-    AT_F_EQL_ANCHOR_TEXT: str | None = None
-    AT_F_EQL_TYPE: str | None = None
-    AT_F_EQL_URL: str | None = None
-    AT_F_EQL_EMAIL: str | None = None
+    AT_F_EQL_TITLE: str = "Title"
+    AT_F_EQL_ANCHOR_TEXT: str = "Anchor Text"
+    AT_F_EQL_TYPE: str = "Type"
+    AT_F_EQL_URL: str = "URL"
+    AT_F_EQL_EMAIL: str = "Email"
 
     # ── Finance Quick Links fields ──────────────────────────────────
-    AT_F_FQL_ANCHOR_TEXT: str | None = None
-    AT_F_FQL_URL: str | None = None
-    AT_F_FQL_ENTITY: str | None = None
-    AT_F_FQL_TABS: str | None = None
+    AT_F_FQL_ANCHOR_TEXT: str = "Anchor Text"
+    AT_F_FQL_URL: str = "URL"
+    AT_F_FQL_ENTITY: str = "Entity"
+    AT_F_FQL_TABS: str = "Tabs"
 
     # ── Comms Quick Links fields ────────────────────────────────────
     AT_F_CQL_ANCHOR_TEXT: str = "Anchor Text"
@@ -380,25 +567,27 @@ class Settings(BaseSettings):
     AT_F_HRQL_EMAIL: str = "Email"
 
     # ── RenPhil Due Diligence Links fields ────────────────────────
-    AT_F_DDL_ANCHOR_TEXT: str | None = None
-    AT_F_DDL_URL: str | None = None
-    AT_F_DDL_ENTITY: str | None = None
-    AT_F_DDL_TABS: str | None = None
+    AT_F_DDL_ANCHOR_TEXT: str = "Anchor Text"
+    AT_F_DDL_URL: str = "URL"
+    AT_F_DDL_ENTITY: str = "Entity"
+    AT_F_DDL_TABS: str = "Tabs"
 
     # ── Board Member List fields ─────────────────────────────────────
-    AT_F_BM_TITLE: str | None = None
-    AT_F_BM_FULL_NAME: str | None = None
-    AT_F_BM_ROLE: str | None = None
-    AT_F_BM_ORGANIZATION: str | None = None
-    AT_F_BM_CONTACT: str | None = None
-    AT_F_BM_ENTITY: str | None = None
-    AT_F_BM_TABS: str | None = None
+    AT_F_BM_TITLE: str = "Title"
+    AT_F_BM_FULL_NAME: str = "Full Name"
+    AT_F_BM_ROLE: str = "Role"
+    AT_F_BM_ORGANIZATION: str = "Organization"
+    AT_F_BM_CONTACT: str = "Contact"
+    AT_F_BM_ENTITY: str = "Entity"
+    AT_F_BM_TABS: str = "Tabs"
     # ── Organization Info fields ────────────────────────────────
-    AT_F_OI_TITLE: str | None = None
-    AT_F_OI_CONTENT: str | None = None
-    AT_F_OI_ENTITY: str | None = None
-    AT_F_OI_TABS: str | None = None    # ── Onboarding Checklist fields ──────────────────────────────────
-    AT_F_OC_MASTER_LIST_FUNDS_SUBPROGRAMS: str
+    AT_F_OI_TITLE: str = "Title"
+    AT_F_OI_CONTENT: str = "Content"
+    AT_F_OI_ENTITY: str = "Entity"
+    AT_F_OI_TABS: str = "Tabs"
+
+    # ── Onboarding Checklist fields ──────────────────────────────────
+    AT_F_OC_MASTER_LIST_FUNDS_SUBPROGRAMS: str = "Master List of Funds & Sub-Programs"
     # ══════════════════════════════════════════════════════════════════
     # Slack webhook
     # ══════════════════════════════════════════════════════════════════
@@ -704,6 +893,10 @@ class Settings(BaseSettings):
     AGENT_API_URL: str | None = None
     AGENT_SYNC_TOKEN: str | None = None
     AGENT_MODELS_TIMEOUT_SECONDS: float = Field(default=45.0, ge=1.0, le=120.0)
+    # Send flow blueprint / Task Flow changes to the Agent as they commit
+    # (app/services/task_flow_knowledge_sync.py). Off: only the Agent's
+    # periodic reconciliation updates them.
+    TASK_FLOW_KNOWLEDGE_SYNC_ENABLED: bool = True
 
     # ══════════════════════════════════════════════════════════════════
     # Tab / SBN-node locking (plan_access_control_algorithm_2026-08-27.md §6.6)
@@ -784,7 +977,64 @@ class Settings(BaseSettings):
         value = self.HUB_ENVIRONMENT.strip().lower()
         return value if value in {"local", "sandbox", "production"} else "unconfigured"
 
+    @property
+    def is_local_or_debug(self) -> bool:
+        """Local development: ``DEBUG=true`` or ``HUB_ENVIRONMENT=local``."""
+        return bool(self.DEBUG) or self.hub_environment == "local"
+
+    # ══════════════════════════════════════════════════════════════════
+    # Reverse proxies
+    # ══════════════════════════════════════════════════════════════════
+    # Comma-separated CIDRs (or bare addresses) of the reverse proxies in
+    # front of the API. When set, `X-Forwarded-For` is honoured only when
+    # the direct peer is inside one of them, walking the header right to
+    # left past trusted hops. Empty (the default) keeps the historical
+    # behaviour: the right-most `X-Forwarded-For` entry from ANY peer, which
+    # a client that can reach the API directly can spoof; a startup warning
+    # is logged outside local/debug. An invalid entry fails validation.
+    # With MCP OAuth enabled the list must also be precise (same rule as the
+    # MCP server's RENPHIL_MCP_TRUSTED_PROXY_CIDRS): strict CIDRs (host bits
+    # set is an error) no broader than /16 IPv4 or /48 IPv6, loopback
+    # exempt; otherwise MCP OAuth fails closed with a start-up ERROR (the
+    # rest of Hub is unaffected). A trusted proxy must send ONE combined
+    # X-Forwarded-For line: more than one line means "address unknown".
+    TRUSTED_PROXY_CIDRS: str = ""
+
+    @field_validator("TRUSTED_PROXY_CIDRS")
+    @classmethod
+    def _validate_trusted_proxy_cidrs(cls, value: str) -> str:
+        _parse_cidrs(value)
+        return value
+
+    @property
+    def trusted_proxy_networks(self) -> tuple[IPNetwork, ...]:
+        return _parse_cidrs(self.TRUSTED_PROXY_CIDRS)
+
+
+_SETTINGS_CACHE: tuple[int, Settings] | None = None
+_SETTINGS_LOCK = threading.Lock()
+
 
 def get_settings() -> Settings:
-    """Return a cached singleton of the application settings."""
-    return Settings()  # type: ignore[call-arg]
+    """Return the application settings, cached for the current environment.
+
+    Building ``Settings`` parses the environment and ``.env`` and runs every
+    validator (~40 ms), and OAuth requests call this several times each: the
+    2026-12-01 load test capped the OAuth endpoints at 1-11 requests/s and a
+    burst of 2,000 JWKS requests left the Hub unresponsive. The instance is
+    reused while ``os.environ`` is unchanged and rebuilt when it changes, so
+    code and tests that set environment variables still see them. ``.env``
+    edits need a restart, as before for any running process.
+    """
+    global _SETTINGS_CACHE
+    key = hash(frozenset(os.environ.items()))
+    cached = _SETTINGS_CACHE
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    with _SETTINGS_LOCK:
+        cached = _SETTINGS_CACHE
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        settings = Settings()  # type: ignore[call-arg]
+        _SETTINGS_CACHE = (key, settings)
+        return settings

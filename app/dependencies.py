@@ -248,7 +248,7 @@ def _ensure_hub_user(
     return user
 
 
-async def get_current_hub_user(
+def get_current_hub_user(
     user: UserInfo = Depends(get_current_user),
     db: Session = Depends(get_db_v2),
 ) -> CurrentHubUser:
@@ -256,6 +256,11 @@ async def get_current_hub_user(
 
     Normalizes emails with `.strip().lower()`, the same rule every other
     email comparison in this codebase applies.
+
+    A plain ``def`` on purpose, like every dependency below that queries the
+    database: FastAPI runs it in the threadpool, whereas an ``async def``
+    one would run its blocking SQLAlchemy calls on the event loop and stall
+    every concurrent request.
     """
     return get_current_hub_user_sync(user, db)
 
@@ -454,7 +459,7 @@ def is_hub_admin(
 #     writes are the half `is_hub_admin` above now genuinely resolves.
 
 
-async def require_hub_admin(
+def require_hub_admin(
     current: CurrentHubUser = Depends(get_current_hub_user),
     db: Session = Depends(get_db_v2),
 ) -> UserInfo:
@@ -494,7 +499,7 @@ async def require_hub_admin(
 # endpoints) ─────────────────────────────────────────────────────────────
 
 
-async def get_viewer_access(
+def get_viewer_access(
     current: CurrentHubUser = Depends(get_current_hub_user),
     db: Session = Depends(get_db_v2),
 ) -> ViewerAccess:
@@ -556,23 +561,26 @@ def _verify_view_as(
     anonymous: bool = False,
 ) -> view_as_service.ViewAsSelection:
     """Verify already-normalized View As pairs, with the logging and the
-    400/403 body every View As endpoint shares."""
-    logger.info(
-        "View As requested by %s: view_as=%r view_as_from=%r anonymous=%s",
-        current.email,
-        values,
-        view_as_from,
-        anonymous,
-    )
+    400/403 body every View As endpoint shares.
+
+    Logs carry Hub user ids, never email addresses: ``view_as_from`` is
+    logged as the id it resolves to (``None`` when unknown)."""
     caller_id = view_as_service.resolve_user_id(db, current.email)
     if caller_id is None:
         caller_id = current.hub_user_id
+    from_user_id = view_as_service.resolve_user_id(db, view_as_from) if view_as_from else None
+    logger.info(
+        "View As requested by user %s: view_as=%r view_as_from=%s anonymous=%s",
+        caller_id,
+        values,
+        f"user {from_user_id}" if view_as_from else None,
+        anonymous,
+    )
     try:
         selection = view_as_service.resolve_view_as_selection(db, caller_id, values, view_as_from=view_as_from)
     except view_as_service.ViewAsPairsError as e:
         logger.warning(
-            "View As verification failed for %s (user %s): %s — %s",
-            current.email,
+            "View As verification failed for user %s: %s — %s",
             caller_id,
             e.code,
             "; ".join(f"{f['source']} {f['pair']!r}: {f['code']}" for f in e.failures) or e.message,
@@ -582,10 +590,9 @@ def _verify_view_as(
         )
 
     logger.info(
-        "View As verified for %s (user %s): view_as_from=%r; adopting %s",
-        current.email,
+        "View As verified for user %s: view_as_from=%s; adopting %s",
         caller_id,
-        view_as_from,
+        f"user {from_user_id}" if view_as_from else None,
         ", ".join(
             f"role {t.role_key!r} ({t.role_name!r}, id {t.role_id}) in scope "
             f"{t.scope_key!r} ({t.scope_name!r}, id {t.scope_id})"
@@ -611,7 +618,7 @@ async def get_view_as_anonymous(
     return anonymous
 
 
-async def get_view_as_selection(
+def get_view_as_selection(
     view_as: list[str] | None = Query(
         default=None,
         description=(
@@ -653,15 +660,17 @@ def get_view_as_selection_sync(
     from_email = view_as_service.normalize_email(view_as_from)
     if not values:
         if from_email is not None:
-            logger.info("view_as_from=%r sent by %s without view_as pairs; ignored", from_email, current.email)
+            logger.info("view_as_from sent by user %s without view_as pairs; ignored", current.hub_user_id)
         if anonymous:
-            logger.info("Anonymous view requested by %s (own assignments, no direct shares)", current.email)
+            logger.info(
+                "Anonymous view requested by user %s (own assignments, no direct shares)", current.hub_user_id
+            )
         return None
 
     return _verify_view_as(db, current, values, from_email, anonymous=anonymous)
 
 
-async def get_view_as_access(
+def get_view_as_access(
     selection: view_as_service.ViewAsSelection | None = Depends(get_view_as_selection),
     anonymous: bool = Depends(get_view_as_anonymous),
     current: CurrentHubUser = Depends(get_current_hub_user),
@@ -688,7 +697,7 @@ def get_view_as_access_sync(
     body, `get_viewer_access_sync`, directly."""
     if selection is None:
         if not anonymous:
-            return ViewAsAccess(access=get_viewer_access_sync(current, db), view_as=False)
+            return ViewAsAccess(access=get_viewer_access(current=current, db=db), view_as=False)
         closures = RbacClosures(db)
         if is_hub_admin(db, current, closures=closures):
             access = resolve_viewer_access(db, current.hub_user_id, is_admin=True, closures=closures)
@@ -752,7 +761,7 @@ def resolve_view_as_access_sync(
 # ── Lock propagation (plan_lock_propagation_2026-09-08.md §4.3) ──────────
 
 
-async def get_lock_view(
+def get_lock_view(
     current: CurrentHubUser = Depends(get_current_hub_user),
     db: Session = Depends(get_db_v2),
 ) -> edit_lock_service.LockView:

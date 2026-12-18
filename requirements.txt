@@ -21,6 +21,9 @@ PyJWT>=2.8.0,<3.0.0
 # Was already installed via google-auth.
 cryptography>=42.0.0,<50.0.0
 
+# ── Database migrations ───────────────────────────
+alembic>=1.13,<2.0
+
 # ── Airtable ───────────────────────────────────────
 pyairtable>=2.3.0,<4.0.0
 # ── Google Generative AI (Gemini) ──────────────────
