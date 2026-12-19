@@ -43,7 +43,11 @@ from app.services.access_visibility_service import (
     resolve_gridstack_parent_node,
 )
 from app.services.tab_service import DEFAULT_ACCESS_CONTROL
-from app.services.content_link_registry import mark_component_links_deleted, sync_component_links
+from app.services.content_link_registry import (
+    mark_component_links_deleted,
+    mark_components_acl_refresh,
+    sync_component_links,
+)
 from app.services.task_flow_service import assert_no_linked_flows
 from app.services.task_manager_service import assert_no_linked_tasks
 from app.helpers import airtable_field_ids as field_ids
@@ -4009,8 +4013,194 @@ def reorder_tabs_by_document_id_v2(
         raise
 
 
+def _keep_content_destination(
+    db: Session, gridstack: GridstackV2
+) -> tuple[GridstackV2, TabV2 | None]:
+    """Eligibility for a keep-content delete, decided on the server only.
+
+    Returns the gridstack the content moves to, plus the variant's own TabV2
+    row when `gridstack` is a variant (None for a sub-grid). Raises
+    ValueError (a 400 through `value_error_to_http_exception`; the messages
+    avoid its "not found" / "already exists" words on purpose) when `gridstack`
+    is not the last tab on its axis, or is a root tab."""
+    if gridstack.parent_id is not None:
+        sibling = (
+            db.query(GridstackV2.id)
+            .filter(GridstackV2.parent_id == gridstack.parent_id, GridstackV2.id != gridstack.id)
+            .first()
+        )
+        if sibling is not None:
+            raise ValueError("Content can only be kept when deleting the last sub-tab")
+        if _has_children(db, gridstack.id):
+            raise ValueError("Content can only be kept for a sub-tab that has no sub-tabs of its own")
+        parent = db.query(GridstackV2).filter(GridstackV2.id == gridstack.parent_id).first()
+        if parent is None:
+            raise ValueError("The parent tab of this sub-tab is missing")
+        # A root canvas is not rendered once the root has variants (a variant
+        # is shown in its place), so content moved there would be stranded.
+        if _is_root(parent):
+            parent_tab = _get_root_tab(db, parent)
+            if parent_tab is not None and _has_variants(db, parent_tab.id):
+                raise ValueError("Content cannot be kept here because the parent tab has tab variants")
+        return parent, None
+
+    variant_tab = _get_root_tab(db, gridstack)
+    if variant_tab is None or variant_tab.parent_tab_id is None:
+        raise ValueError("Content can only be kept when deleting a sub-tab or a tab variant")
+    other_variant = (
+        db.query(TabV2.id)
+        .filter(TabV2.parent_tab_id == variant_tab.parent_tab_id, TabV2.id != variant_tab.id)
+        .first()
+    )
+    if other_variant is not None:
+        raise ValueError("Content can only be kept when deleting the last tab variant")
+    # Owner decision (plan_last_tab_keep_content_2026-12-18.md, 1): a variant
+    # with sub-grids gets no keep option, so nothing structural ever moves.
+    if _has_children(db, gridstack.id):
+        raise ValueError("Content can only be kept for a tab variant that has no sub-tabs")
+    root_gridstack = (
+        db.query(GridstackV2)
+        .filter(
+            GridstackV2.parent_tab_id == variant_tab.parent_tab_id,
+            GridstackV2.parent_id.is_(None),
+        )
+        .first()
+    )
+    if root_gridstack is None:
+        raise ValueError("The parent tab of this tab variant is missing")
+    return root_gridstack, variant_tab
+
+
+def _delete_tab_keeping_content(
+    db: Session, gridstack: GridstackV2, *, access: ViewerAccess | None
+) -> dict[str, Any]:
+    """The keep-content half of `delete_tab_subtree_by_document_id_v2`: the
+    inverse of `_migrate_root_content_to_variant` for top-level widgets only.
+    Moves every widget on `gridstack` to its parent canvas, then deletes only
+    the emptied tab (representation row, gridstack row, and a variant's
+    TabV2 row). Runs inside the caller's try/rollback; commits once, here."""
+    destination, variant_tab = _keep_content_destination(db, gridstack)
+
+    top_level_filter = (
+        ComponentV2.super_blocknote_id.is_(None),
+        ComponentV2.type.notin_(GRIDSTACK_REPRESENTATION_TYPES),
+    )
+    # Normally the parent is empty (its content went into the first sub-tab
+    # or variant when that was created). If it is not, the moved widgets go
+    # below what is there, so nothing overlaps.
+    y_offset = 0.0
+    for existing in (
+        db.query(ComponentV2)
+        .filter(ComponentV2.gridstack_id == destination.id, *top_level_filter)
+        .all()
+    ):
+        y_offset = max(y_offset, float(existing.y or 0) + float(existing.height or 0))
+
+    moved_ids: list[int] = []
+    for component in (
+        db.query(ComponentV2)
+        .filter(ComponentV2.gridstack_id == gridstack.id, *top_level_filter)
+        .order_by(ComponentV2.id.asc())
+        .all()
+    ):
+        component.gridstack_id = destination.id
+        if y_offset and component.y is not None:
+            component.y = component.y + y_offset
+        moved_ids.append(component.id)
+        moved_ids.extend(_cascade_gridstack_id_to_sbn_descendants(db, component.id, destination.id))
+    db.flush()
+
+    # Only the tab's own representation row(s) may be left. Anything else
+    # still on this gridstack (or pointing at it as its representation) means
+    # the data is not in the shape this move expects: refuse, never delete it.
+    leftovers = (
+        db.query(ComponentV2)
+        .filter(ComponentV2.gridstack_id == gridstack.id)
+        .order_by(ComponentV2.id.desc())
+        .all()
+    )
+    foreign_representation = (
+        db.query(ComponentV2.id)
+        .filter(ComponentV2.current_grid_id == gridstack.id, ComponentV2.gridstack_id != gridstack.id)
+        .first()
+    )
+    if foreign_representation is not None or any(
+        c.type not in GRIDSTACK_REPRESENTATION_TYPES for c in leftovers
+    ):
+        raise ValueError("This tab's content could not be moved safely, so nothing was deleted")
+
+    # The tasks/flows guards stop widgets being destroyed; in keep mode only
+    # the representation rows are destroyed, so only they are checked.
+    deleted_component_ids = [c.id for c in leftovers]
+    assert_no_linked_tasks(db, deleted_component_ids)
+    assert_no_linked_flows(db, deleted_component_ids)
+
+    deleted_tabs = [{"id": gridstack.id, "documentId": gridstack.document_id, "title": gridstack.name}]
+    for component in leftovers:
+        mark_component_links_deleted(db, component.id)
+        if component.page_content_id is not None:
+            page_content = (
+                db.query(PageContentV2)
+                .filter(PageContentV2.id == component.page_content_id)
+                .first()
+            )
+            if page_content is not None:
+                db.delete(page_content)
+        db.delete(component)
+        db.flush()
+
+    db.delete(gridstack)
+    db.flush()
+    if variant_tab is not None:
+        db.delete(variant_tab)
+        db.flush()
+
+    # Same touch a content save makes (update_tab_content_v2): only a root
+    # canvas has a TabV2 row with an updated_at.
+    if _is_root(destination):
+        destination_tab = _get_root_tab(db, destination)
+        if destination_tab is not None:
+            destination_tab.updated_at = _utc_now()
+
+    # The moved widgets now follow the parent's access, not the deleted tab's
+    # grants: queue their linked external resources for an ACL refresh, the
+    # same as a grant change does.
+    mark_components_acl_refresh(db, moved_ids)
+
+    db.commit()
+
+    # Built exactly like GET /v2/tabs/{id}/content, with the caller's access
+    # recomputed: the request's snapshot predates the move, so it would still
+    # place the moved widgets under the deleted tab.
+    parent_content = get_tab_content_v2(
+        db, destination.document_id, access=refreshed_viewer_access(db, access)
+    )
+    if parent_content is not None:
+        # The GET route's response model (PageContentWorkspaceResponse) adds
+        # this empty default; match its wire shape exactly. The real receipts
+        # for this delete are the top-level `search_updates` below.
+        parent_content["search_updates"] = []
+
+    return {
+        "message": "Tab deleted and its content moved to the parent tab",
+        "deleted_count": len(deleted_tabs),
+        "deleted_tabs": deleted_tabs,
+        "search_updates": [
+            *({"component_id": cid, "action": "delete"} for cid in deleted_component_ids),
+            *({"component_id": cid, "action": "upsert"} for cid in moved_ids),
+        ],
+        "moved_to": destination.document_id,
+        "parent_content": parent_content,
+    }
+
+
 def delete_tab_subtree_by_document_id_v2(
-    db: Session, document_id: str, *, access: ViewerAccess | None = None, session: Any = None
+    db: Session,
+    document_id: str,
+    *,
+    access: ViewerAccess | None = None,
+    session: Any = None,
+    keep_content: bool = False,
 ) -> dict[str, Any] | None:
     try:
         gridstack = get_gridstack_by_document_id(db, document_id)
@@ -4045,6 +4235,11 @@ def delete_tab_subtree_by_document_id_v2(
             edit_lock_service.refuse_if_subtree_held(
                 db, edit_lock_service.resolve_lock_node(gridstack), session.holder
             )
+
+        # plan_last_tab_keep_content_2026-12-18.md: only after every gate
+        # above, so a caller without edit learns nothing about the structure.
+        if keep_content:
+            return _delete_tab_keeping_content(db, gridstack, access=access)
 
         # Checked up front over the whole subtree, variants included: the
         # variant deletions below commit on their own.
