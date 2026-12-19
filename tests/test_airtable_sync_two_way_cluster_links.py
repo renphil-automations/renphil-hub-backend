@@ -544,7 +544,8 @@ class ClickTests(LinkFixture):
         self.db.expire_all()
         self.assertEqual(self.db.get(AirtableSyncItemV2, item.id).status, "open")
         self.assertIsNone(self.rec("program", P_OCEAN).hub_sent)
-        self.assertEqual(self.db.query(AirtableSyncLogV2).filter_by(resolution_item_id=item.id).count(), 0)
+        logs = self.db.query(AirtableSyncLogV2).filter_by(resolution_item_id=item.id).all()
+        self.assertEqual([row.action for row in logs], ["airtable_write_unconfirmed"])  # only who sent it
 
     def test_the_last_cluster_is_sent_as_an_empty_list(self) -> None:
         # (Rewritten for C-2: was "... writes the clear word and the stale

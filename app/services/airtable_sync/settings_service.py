@@ -47,6 +47,10 @@ class AirtableSyncError(Exception):
         # Airtable (2W-8: the row a move created before its delete failed).
         # The router calls it after its rollback and commits.
         self.after_rollback: Callable[[Session], None] | None = None
+        # Set by the middleware writer on a change or delete that failed but
+        # may be in Airtable all the same: {target, row_id, cause, status?}.
+        # For the answer history; never part of the answer to the browser.
+        self.may_be_applied: dict | None = None
 
 
 def _utc_now() -> datetime:

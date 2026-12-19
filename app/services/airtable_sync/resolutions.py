@@ -36,6 +36,7 @@ in one request (`bulk_resolve`), or in the background with tracked progress
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -1037,6 +1038,33 @@ class PostCommit:
             release_unauthorized_locks(db)
 
 
+logger = logging.getLogger(__name__)
+
+
+def keep_after_rollback(db: Session, exc: AirtableSyncError) -> None:
+    """After the rollback of a refused answer: what it still keeps
+    (`exc.after_rollback`: a fact about Airtable, such as a row that was
+    written or may have been), in its own commit. For every caller that
+    rolls an answer back: the route, the bulk loop and the background job.
+    Never raises: the admin must still get the refusal itself, which says
+    what happened in Airtable. The log names the error's type only (its text
+    could hold a connection string)."""
+    if exc.after_rollback is None:
+        return
+    try:
+        exc.after_rollback(db)
+        db.commit()
+    except Exception as failure:  # noqa: BLE001
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        logger.error(
+            "Airtable sync: what the refused answer (%s) left in Airtable could not be saved (%s)",
+            exc.code, type(failure).__name__,
+        )
+
+
 def resolve_item(
     db: Session,
     item_id: int,
@@ -1076,6 +1104,9 @@ def resolve_item(
         item.resolution_data = res.data or None
         res.write("item_resolved", hub_id=item.hub_id, field=item.kind, new_value={"choice": choice, "data": res.data or None, **outcome})
         db.flush()
+    except AirtableSyncError as exc:
+        two_way_service.keep_unconfirmed(exc, res.write, hub_id=item.hub_id)
+        raise
     except RbacGraphError as exc:
         raise AirtableSyncError(exc.code, exc.message, **exc.details) from exc
     except IntegrityError as exc:
@@ -1158,6 +1189,7 @@ def bulk_resolve(
                 raise AirtableSyncError("item_not_found", "No such item.", item_id=item_id)
         except AirtableSyncError as exc:
             db.rollback()
+            keep_after_rollback(db, exc)
             failed = {"item_id": item_id, "code": exc.code, "message": exc.message, **exc.details}
             not_attempted = ids[n + 1 :]
             break

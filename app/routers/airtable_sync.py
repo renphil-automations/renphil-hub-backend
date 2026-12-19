@@ -18,6 +18,7 @@ Hub Admins only, for every endpoint.
   GET  /v2/airtable-sync/runs/{id}/log   a run's log, paginated
   GET  /v2/airtable-sync/status     schedule, current/last run, open items
   GET  /v2/airtable-sync/items      conflicts / warnings, paginated
+  GET  /v2/airtable-sync/answers    what admins answered, newest first
   POST /v2/airtable-sync/items/{id}/resolve   answer one (409 during a run)
   POST /v2/airtable-sync/items/bulk-resolve   one choice for several items,
                                      in this request
@@ -45,6 +46,7 @@ from app.schemas.airtable_sync import (
     BulkResolveAPIResponse,
     BulkResolveRequest,
     StartBulkJobRequest,
+    SyncAnswersAPIResponse,
     DesignationMappingsAPIResponse,
     ItemStatusFilter,
     LogEntity,
@@ -477,6 +479,30 @@ def list_items(
     }
 
 
+@router.get(
+    "/answers",
+    response_model=SyncAnswersAPIResponse,
+    summary="The answers admins gave, newest first, paginated",
+    responses=FORBIDDEN_RESPONSE,
+)
+def list_answers(
+    user: str | None = Query(None, max_length=320),
+    choice: str | None = Query(None, max_length=48),
+    sent_only: bool = False,
+    q: str | None = Query(None, max_length=200),
+    cursor: int | None = Query(None, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db_v2),
+):
+    """`user`: the admin who answered. `sent_only`: only what changed, or
+    may have changed, Airtable."""
+    return {
+        "data": runs_service.list_answers(
+            db, user=user, choice=choice, sent_only=sent_only, q=q, cursor=cursor, limit=limit
+        )
+    }
+
+
 @router.post(
     "/items/{item_id}/resolve",
     response_model=ResolveItemAPIResponse,
@@ -500,9 +526,7 @@ def resolve_item(
         data = resolutions.resolve_item(db, item_id, choice=request.choice, data=request.data, current=current, post_commit=post)
     except AirtableSyncError as e:
         db.rollback()
-        if e.after_rollback is not None:  # a fact about Airtable, kept though the answer isn't
-            e.after_rollback(db)
-            db.commit()
+        resolutions.keep_after_rollback(db, e)  # a fact about Airtable, kept though the answer isn't
         raise _conflict(e)
     if data is None:
         db.rollback()

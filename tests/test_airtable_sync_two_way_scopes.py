@@ -158,13 +158,15 @@ class ScopeFixture(phase6.SyncFixture):
             .order_by(AirtableSyncLogV2.id)
         ]
 
-    def assert_nothing_committed(self, item_id: int, *rids: tuple[str, str]) -> None:
+    def assert_nothing_committed(self, item_id: int, *rids: tuple[str, str], kept: tuple | list = ()) -> None:
         self.db.expire_all()
         item = self.db.get(AirtableSyncItemV2, item_id)
         self.assertEqual((item.status, item.resolution), ("open", None))
         for entity, rid in rids:
             self.assertIsNone(self.rec(entity, rid).hub_sent, rid)
-        self.assertEqual(self.db.query(AirtableSyncLogV2).filter_by(resolution_item_id=item_id).count(), 0)
+        # Nothing of the answer; `kept`: the log rows that stay (answer history §5).
+        logs = self.db.query(AirtableSyncLogV2).filter_by(resolution_item_id=item_id).all()
+        self.assertEqual([row.action for row in logs], list(kept))
 
     def updates(self) -> list[tuple]:
         """Every PATCH that reached the middleware (a failed one included)."""
@@ -392,7 +394,7 @@ class ClickTests(ScopeFixture):
         detail = self.refused(item.id, "write_unconfirmed")
         self.assertEqual(detail["cause"], "timeout")
         self.assertEqual(len(self.updates()), 1)  # sent once, never repeated
-        self.assert_nothing_committed(item.id, ("cluster", C_SPACE))
+        self.assert_nothing_committed(item.id, ("cluster", C_SPACE), kept=["airtable_write_unconfirmed"])
         self.assertEqual(self.db.query(AirtableSyncRecordV2).filter(AirtableSyncRecordV2.entity.like("%_hub")).count(), 0)
 
     def test_a_name_another_airtable_row_has_is_refused(self) -> None:
@@ -572,7 +574,9 @@ class AliasTests(ScopeFixture):
         )
         self.assertEqual(self.air(T_CLUSTERS, C_AI)["Name"], "AI4Science")  # Airtable has the first write
         self.assertEqual(self.air(T_PROGRAMS, P_ALIAS)["Name"], "AI for Science")
-        self.assert_nothing_committed(item.id, ("cluster", C_AI), ("program", P_ALIAS))
+        # Nothing of the answer; only who renamed the cluster's row is kept (answer history §5).
+        self.assertEqual(self.click_logs(item.id), [("airtable_write_partial", "cluster", C_AI)])
+        self.assert_nothing_committed(item.id, ("cluster", C_AI), ("program", P_ALIAS), kept=["airtable_write_partial"])
         self.sink.calls.clear()
         out = self.answer_ok(item.id)
         self.assertEqual(self.updates(), [("PATCH", "programs", P_ALIAS, {"name": "AI4Science"})])

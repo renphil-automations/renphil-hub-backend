@@ -1412,7 +1412,9 @@ class MoveByCreateTests(MoveFixture):
         self.assertEqual(self.rec(1).managed_assignment_id, aid)
         self.assertIsNone(self.hub_rec(aid))  # the middleware answered the create: no marker
         self.assertIsNone(self.pair_rec(1, P3))
-        self.assertEqual(self.db.query(AirtableSyncLogV2).filter_by(resolution_item_id=item.id).count(), 0)
+        # Nothing of the answer; only who made the new row is kept (answer history §5).
+        logs = self.db.query(AirtableSyncLogV2).filter_by(resolution_item_id=item.id).all()
+        self.assertEqual([row.action for row in logs], ["airtable_write_partial"])
         self.assertEqual((len(self.air_rows(1, P1)), len(self.air_rows(1, P3))), (1, 1))  # both rows are in Airtable
 
     def assert_retry(self, item: AirtableSyncItemV2, aid: int) -> None:

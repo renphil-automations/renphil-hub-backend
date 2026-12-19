@@ -21,6 +21,7 @@ from unittest import mock
 from urllib.parse import parse_qsl, urlparse
 
 import requests
+from urllib3.exceptions import MaxRetryError, NewConnectionError
 from requests.structures import CaseInsensitiveDict
 
 # First: sets the placeholder DB environment before the app is imported.
@@ -1631,6 +1632,65 @@ class UnconfirmedTests(CallCase):
         self.assertEqual(error.message, "The middleware answered that the row in the Airtable Program Roles table was not deleted.")
         self.assertTrue(ms.is_general_middleware_failure(error))
         self.assertEqual(self.writes(), ["DELETE"])
+
+    def may_be_applied(self, code: str, *script, write: str = "PATCH", profile: str = "click") -> dict | None:
+        """`may_be_applied` of the error a change or delete ends with, which
+        must never show in the answer itself."""
+        sink = (self.cluster_sink if write == "PATCH" else self.role_sink)(write, *script, profile=profile)
+        error = self.fails(code, (self.patch if write == "PATCH" else self.delete)(sink))
+        self.assertEqual(set(error.details) - {"target", "status"}, set())
+        return error.may_be_applied
+
+    def test_a_server_error_or_lost_connection_keeps_its_error_and_is_marked(self) -> None:
+        reset = requests.exceptions.ConnectionError("reset")
+        for profile in ("run", "click"):
+            for write, target, row in (("PATCH", "clusters", CL1), ("DELETE", "program_roles", RO1)):
+                for status in (500, 502, 503, 504, 520):
+                    self.assertEqual(
+                        self.may_be_applied("middleware_failed", Reply(status, {}), write=write, profile=profile),
+                        {"target": target, "row_id": row, "cause": "status", "status": status},
+                    )
+                self.assertEqual(
+                    self.may_be_applied("airtable_unreachable", reset, write=write, profile=profile),
+                    {"target": target, "row_id": row, "cause": "connection"},
+                )
+
+    def test_a_lost_attempt_counts_when_the_retry_tells_nothing(self) -> None:
+        lost = {"target": "clusters", "row_id": CL1, "cause": "status", "status": 502}
+        never_left = requests.exceptions.ConnectTimeout("no route")
+        self.assertEqual(self.may_be_applied("airtable_unreachable", Reply(502, {}), never_left), lost)
+        self.assertEqual(self.may_be_applied("airtable_busy", Reply(502, {}), Reply(429, {})), lost)
+
+    def test_a_refusal_or_a_request_that_never_left_is_not_marked(self) -> None:
+        never_left = requests.exceptions.ConnectTimeout("no route")
+        for code, *script in (
+            ("airtable_unreachable", never_left),
+            ("airtable_busy", Reply(429, {})),
+            ("invalid_value", Reply(422, {})),
+            ("middleware_key_refused", Reply(401, {})),
+            ("operation_not_allowed", Reply(405, {})),
+            ("middleware_failed", Reply(400, {})),
+            ("invalid_value", Reply(502, {}), Reply(422, {})),  # the retry got a clear no
+        ):
+            self.assertIsNone(self.may_be_applied(code, *script), (code, script))
+        error = self.fails("middleware_failed", self.get(self.sink({"GET /clusters": [Reply(502, {})]})))
+        self.assertIsNone(error.may_be_applied)  # a read changes nothing
+
+    def test_a_connection_that_never_opened_is_not_marked(self) -> None:
+        # Refused, or the name did not resolve: nothing was sent (as requests
+        # raises it, around urllib3's MaxRetryError).
+        refused = requests.exceptions.ConnectionError(
+            MaxRetryError(None, "/clusters", NewConnectionError(None, "connection refused"))
+        )
+        for profile in ("run", "click"):
+            for write in ("PATCH", "DELETE"):
+                self.assertIsNone(self.may_be_applied("airtable_unreachable", refused, write=write, profile=profile))
+        # An earlier attempt that may have arrived still counts.
+        lost = {"target": "clusters", "row_id": CL1, "cause": "status", "status": 502}
+        self.assertEqual(self.may_be_applied("airtable_unreachable", Reply(502, {}), refused), lost)
+        # A DELETE's 404 after it is the record gone, not "deleted by that attempt".
+        sink = self.role_sink("DELETE", refused, Reply(404, {"detail": "Not Found"}))
+        self.fails("airtable_record_not_found", self.delete(sink))
 
     def test_a_patch_answer_only_needs_to_name_the_record(self) -> None:
         sink = self.cluster_sink("PATCH", Reply(200, {"records": [{"id": CL2}, {"id": CL1}]}))

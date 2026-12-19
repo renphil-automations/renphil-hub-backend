@@ -275,12 +275,14 @@ class AssignmentFixture(phase6.SyncFixture):
         self.assertEqual(res.status_code, 200, res.text)
         return next(i["choices"] for i in res.json()["data"]["items"] if i["id"] == item_id)
 
-    def assert_nothing_committed(self, item_id: int, n: int = 1) -> None:
+    def assert_nothing_committed(self, item_id: int, n: int = 1, kept: tuple | list = ()) -> None:
         self.db.expire_all()
         item = self.db.get(AirtableSyncItemV2, item_id)
         self.assertEqual((item.status, item.resolution), ("open", None))
         self.assertIsNone(self.rec(n).hub_sent)
-        self.assertEqual(self.db.query(AirtableSyncLogV2).filter_by(resolution_item_id=item_id).count(), 0)
+        # Nothing of the answer; `kept`: the log rows that stay (answer history §5).
+        logs = self.db.query(AirtableSyncLogV2).filter_by(resolution_item_id=item_id).all()
+        self.assertEqual([row.action for row in logs], list(kept))
 
     # ── common setups ────────────────────────────────────────────────────
 
@@ -574,7 +576,7 @@ class DesignationClickTests(AssignmentFixture):
         self.switch()
         self.sink.fail["PATCH"] = requests.Timeout("no answer")
         self.refused(item.id, middleware_sink.WRITE_UNCONFIRMED)
-        self.assert_nothing_committed(item.id)
+        self.assert_nothing_committed(item.id, kept=["airtable_write_unconfirmed"])
         self.assertEqual(self.db.query(AirtableSyncRecordV2).filter_by(entity="assignment_hub").count(), 0)
 
     def test_the_mapping_removed_since_the_run(self) -> None:
@@ -834,7 +836,7 @@ class DeleteClickTests(AssignmentFixture):
         self.switch()
         self.sink.fail["DELETE"] = requests.Timeout("no answer")
         self.refused(item.id, middleware_sink.WRITE_UNCONFIRMED, {"confirm_delete": True})
-        self.assert_nothing_committed(item.id)
+        self.assert_nothing_committed(item.id, kept=["airtable_write_unconfirmed"])
 
 
 # ─────────────────────────────────────────────────────────────────────────────

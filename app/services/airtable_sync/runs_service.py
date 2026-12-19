@@ -1,17 +1,19 @@
 """Read side of the sync's runs (v1 plan §7, plan v2 §9): run history, one
-run, a run's log (keyset-paginated) and the tab's status payload. Read-only
+run, a run's log (keyset-paginated), the answers admins gave
+(plan_airtable_answer_history) and the tab's status payload. Read-only
 apart from `status_payload`, which may create the settings row."""
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, func, or_
+from sqlalchemy.orm import Session, aliased
 
 from app.db_v2.models.airtable_sync import AirtableSyncItemV2, AirtableSyncLogV2, AirtableSyncRunV2
-from app.services.airtable_sync import airtable_reader, airtable_writer, bulk_jobs, settings_service
+from app.services.airtable_sync import airtable_reader, airtable_writer, bulk_jobs, sent_markers, settings_service
 from app.services.airtable_sync.runner import as_utc, is_stale, last_succeeded_summary, running_run, slot_utc
 from app.services.airtable_sync.scheduler import MAX_ATTEMPTS
 
@@ -155,6 +157,118 @@ def list_log(
     return {
         "entries": [_serialize_log(r) for r in rows],
         "next_cursor": rows[-1].id if more and rows else None,
+    }
+
+
+# ---------------------------------------------------------
+# The answer history (plan_airtable_answer_history §4)
+# ---------------------------------------------------------
+
+ANSWERED_ACTION = "item_resolved"
+WRITTEN_ACTION = "airtable_written"
+ACCEPT_HUB = "accept_hub"
+# Clicks that were rolled back although Airtable changed, or may have (§5).
+UNFINISHED = {
+    sent_markers.ACTION_OUTCOME_UNKNOWN: "unclear",
+    sent_markers.ACTION_UNCONFIRMED: "unconfirmed",
+    sent_markers.ACTION_PARTIAL: "partial",
+}
+
+
+def _json_object(text: str | None) -> dict | None:
+    """A log value that holds a JSON object, or None. Never an error: one
+    odd row must not hide the others."""
+    try:
+        value = json.loads(text) if text else None
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _serialize_answer(row: AirtableSyncLogV2, item: AirtableSyncItemV2 | None) -> dict:
+    result = UNFINISHED.get(row.action, "answered")
+    answered = result == "answered"
+    outcome = _json_object(row.new_value)
+    choice = ACCEPT_HUB  # only Accept Hub writes to Airtable
+    if answered:
+        logged = (outcome or {}).get("choice")
+        choice = item.resolution if item is not None else logged if isinstance(logged, str) else None
+        if outcome is not None:
+            outcome = {k: v for k, v in outcome.items() if k not in ("choice", "data")}
+    return {
+        "id": row.id,
+        "created_at": as_utc(row.created_at),
+        "user_email": row.actor_email,
+        "result": result,
+        "choice": choice,
+        "outcome": outcome,
+        "item_id": row.resolution_item_id,
+        "entity": row.entity,
+        "airtable_record_id": row.airtable_record_id,
+        "subject": row.subject,
+        "kind": item.kind if item is not None else row.field if answered else None,
+        "field": (item.field or None) if item is not None else None,
+        # An unfinished click's item stays open: a later run may refresh its
+        # payload, and it saved no data (the item may have been answered since).
+        "payload": item.payload if item is not None and answered else None,
+        "resolution_data": item.resolution_data if item is not None and answered else None,
+    }
+
+
+def list_answers(
+    db: Session,
+    *,
+    user: str | None,
+    choice: str | None,
+    sent_only: bool,
+    q: str | None,
+    cursor: int | None,
+    limit: int,
+) -> dict:
+    """What admins answered, newest first, `limit` at a time; `next_cursor`
+    is passed back as `cursor` (older than that id).
+
+    One `item_resolved` row is one answer: `resolve_item` writes exactly one,
+    and an answered item is never reopened (items.py), so its item still holds
+    what the admin saw. Items a run closed have none. Plus the clicks of
+    `UNFINISHED`. `sent_only` keeps what wrote to Airtable for real, those
+    included. `users` (first page only) is everyone in the history, whatever
+    the filters."""
+    log, item = AirtableSyncLogV2, AirtableSyncItemV2
+    unfinished = log.action.in_(tuple(UNFINISHED))
+    history = and_(log.run_id.is_(None), or_(log.action == ANSWERED_ACTION, unfinished))
+    query = db.query(log, item).outerjoin(item, item.id == log.resolution_item_id).filter(history)
+    if user and user.strip():
+        query = query.filter(func.lower(log.actor_email) == user.strip().lower())
+    if choice:
+        chosen = and_(log.action == ANSWERED_ACTION, item.resolution == choice)
+        query = query.filter(or_(chosen, unfinished) if choice == ACCEPT_HUB else chosen)
+    if sent_only:
+        sent = aliased(log)
+        wrote = (
+            db.query(sent.id)
+            .filter(sent.run_id.is_(None), sent.resolution_item_id == log.resolution_item_id, sent.action == WRITTEN_ACTION)
+            .exists()
+        )
+        query = query.filter(or_(wrote, unfinished))
+    if q and q.strip():
+        pattern = _like_pattern(q.strip())
+        query = query.filter(
+            or_(*(column.ilike(pattern, escape="\\") for column in (log.subject, log.airtable_record_id, log.actor_email)))
+        )
+    if cursor is not None:
+        query = query.filter(log.id < cursor)
+    rows = query.order_by(log.id.desc()).limit(limit + 1).all()
+    more = len(rows) > limit
+    rows = rows[:limit]
+    users = None
+    if cursor is None:
+        emails = db.query(log.actor_email).filter(history, log.actor_email.isnot(None)).distinct()
+        users = sorted(email for (email,) in emails)
+    return {
+        "entries": [_serialize_answer(row, answered) for row, answered in rows],
+        "next_cursor": rows[-1][0].id if more and rows else None,
+        "users": users,
     }
 
 

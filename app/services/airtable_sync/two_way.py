@@ -510,6 +510,43 @@ def _keep_unknown(
     exc.after_rollback = keep
 
 
+def log_after_rollback(exc: AirtableSyncError, log: Callable[..., Any], *what: str, **kw: Any) -> None:
+    """Keep ONE log row of a click that fails although Airtable changed, or
+    may have: the click's transaction is rolled back, its log rows with it,
+    so this one is written by `exc.after_rollback`, in its own commit (the
+    router). Only for the answer history (plan_airtable_answer_history §5):
+    the item stays open and a retry works as before. `what`: the log's own
+    positional arguments (the entity where it takes one, then the action).
+
+      ACTION_PARTIAL      one row changed for real, the next one failed
+                          (`alias_write_failed`, `move_delete_failed`);
+                          `unclear`: that next one may be applied too
+      ACTION_UNCONFIRMED  a change or delete with no clear reply"""
+
+    def keep(_session: Session) -> None:
+        log(*what, **kw)
+
+    exc.after_rollback = keep
+
+
+def unconfirmed_value(exc: AirtableSyncError) -> dict | None:
+    """A change or delete that failed but may be in Airtable, for its log
+    row: the table and row it was sent to, and why the reply was not clear.
+    A `write_unconfirmed`, or a server error or lost connection the writer
+    marked (`may_be_applied`). None for any other error: nothing changed."""
+    said = exc.details if exc.code == middleware_sink.WRITE_UNCONFIRMED else exc.may_be_applied
+    return None if said is None else {k: said[k] for k in ("target", "row_id", "cause", "status") if k in said}
+
+
+def keep_unconfirmed(exc: AirtableSyncError, log: Callable[..., Any], **kw: Any) -> None:
+    """A refused click whose rename, cluster list, Designation or delete may
+    be in Airtable (`unconfirmed_value`): one log row is kept
+    (`log_after_rollback`). Any other refusal is left alone."""
+    value = unconfirmed_value(exc)
+    if value is not None and exc.after_rollback is None:
+        log_after_rollback(exc, log, sent_markers.ACTION_UNCONFIRMED, **kw, new_value=value)
+
+
 # ---------------------------------------------------------
 # HR fields: withdrawn
 # ---------------------------------------------------------
@@ -698,7 +735,7 @@ def accept_hub_scope_name(
                 raise
             first = done[0]
             how = "renamed in Airtable" if first.write == WRITTEN else "simulated (test mode)"
-            raise AirtableSyncError(
+            failed = AirtableSyncError(
                 "alias_write_failed",
                 f"The cluster's row was {how}, but renaming its alias row in the Programs table failed: {exc.message} "
                 "Nothing was saved in the Hub. Answer again to retry: a row that already has the Hub's name is not "
@@ -708,7 +745,18 @@ def accept_hub_scope_name(
                 written=[r.rid for r in done],
                 first_write=first.write,
                 **{k: v for k, v in exc.details.items() if k == "status"},
-            ) from exc
+            )
+            if first.write == WRITTEN:
+                log_after_rollback(
+                    failed, log, first.entity, sent_markers.ACTION_PARTIAL, airtable_record_id=first.rid, hub_id=scope.id, subject=item.subject,
+                    field="name", old_value=first.before,
+                    new_value={
+                        "table": _label(first.table), "row_id": first.located.row_id, "name": hub,
+                        "written": [r.rid for r in done], "failed": row.rid, "cause": exc.code,
+                        "unclear": unconfirmed_value(exc) is not None,
+                    },
+                )
+            raise failed from exc
         row.write = result.status
         done.append(row)
         entry = {
@@ -1897,13 +1945,25 @@ def accept_hub_assignment_move(
         except AirtableSyncError as exc:
             if simulated:
                 raise
-            raise AirtableSyncError(
+            failed = AirtableSyncError(
                 "move_delete_failed",
                 f"The new row is in Airtable, but deleting the old one failed: {exc.message} Answer again to "
                 "retry: the new row is not created again.",
                 cause=exc.code, row_id=shown_row_id,
                 **{k: v for k, v in exc.details.items() if k == "status"},
-            ) from exc
+            )
+            if created:  # by THIS click: a retry that finds the row made nothing
+                log_after_rollback(
+                    failed, log, sent_markers.ACTION_PARTIAL, **common, old_value={"row_id": old_row.row_id},
+                    new_value={
+                        "table": label, "row_id": shown_row_id, "created": True, "to": new_key,
+                        "to_program": payload["move"].get("program_name"), "cause": exc.code,
+                        "unclear": unconfirmed_value(exc) is not None,
+                    },
+                )
+            elif (value := unconfirmed_value(exc)) is not None:  # a retry, whose one change was this delete
+                log_after_rollback(failed, log, sent_markers.ACTION_UNCONFIRMED, **common, new_value=value)
+            raise failed from exc
         log(
             "airtable_written" if gone.written else "airtable_write_simulated",
             **common,

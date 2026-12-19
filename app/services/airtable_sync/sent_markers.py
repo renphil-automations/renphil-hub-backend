@@ -109,6 +109,15 @@ def is_old_link_entry(entry: Any) -> bool:
 
 # The log row of an `unknown` send (owner, 2026-12-14).
 ACTION_OUTCOME_UNKNOWN = "airtable_write_outcome_unknown"
+# The log row of a click that changed one Airtable row and then failed on the
+# next (plan_airtable_answer_history §5): the answer is rolled back, the first
+# change is not. Written after the rollback, only when that change was real.
+ACTION_PARTIAL = "airtable_write_partial"
+# The log row of a click whose change or delete got no clear reply
+# (`write_unconfirmed`, a server error or a lost connection): Airtable may
+# have applied it. No marker goes with it:
+# the next run reads the row and sees.
+ACTION_UNCONFIRMED = "airtable_write_unconfirmed"
 # A run's side of an `unknown` entry (owner, 2026-12-14): the log row when the
 # first run after the send does not show the row, and the summary count of
 # the entries still waiting for such a run.
@@ -265,6 +274,8 @@ def end_marker(record: Any, reason: str) -> None:
 __all__ = [
     "ACTION_NOT_CREATED",
     "ACTION_OUTCOME_UNKNOWN",
+    "ACTION_PARTIAL",
+    "ACTION_UNCONFIRMED",
     "CAUSE_NOT_LINKED",
     "COUNT_UNKNOWN",
     "REASON_NOT_CREATED",

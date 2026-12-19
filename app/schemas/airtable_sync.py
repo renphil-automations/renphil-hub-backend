@@ -287,6 +287,43 @@ class SyncLogAPIResponse(BaseModel):
     data: SyncLogPage
 
 
+class SyncAnswerResponse(BaseModel):
+    """One answer an admin gave (plan_airtable_answer_history §4). `payload`
+    holds the values the item showed, `resolution_data` and `outcome` what
+    the answer did."""
+
+    id: int
+    created_at: datetime
+    user_email: str | None = None
+    # The others are an Accept Hub that was rolled back although Airtable
+    # changed, or may have: `unclear` (a create) and `unconfirmed` (a change
+    # or a delete) got no clear reply, `partial` changed one row and failed
+    # on the next. Their `outcome` says what is known.
+    result: Literal["answered", "unclear", "unconfirmed", "partial"]
+    choice: str | None = None
+    outcome: dict[str, Any] | None = None
+    item_id: int | None = None
+    entity: str
+    airtable_record_id: str | None = None
+    subject: str | None = None
+    kind: str | None = None
+    field: str | None = None
+    payload: dict[str, Any] | None = None
+    resolution_data: dict[str, Any] | None = None
+
+
+class SyncAnswerPage(BaseModel):
+    entries: list[SyncAnswerResponse] = Field(default_factory=list)
+    # Pass back as `cursor` for the next (older) page; null on the last page.
+    next_cursor: int | None = None
+    # Everyone in the history, for the filter. First page only, null after.
+    users: list[str] | None = None
+
+
+class SyncAnswersAPIResponse(BaseModel):
+    data: SyncAnswerPage
+
+
 # ---------------------------------------------------------
 # Items (plan v2 §6; v1 plan §5.4, §7)
 # ---------------------------------------------------------

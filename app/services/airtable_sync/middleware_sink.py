@@ -28,6 +28,8 @@ The rules it keeps:
   - A create is never repeated when the row may exist: only a 429 and a
     connect timeout are retried. Anything unclear is `outcome_unknown`; an
     update or delete that may have been applied is `write_unconfirmed`.
+    One that fails with a server error or a lost connection keeps that error
+    (and its retries), with `may_be_applied` set on it.
   - Redirects are never followed (the X-API-Key header would travel on).
   - Errors are short `AirtableSyncError`s that carry neither the key, the URL
     nor the middleware's body text. The log names the method, the path and
@@ -52,6 +54,7 @@ from types import MappingProxyType
 from typing import Any
 
 import requests
+from urllib3.exceptions import NewConnectionError
 
 from app.services.airtable_sync import airtable_reader, airtable_writer, normalize
 from app.services.airtable_sync.airtable_writer import (
@@ -447,6 +450,15 @@ def _comparable(kind: str, value: Any) -> Any:
 # ---------------------------------------------------------
 
 _WRITE_METHODS = frozenset({"POST", "PATCH", "DELETE"})
+
+
+def _never_connected(exc: requests.exceptions.ConnectionError) -> bool:
+    """Whether no connection was opened at all (refused, or the name did not
+    resolve): then nothing was sent, so a change or delete can't be in
+    Airtable. requests wraps urllib3's MaxRetryError, whose `reason` says
+    it. Anything else (a reset, a dropped connection) may have arrived."""
+    inner = exc.args[0] if exc.args else None
+    return isinstance(getattr(inner, "reason", None), NewConnectionError)
 
 
 class MiddlewareSink:
@@ -870,10 +882,18 @@ class MiddlewareSink:
         changes = method in ("PATCH", "DELETE")
         rate_limited = 0
         failures = 0
-        # Whether an earlier attempt may have reached the server (so a
-        # DELETE's 404 can mean "deleted by that attempt"). A connect timeout
-        # and a 429 never do.
-        may_have_arrived = False
+        # Why the last attempt that may have reached the server was not
+        # answered clearly, if there was one (so a DELETE's 404 can mean
+        # "deleted by that attempt"). A connect timeout and a 429 never do.
+        lost: dict[str, Any] | None = None
+
+        def failed(error: AirtableSyncError) -> AirtableSyncError:
+            """The end of a request that got no clear refusal: after a lost
+            attempt, a change or delete may be in Airtable."""
+            if changes and lost is not None:
+                error.may_be_applied = {"target": entity, "row_id": record_id, **lost}
+            return error
+
         while True:
             try:
                 response = self._session.request(
@@ -892,17 +912,18 @@ class MiddlewareSink:
                     self._sleep(profile.backoff[failures])
                     failures += 1
                     continue
-                raise self._unreachable(entity, doing) from None
+                raise failed(self._unreachable(entity, doing)) from None
             except requests.exceptions.ConnectionError as exc:
                 self._log(method, path, type(exc).__name__)
                 if method == "POST":
                     raise self._outcome_unknown(entity, CAUSE_CONNECTION) from None  # it may have been sent
+                if not _never_connected(exc):
+                    lost = {"cause": CAUSE_CONNECTION}
                 if profile.retry_connection_errors and failures < len(profile.backoff):
-                    may_have_arrived = True
                     self._sleep(profile.backoff[failures])
                     failures += 1
                     continue
-                raise self._unreachable(entity, doing) from None
+                raise failed(self._unreachable(entity, doing)) from None
             except requests.RequestException as exc:
                 # A read timeout among them: never retried. A write may have
                 # been applied.
@@ -924,8 +945,10 @@ class MiddlewareSink:
                     rate_limited += 1
                     self._sleep(profile.rate_limit_wait)
                     continue
-                raise AirtableSyncError(
-                    AIRTABLE_BUSY, "Airtable is busy. Try again in a minute.", target=entity, status=status
+                raise failed(
+                    AirtableSyncError(
+                        AIRTABLE_BUSY, "Airtable is busy. Try again in a minute.", target=entity, status=status
+                    )
                 )
             if method == "POST" and (status >= 500 or 200 <= status < 300):
                 # The row may exist: never repeated.
@@ -933,15 +956,15 @@ class MiddlewareSink:
             if changes and 200 <= status < 300:
                 # Not the documented 200: it may be saved, the Hub can't tell.
                 raise self._unconfirmed(entity, CAUSE_STATUS, row_id=record_id, status=status)
-            if status in RETRY_STATUSES:
-                if failures < len(profile.backoff):
-                    may_have_arrived = True
+            if status >= 500:
+                lost = {"cause": CAUSE_STATUS, "status": status}
+                if status in RETRY_STATUSES and failures < len(profile.backoff):
                     self._sleep(profile.backoff[failures])
                     failures += 1
                     continue
-                raise self._failed(entity, doing, status)
+                raise failed(self._failed(entity, doing, status))
             if status == 404 and changes:
-                if method == "DELETE" and may_have_arrived:
+                if method == "DELETE" and lost is not None:
                     return response  # an earlier attempt, whose answer was lost, deleted it
                 # The path exists (the read just before answered): the record went away.
                 raise self._not_found(entity)

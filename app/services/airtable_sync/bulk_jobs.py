@@ -324,6 +324,7 @@ class BulkJobRunner:
                     break
                 except AirtableSyncError as exc:
                     db.rollback()
+                    resolutions.keep_after_rollback(db, exc)
                     failed = {"item_id": item_id, "code": exc.code, "message": exc.message, **exc.details}
                     outcome = _Outcome("failed", failed=failed, not_attempted=len(ids) - n - 1)
                     break
