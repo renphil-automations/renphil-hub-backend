@@ -46,6 +46,8 @@ from app.services.tab_service import DEFAULT_ACCESS_CONTROL
 from app.services.content_link_registry import mark_component_links_deleted, sync_component_links
 from app.services.task_flow_service import assert_no_linked_flows
 from app.services.task_manager_service import assert_no_linked_tasks
+from app.helpers import airtable_field_ids as field_ids
+from app.helpers import secret_box
 
 
 # ---------------------------------------------------------
@@ -137,13 +139,63 @@ AIRTABLE_LIKE_WIDGET_TYPES = (
 # visibility, names the data source, or holds a secret without adding it
 # here too: omitting one silently reopens the bypass this list exists to
 # close. Background: AI Docs/plan_airtable_personalize_backend_enforcement.md
+#
+# The stored `pat` may be CIPHERTEXT (`enc:v1:<kid>:...`,
+# plan_airtable_pat_encryption_2026-12-08.md): read it only through
+# `_airtable_pat_view` / `_airtable_config_view` or `secret_box`, never as
+# `data["pat"]`. The paths that copy it through untouched (this list's
+# canvas save, `update_component_content`, `sync_field_ids`) are right to
+# copy the stored bytes as they are: re-encrypting would change them.
 AIRTABLE_PROTECTED_DATA_FIELDS = (
     "pat",
     "patUpdatedAt",
     "sourceUrl",
     "personalizeEnabled",
     "personalizeColumn",
+    # Program filter (plan_airtable_program_filter_2026-11-25.md §4.1): decides
+    # which rows a viewer sees, so the canvas save must never write it.
+    "programFilterEnabled",
+    "programFilterColumn",
+    # Field IDs (plan_airtable_field_ids_2026-11-26.md F1): `{fldId: [current
+    # name, older names...]}`, written ONLY by the server (`sync_field_ids`,
+    # airtable_field_id_sync.py). It is the record that this widget's own
+    # token read the field list (§4.2) and the translation table for names
+    # arriving from old tabs (F12), so the browser must never write it. It is
+    # not in the client-facing data either (`_sanitised_component_data`): the
+    # config GET shows its current names as `field_names`.
+    "fieldNames",
 )
+
+# D9 (plan_airtable_program_filter_2026-11-25.md §4.1): the program filter can
+# not be saved ON with no field. User-facing, so no em dashes.
+PROGRAM_FILTER_FIELD_REQUIRED_MESSAGE = (
+    "Select a field for the program filter, or turn it off. "
+    "This component's Airtable settings were not saved."
+)
+
+# plan_airtable_pat_encryption_2026-12-08.md §4.2: a token arriving in a
+# request must be the clear token from Airtable. An `enc:` value stored in
+# clear would read as ciphertext later, and sent onward it would reach
+# Airtable as a token. User-facing (the config PUT's 400 and the caller-token
+# previews), so no em dashes, and never the value itself.
+ENCRYPTED_TOKEN_INPUT_MESSAGE = (
+    "This is not an Airtable token (it starts with \"enc:\"). Paste the token "
+    "from Airtable. This component's Airtable settings were not saved."
+)
+
+
+def reject_encrypted_token_input(pat: Any) -> None:
+    """`ValueError(ENCRYPTED_TOKEN_INPUT_MESSAGE)` for an incoming token
+    that starts with `enc:` (after strip). Routers turn it into a 400."""
+    if secret_box.is_encrypted(pat):
+        raise ValueError(ENCRYPTED_TOKEN_INPUT_MESSAGE)
+
+
+def _pat_log_context(component: ComponentV2) -> str:
+    """The label `secret_box` logs an unreadable token under (D4: once per
+    component per process)."""
+    return f"component {component.id}"
+
 
 # Keys the SERVER derives on every read and must never store. `hasPat` stands
 # in for the stripped `pat` so the UI can render "configured" without ever
@@ -508,6 +560,12 @@ def _raw_component_data(
 ) -> dict[str, Any]:
     """The component's `data` blob EXACTLY as stored, secrets included.
 
+    An Airtable widget's `pat` in it may be CIPHERTEXT
+    (plan_airtable_pat_encryption_2026-12-08.md): read the token only
+    through `_airtable_pat_view` / `_airtable_config_view` or `secret_box`,
+    never as `raw["pat"]`; a caller that writes the blob back copies the
+    stored value as it is.
+
     Server-internal only. Every client-facing path must go through
     `_resolve_component_data` below, which strips what viewers must not see.
 
@@ -621,6 +679,11 @@ def _sanitised_component_data(
     pat = raw.get("pat")
     data = {k: v for k, v in raw.items() if k not in AIRTABLE_COMPUTED_DATA_FIELDS}
     data.pop("pat", None)
+    # Server-only (plan_airtable_field_ids_2026-11-26.md F1, §5): the
+    # browser never sees the older names, and a key it can't write must not
+    # sit in its copy of the canvas either (it would round-trip on every
+    # save). The current names reach it as `field_names` on the config GET.
+    data.pop(field_ids.FIELD_NAMES_KEY, None)
     data["hasPat"] = bool(isinstance(pat, str) and pat.strip())
     return data
 
@@ -686,7 +749,91 @@ def _apply_airtable_protection(
         for key, value in incoming.items()
         if key not in AIRTABLE_PROTECTED_DATA_FIELDS
     }
-    return {**unprotected, **protected}
+    merged = {**unprotected, **protected}
+    # The draft's `sourceUrl` is untrusted and never stored from here (it is
+    # protected, see above); it is only read to see that the editor is moving
+    # the widget to another base or table. The names in such a draft belong
+    # to the NEW table, so they must not be translated through the OLD
+    # table's `fieldNames` (a "Status" picked on the new table would become
+    # the old table's ID and show as deleted). They stay names; the config
+    # PUT that follows changes the table and its sync resolves them there.
+    # The worst a forged value can do is leave a name a name, which any
+    # canvas save may store anyway. A draft without the key translates as
+    # usual. The frontend must keep sending `sourceUrl` in the canvas body
+    # for this to work (FI-6).
+    if "sourceUrl" in incoming and airtable_table_of(
+        incoming.get("sourceUrl")
+    ) != airtable_table_of(stored.get("sourceUrl")):
+        # GF-1 guard (plan_airtable_field_ids_gap_fixes_2026-12-04.md §3,
+        # D2): the stored link is the one the widget reads. While it still
+        # names the old table, the draft's field settings (cleared or picked
+        # on the new table) are not stored: the stored ones stay, so a canvas
+        # write that arrives without the config PUT (a rejected PUT, an old
+        # tab, another client) never leaves the old table unfiltered or with
+        # the new table's names. The frontend sends the config PUT first on a
+        # table change, so this does not fire in the normal flow. Only when
+        # both links parse: a blank or unparsable side (a new widget, a link
+        # being typed) is stored as sent, as before.
+        if airtable_table_of(incoming.get("sourceUrl")) is not None and (
+            airtable_table_of(stored.get("sourceUrl")) is not None
+        ):
+            for key in field_ids.FIELD_REFERENCE_KEYS:
+                if key in AIRTABLE_PROTECTED_DATA_FIELDS:
+                    continue
+                if key in stored:
+                    merged[key] = stored[key]
+                else:
+                    merged.pop(key, None)
+            return _translate_incoming_field_names(stored, merged)
+        return merged
+    return _translate_incoming_field_names(stored, merged)
+
+
+def _translate_config_field(data: dict[str, Any], key: str, value: str | None) -> str | None:
+    """F12 for the two field settings the config PUT writes
+    (`personalizeColumn`, `programFilterColumn`): a NAME arriving from a copy
+    older than the widget's conversion (an old tab, a variant or sub-tab
+    baseline) is stored as the field's ID, through the stored `fieldNames`,
+    with the canvas save's rules (`_translate_incoming_field_names`).
+    Otherwise the name would overwrite the saved ID and the next sync would
+    re-resolve it by whoever holds that name NOW: after a rename and a new
+    field of the old name, the email filter would move to the wrong field
+    (F6). `data` is the stored blob as this update has it so far: after a
+    table change its `fieldNames` is already gone, so nothing is translated
+    (the name belongs to the new table)."""
+    if not value:
+        return value
+    return _translate_incoming_field_names(data, {key: value}).get(key)
+
+
+def _translate_incoming_field_names(
+    stored: dict[str, Any], data: dict[str, Any]
+) -> dict[str, Any]:
+    """F12 (plan_airtable_field_ids_2026-11-26.md §4.5, "Old tabs"): names
+    arriving in a save are stored as field IDs, through the STORED
+    `fieldNames` (current and older names), with no Airtable call and no
+    query. The canvas save sends every widget of the canvas from the
+    browser's copy, so a tab opened before the widget was converted would
+    otherwise put names back, change `_component_persistence_signature` and
+    make the Agent re-index on each save.
+
+    A name `fieldNames` doesn't know stays a name (the next server pass
+    converts it). While `AIRTABLE_FIELD_ID_CONVERSION` is off, a name is
+    translated only to an ID the stored settings already hold, so the save
+    never creates an ID the server had not saved (F15: no ID anywhere while
+    the setting is off). Read here, not at import (`get_settings()` is not
+    cached)."""
+    field_names = stored.get(field_ids.FIELD_NAMES_KEY)
+    if not field_names:
+        return data
+    if get_settings().AIRTABLE_FIELD_ID_CONVERSION:
+        allowed = None
+    else:
+        allowed = field_ids.referenced_field_ids(stored)
+        if not allowed:
+            return data
+    translated, _ = field_ids.translate_names(data, field_names, allowed_ids=allowed)
+    return translated
 
 
 def _pat_hint(pat: Any) -> str | None:
@@ -1091,6 +1238,38 @@ def list_airtable_component_links(db: Session) -> list[str]:
     return [link for (link,) in rows if link and link.strip()]
 
 
+def airtable_tables_in_use(db: Session, base_id: str) -> set[str]:
+    """The table IDs of base `base_id` that any Table, Metric or Chart
+    widget reads (its `sourceUrl`), for `also_cache` (FI-5,
+    design_airtable_field_ids_fi5_refresh_hook §3.2.1): the cache refresh
+    hook writes the field lists of these tables, and only these, from one
+    schema read of the base. Read through the same raw-data reader as the
+    bundle, so a legacy widget whose data is still in `props` counts too.
+    Two queries (the components, their page contents in one batch);
+    server-internal, never returns a token."""
+    components = (
+        db.query(ComponentV2)
+        .filter(ComponentV2.type.in_(AIRTABLE_LIKE_WIDGET_TYPES))
+        .all()
+    )
+    content_ids = [c.page_content_id for c in components if c.page_content_id is not None]
+    preloaded: dict[int, Any] = {}
+    if content_ids:
+        for row_id, content in (
+            db.query(PageContentV2.id, PageContentV2.content)
+            .filter(PageContentV2.id.in_(content_ids))
+            .all()
+        ):
+            preloaded[row_id] = content
+    tables: set[str] = set()
+    for component in components:
+        raw = _raw_component_data(db, component, preloaded)
+        table = airtable_table_of(raw.get("sourceUrl"))
+        if table is not None and table[0] == base_id:
+            tables.add(table[1])
+    return tables
+
+
 def get_airtable_component_config(db: Session, link: str) -> dict[str, Any] | None:
     """Non-secret view of one airtable widget's stored configuration.
 
@@ -1108,29 +1287,63 @@ def get_airtable_component_config(db: Session, link: str) -> dict[str, Any] | No
 
 
 def _airtable_config_view(
-    component: ComponentV2, raw: dict[str, Any]
+    component: ComponentV2,
+    raw: dict[str, Any],
+    *,
+    pat_read: secret_box.SecretRead | None = None,
 ) -> dict[str, Any]:
     """Pure derivation half of `get_airtable_component_config` — no DB access.
 
-    Reports ON the secret (`hasPat`/`patHint`) but never returns it.
+    Reports ON the secret (`hasPat`/`patHint`/`patUnreadable`) but never
+    returns it. The stored value may be ciphertext
+    (plan_airtable_pat_encryption_2026-12-08.md §4.3): `patHint` comes from
+    the decrypted token. A value that can't be read (D4, D8) still counts as
+    stored (`hasPat`), with `patUnreadable` and no hint, so the editor sees
+    why the widget reads as "no token" and enters it again. `pat_read`: the
+    caller's own `secret_box.read_secret` of this blob (the bundle reads
+    once for both views).
     """
-    pat = raw.get("pat")
+    if pat_read is None:
+        pat_read = secret_box.read_secret(raw.get("pat"), context=_pat_log_context(component))
     return {
         "link": component.link,
         "sourceUrl": raw.get("sourceUrl") or "",
         "personalizeEnabled": bool(raw.get("personalizeEnabled")),
         "personalizeColumn": raw.get("personalizeColumn") or None,
-        "hasPat": bool(isinstance(pat, str) and pat.strip()),
-        "patHint": _pat_hint(pat),
+        # Absent = off, so components saved before the program filter existed
+        # read exactly as they did.
+        "programFilterEnabled": bool(raw.get("programFilterEnabled")),
+        "programFilterColumn": raw.get("programFilterColumn") or None,
+        "hasPat": pat_read.status != secret_box.ABSENT,
+        "patHint": _pat_hint(pat_read.value) if pat_read.value else None,
+        "patUnreadable": pat_read.status == secret_box.UNREADABLE,
         "patUpdatedAt": raw.get("patUpdatedAt"),
         "access_control": component.access_control,
+        # plan_airtable_field_ids_2026-11-26.md §5, recommendation h: field ID
+        # → current name, so the panel has labels while the preview loads or
+        # fails. Read-only (the config PUT's body forbids it), never the
+        # older names.
+        "field_names": field_ids.current_field_names(raw.get(field_ids.FIELD_NAMES_KEY)),
     }
 
 
-def _airtable_pat_view(raw: dict[str, Any]) -> str | None:
+def _airtable_pat_view(
+    raw: dict[str, Any],
+    *,
+    context: str,
+    pat_read: secret_box.SecretRead | None = None,
+) -> str | None:
     """Pure derivation half of `get_airtable_pat_for_component` — no DB access.
-    Returns the stored token in clear, or None when unset/blank."""
-    pat = raw.get("pat")
+    Returns the token in clear, or None when unset/blank or unreadable.
+
+    The stored value may be ciphertext (plan_airtable_pat_encryption_2026-12-08.md
+    §4.3): decrypted here, so every caller (the accessor, `bundle.pat`, every
+    router use) gets the clear token. An unreadable value is None, "no
+    token" (D4), logged once per `context` by `secret_box`, never raised.
+    `context` is required: `_pat_log_context(component)`."""
+    if pat_read is None:
+        pat_read = secret_box.read_secret(raw.get("pat"), context=context)
+    pat = pat_read.value
     return pat.strip() if isinstance(pat, str) and pat.strip() else None
 
 
@@ -1161,7 +1374,9 @@ def get_airtable_pat_for_component(db: Session, link: str) -> str | None:
     component = _airtable_component_by_link(db, link)
     if component is None:
         return None
-    return _airtable_pat_view(_raw_component_data(db, component))
+    return _airtable_pat_view(
+        _raw_component_data(db, component), context=_pat_log_context(component)
+    )
 
 
 @dataclass(frozen=True)
@@ -1202,7 +1417,8 @@ class AirtableComponentBundle:
 
     #: Non-secret configuration — same shape as `get_airtable_component_config`.
     config: dict[str, Any]
-    #: The stored PAT in clear, or None. Must never leave the server.
+    #: The token in clear (decrypted), or None when unset or unreadable.
+    #: Must never leave the server.
     pat: str | None
     #: Client-safe data blob, PAT stripped — same as `get_airtable_component_data`.
     data: dict[str, Any]
@@ -1210,6 +1426,17 @@ class AirtableComponentBundle:
     widget_type: str
     #: The component ROW's own `.id` — the access-control node's node_id.
     component_id: int
+    #: The stored `fieldNames` (plan_airtable_field_ids F1), cleaned:
+    #: `{fldId: [current name, older names...]}`, or None when the server
+    #: has no record that this widget's own token read the field list
+    #: (§4.2's token rule: such a widget holding names stays on the
+    #: name-only path). Not secret, but server-only (the client-facing
+    #: `data` leaves it out), so the read paths (FI-3) take it from here.
+    field_names: dict[str, list[str]] | None = None
+    #: True when the component has no `page_content_id` (its data is still
+    #: in `props`). `sync_field_ids` can't write such a widget, so the cache
+    #: refresh hook (FI-5) skips it without a schema read.
+    legacy: bool = False
 
 
 def get_airtable_component_bundle(
@@ -1238,14 +1465,42 @@ def get_airtable_component_bundle(
     # RAW, and it stays here: every field below is a DERIVED view of this
     # blob, and the blob itself is never put on the bundle (L12).
     raw = _raw_component_data(db, component)
+    # One read of the stored token (one settings read, one decryption, at
+    # most one log line) for both views.
+    pat_read = secret_box.read_secret(raw.get("pat"), context=_pat_log_context(component))
 
     return AirtableComponentBundle(
-        config=_airtable_config_view(component, raw),
-        pat=_airtable_pat_view(raw),
+        config=_airtable_config_view(component, raw, pat_read=pat_read),
+        pat=_airtable_pat_view(raw, context=_pat_log_context(component), pat_read=pat_read),
         data=_sanitised_component_data(component, raw),
         widget_type=component.type,
         component_id=component.id,
+        field_names=(
+            field_ids.clean_field_names(raw[field_ids.FIELD_NAMES_KEY])
+            if isinstance(raw.get(field_ids.FIELD_NAMES_KEY), dict)
+            else None
+        ),
+        legacy=component.page_content_id is None,
     )
+
+
+_AIRTABLE_BASE_RE = re.compile(r"app[A-Za-z0-9]{14,}")
+_AIRTABLE_TABLE_RE = re.compile(r"tbl[A-Za-z0-9]{14,}")
+
+
+def airtable_table_of(url: Any) -> tuple[str, str] | None:
+    """`(base_id, table_id)` of an Airtable share URL, None when it has no
+    base and table. The same matching as
+    `AirtableService._parse_airtable_share_url` (not imported:
+    airtable_service imports this module, so the reverse import would be
+    circular), so a URL that one parses this one parses the same way. Compared instead of the URL string, so a view
+    change or a reformatted URL is not a table change."""
+    text = url if isinstance(url, str) else ""
+    base = _AIRTABLE_BASE_RE.search(text)
+    table = _AIRTABLE_TABLE_RE.search(text)
+    if not base or not table:
+        return None
+    return base.group(0), table.group(0)
 
 
 def update_airtable_component_config(
@@ -1256,6 +1511,8 @@ def update_airtable_component_config(
     pat: Any = _UNSET,
     personalize_enabled: Any = _UNSET,
     personalize_column: Any = _UNSET,
+    program_filter_enabled: Any = _UNSET,
+    program_filter_column: Any = _UNSET,
     access_control: Any = _UNSET,
     access: ViewerAccess | None = None,
     session: Any = None,
@@ -1275,6 +1532,16 @@ def update_airtable_component_config(
     canvas save's own token already covers, not a standalone per-widget
     editor with no session of its own.
 
+    Token encryption (plan_airtable_pat_encryption_2026-12-08.md §4.2): an
+    incoming token starting with `enc:` is a `ValueError` (400), nothing
+    written. The incoming token is compared with the DECRYPTED stored one;
+    only a token that changes is encrypted (`secret_box.encrypt_secret`, in
+    clear while no key is configured), so a resend leaves the stored bytes,
+    `patUpdatedAt`, `fieldNames` and the persistence signature alone. A
+    stored value that can't be read counts as different from any token, so
+    re-entering it replaces it. A legacy clear value is never re-encrypted
+    here (the migration script does that).
+
     `pat` has three-way semantics, because "leave it alone" and "clear it"
     must be distinguishable in a write-only field:
       * omitted, or an empty/whitespace string → preserve the stored token
@@ -1282,6 +1549,17 @@ def update_airtable_component_config(
         type a new token);
       * a non-empty string → replace, refreshing `patUpdatedAt`;
       * an explicit ``None`` → clear the token and its timestamp.
+
+    Program filter (plan_airtable_program_filter_2026-11-25.md §4.1, D9):
+    when this call sends `program_filter_enabled` or `program_filter_column`,
+    the RESULTING state (stored values overlaid with this partial update)
+    must not be "on with a blank field". The two settings can arrive in
+    separate requests, so the check is on the result, not on the request.
+    It raises `ValueError` before anything is written, so the WHOLE update
+    is rejected (a new token, URL or access_control sent with it included)
+    and the router turns it into a 400. A call that sends neither setting is
+    never checked, and turning the filter off is always allowed (the saved
+    field is kept).
 
     Returns the updated config (same shape as get_airtable_component_config),
     or None if the link is unknown / not an airtable widget.
@@ -1294,19 +1572,92 @@ def update_airtable_component_config(
     _require_live_session(db, session, ("component", component.id))
 
     try:
+        if pat is not _UNSET:
+            reject_encrypted_token_input(pat)
+
         # RAW: this reads the blob in order to write it back. Reading the
         # sanitised view would drop the stored `pat` from `data` and so
         # delete the token whenever any OTHER field is updated.
         data = dict(_raw_component_data(db, component))
 
+        # The stored token in clear, read once (it may be ciphertext). None
+        # when nothing is stored or it can't be read: then any incoming
+        # token is a change. Only read when this call sends `pat`.
+        stored_clear = (
+            secret_box.decrypt_secret(data.get("pat"), context=_pat_log_context(component))
+            if pat is not _UNSET
+            else None
+        )
+
+        # D9, checked BEFORE any field is applied or written.
+        if program_filter_enabled is not _UNSET or program_filter_column is not _UNSET:
+            resulting_enabled = (
+                bool(program_filter_enabled)
+                if program_filter_enabled is not _UNSET
+                else bool(data.get("programFilterEnabled"))
+            )
+            resulting_column = (
+                program_filter_column
+                if program_filter_column is not _UNSET
+                else data.get("programFilterColumn")
+            )
+            if resulting_enabled and not str(resulting_column or "").strip():
+                raise ValueError(PROGRAM_FILTER_FIELD_REQUIRED_MESSAGE)
+
         if source_url is not _UNSET:
-            data["sourceUrl"] = (source_url or "").strip()
+            new_url = (source_url or "").strip()
+            # Field IDs belong to one table (plan_airtable_field_ids F11, owner
+            # 2026-11-30): on a move to another base or table the old table's
+            # names are dropped; the panel resets the field settings itself
+            # (FI-6) and the config-save sync rebuilds `fieldNames` from the
+            # new table. No schema read and no rejection here. A view change
+            # on the same table changes nothing.
+            if airtable_table_of(data.get("sourceUrl")) != airtable_table_of(new_url):
+                data.pop(field_ids.FIELD_NAMES_KEY, None)
+            data["sourceUrl"] = new_url
 
         if personalize_enabled is not _UNSET:
             data["personalizeEnabled"] = bool(personalize_enabled)
 
-        if personalize_column is not _UNSET:
-            data["personalizeColumn"] = (personalize_column or "").strip() or None
+        # Both columns are translated against the blob BEFORE either is
+        # written, so each sees the IDs the stored settings hold.
+        new_personalize_column = (
+            _translate_config_field(
+                data, "personalizeColumn", (personalize_column or "").strip() or None
+            )
+            if personalize_column is not _UNSET
+            else _UNSET
+        )
+        new_program_filter_column = (
+            _translate_config_field(
+                data, "programFilterColumn", (program_filter_column or "").strip() or None
+            )
+            if program_filter_column is not _UNSET
+            else _UNSET
+        )
+
+        if new_personalize_column is not _UNSET:
+            data["personalizeColumn"] = new_personalize_column
+
+        if program_filter_enabled is not _UNSET:
+            data["programFilterEnabled"] = bool(program_filter_enabled)
+
+        if new_program_filter_column is not _UNSET:
+            data["programFilterColumn"] = new_program_filter_column
+
+        # `fieldNames` is the record that THIS widget's token read the field
+        # list (plan_airtable_field_ids §4.2). A token that is replaced or
+        # cleared has read nothing yet, so the record goes with the old one
+        # and the config-save sync writes it again once the new token has
+        # read the list. Without this, a sync that gets no answer (cache
+        # off, rate limit) would leave the old token's record standing. A
+        # widget holding IDs keeps it: it can't go back to names, and these
+        # are its last known labels (§4.3).
+        token_replaced = pat is not _UNSET and (
+            pat is None or (str(pat).strip() and str(pat).strip() != stored_clear)
+        )
+        if token_replaced and not field_ids.holds_field_ids(data):
+            data.pop(field_ids.FIELD_NAMES_KEY, None)
 
         if pat is not _UNSET:
             if pat is None:
@@ -1320,8 +1671,14 @@ def update_airtable_component_config(
                 # timestamp on every save would turn "when was this token last
                 # rotated" into "when was this widget last saved" — destroying
                 # the one signal that makes a write-only PAT auditable.
-                if new_pat != data.get("pat"):
-                    data["pat"] = new_pat
+                #
+                # Compared with the DECRYPTED stored token, and encrypted
+                # only here, on a change: the ciphertext differs on every
+                # call (a random nonce), so re-encrypting an unchanged token would change the
+                # stored bytes and with them the persistence signature
+                # (an Agent re-index on every save).
+                if new_pat != stored_clear:
+                    data["pat"] = secret_box.encrypt_secret(new_pat)
                     data["patUpdatedAt"] = _utc_now().isoformat()
 
         if access_control is not _UNSET:
@@ -2531,9 +2888,18 @@ def update_tab_content_v2(
                 # RAW, not the sanitised view: the sanitised one has `pat`
                 # removed, so preserving from it would delete the stored token
                 # on every canvas save.
+                # Only a row that was ALREADY an Airtable widget has protected
+                # fields worth keeping. Any other type stores its blob exactly
+                # as the client sent it, so on a type change INTO an Airtable
+                # type that blob is untrusted: keeping its `pat` / `sourceUrl`
+                # would let an editor plant a token (a clear one, stored
+                # unencrypted, or an `enc:` value copied from another widget)
+                # without the config PUT. `None` drops every protected field,
+                # exactly as for a brand-new widget below.
                 stored_data = (
                     _raw_component_data(db, existing)
                     if widget_type in AIRTABLE_LIKE_WIDGET_TYPES
+                    and existing.type in AIRTABLE_LIKE_WIDGET_TYPES
                     else None
                 )
 

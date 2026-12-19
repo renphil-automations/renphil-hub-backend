@@ -9,6 +9,60 @@ from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, mo
 
 from app.helpers.airtable_formulas import WidgetFilters
 
+# Why a widget response is blocked (`personalize_blocked=True`), when the
+# server knows a more specific cause than "a filter could not be applied".
+BLOCKED_REASON_DESCRIPTION = (
+    "Set only with `personalize_blocked`. 'program_field_missing': the "
+    "program filter's saved field no longer exists in the Airtable table "
+    "(renamed or deleted), so nobody, All Scopes holders included, is shown "
+    "rows until an editor picks the field again. 'field_missing' "
+    "(plan_airtable_field_ids §4.4): another field the widget uses (a "
+    "column, a filter, the sum, count or group field, the email field) was "
+    "deleted in Airtable, confirmed from a field list read just now; nobody "
+    "is shown data until an editor picks another field or removes it. When "
+    "the program field is among the deleted ones, 'program_field_missing' "
+    "wins. Null: the generic blocked case (a filter is on but could not be "
+    "applied)."
+)
+
+
+# plan_airtable_field_ids §4.4 (FI-4): fields the widget's settings name
+# that a field list read just now no longer has. Sent to every caller; the
+# frontend shows the names to editors only.
+class DeletedFieldsKeys(BaseModel):
+    missing_fields: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Last known names of the deleted fields that block the widget "
+            "(`blocked_reason` 'field_missing' or 'program_field_missing'). "
+            "Empty when nothing used is deleted."
+        ),
+    )
+    missing_detail_fields: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Click-through detail fields (`drilldownFields`) that were deleted. "
+            "They don't block: the number or chart shows and the click-through "
+            "list leaves those lines out."
+        ),
+    )
+    missing_title_field: str | None = Field(
+        default=None,
+        description=(
+            "The click-through title field (`drilldownTitleField`), when it was "
+            "deleted. It doesn't block: the number or chart shows and the "
+            "click-through is off, as when no title field is set."
+        ),
+    )
+    inactive_missing_fields: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Deleted fields the widget saves but does not use right now (a sum "
+            "field while counting, the email field while the email filter is "
+            "off, a filter condition the filter leaves out). Never blocks."
+        ),
+    )
+
 
 class AirtableRecord(BaseModel):
     """A single Airtable record as returned by the REST API (raw fields)."""
@@ -36,7 +90,7 @@ class AirtablePreviewResponse(BaseModel):
     )
 
 
-class AirtableWidgetRowsResponse(BaseModel):
+class AirtableWidgetRowsResponse(DeletedFieldsKeys):
     """One page of rows for a dashboard Airtable widget, fetched server-side.
 
     Unlike `AirtablePreviewResponse` this is cursor-paginated and carries no
@@ -75,6 +129,10 @@ class AirtableWidgetRowsResponse(BaseModel):
             "the point."
         ),
     )
+    blocked_reason: str | None = Field(
+        default=None,
+        description=BLOCKED_REASON_DESCRIPTION,
+    )
     field_types: dict[str, str] = Field(
         default_factory=dict,
         description=(
@@ -85,9 +143,23 @@ class AirtableWidgetRowsResponse(BaseModel):
             "scope needed to discover it."
         ),
     )
+    # plan_airtable_field_ids §5 (FI-3). Rows stay labelled by current
+    # names; these let a client that holds field IDs (FI-6) label them.
+    field_names: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Field ID -> current name for every field the widget's settings "
+            "reference (a missing field's last known name included). Empty "
+            "when the widget is read by name (no field list)."
+        ),
+    )
+    field_ids: dict[str, str] = Field(
+        default_factory=dict,
+        description="Current name -> field ID for the row columns. Empty when read by name.",
+    )
 
 
-class AirtableWidgetFullRowsResponse(BaseModel):
+class AirtableWidgetFullRowsResponse(DeletedFieldsKeys):
     """Whole-table view backing the viewer Filter/Sort/Group/Search toolbar
     (plan_airtable_widget_viewer_controls_2026-08-12.md §2.4, §3.1). Reads
     the SAME cached entry `AirtableWidgetRowsResponse`'s `/rows` endpoint
@@ -107,6 +179,7 @@ class AirtableWidgetFullRowsResponse(BaseModel):
         default=False,
         description="Same fail-closed meaning as the paginated /rows endpoint.",
     )
+    blocked_reason: str | None = Field(default=None, description=BLOCKED_REASON_DESCRIPTION)
     available: bool = Field(
         default=True,
         description=(
@@ -124,6 +197,20 @@ class AirtableWidgetFullRowsResponse(BaseModel):
             "for this number lives on the server, same as the paginated "
             "widget's own page size."
         ),
+    )
+    # plan_airtable_field_ids §5 (FI-3). Rows stay labelled by current
+    # names; these let a client that holds field IDs (FI-6) label them.
+    field_names: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Field ID -> current name for every field the widget's settings "
+            "reference (a missing field's last known name included). Empty "
+            "when the widget is read by name (no field list)."
+        ),
+    )
+    field_ids: dict[str, str] = Field(
+        default_factory=dict,
+        description="Current name -> field ID for the row columns. Empty when read by name.",
     )
 
 
@@ -170,7 +257,7 @@ class AirtableWidgetIndexSnapshotResponse(BaseModel):
     count_ignore_empty: bool = False
 
 
-class AirtableWidgetMetricResponse(BaseModel):
+class AirtableWidgetMetricResponse(DeletedFieldsKeys):
     """Single-number Count/Sum aggregation for a dashboard Airtable Metric
     widget, computed server-side over the SAME cached row set the Table
     widget's `/rows` endpoint uses (see `AirtableService.fetch_widget_metric_cached`).
@@ -202,6 +289,14 @@ class AirtableWidgetMetricResponse(BaseModel):
             "`value` null, for different reasons."
         ),
     )
+    blocked_reason: str | None = Field(default=None, description=BLOCKED_REASON_DESCRIPTION)
+    field_names: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Field ID -> current name for every field the widget's settings "
+            "reference (plan_airtable_field_ids §5). Empty when read by name."
+        ),
+    )
 
 
 class AirtableDrilldownRow(BaseModel):
@@ -218,7 +313,7 @@ class AirtableDrilldownRow(BaseModel):
     )
 
 
-class AirtableWidgetDrilldownResponse(BaseModel):
+class AirtableWidgetDrilldownResponse(DeletedFieldsKeys):
     """The records behind a Metric widget's number, or behind one Chart
     group (bar/slice/point), for the click-to-open drill-down modal. Read
     from the SAME cached row set the widget's own aggregate uses."""
@@ -246,6 +341,21 @@ class AirtableWidgetDrilldownResponse(BaseModel):
         default=False,
         description="Same fail-closed meaning as AirtableWidgetMetricResponse.",
     )
+    blocked_reason: str | None = Field(default=None, description=BLOCKED_REASON_DESCRIPTION)
+    # plan_airtable_field_ids §5 (FI-3). Rows stay labelled by current
+    # names; these let a client that holds field IDs (FI-6) label them.
+    field_names: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Field ID -> current name for every field the widget's settings "
+            "reference (a missing field's last known name included). Empty "
+            "when the widget is read by name (no field list)."
+        ),
+    )
+    field_ids: dict[str, str] = Field(
+        default_factory=dict,
+        description="Current name -> field ID for the row columns. Empty when read by name.",
+    )
 
 
 class AirtableChartGroup(BaseModel):
@@ -259,7 +369,7 @@ class AirtableChartGroup(BaseModel):
     )
 
 
-class AirtableWidgetChartResponse(BaseModel):
+class AirtableWidgetChartResponse(DeletedFieldsKeys):
     """Grouped Count/Sum aggregation for a dashboard Airtable Chart widget,
     computed server-side over the SAME cached row set the Metric widget's
     `fetch_widget_metric_cached` uses (see
@@ -299,6 +409,7 @@ class AirtableWidgetChartResponse(BaseModel):
         default=False,
         description="Same fail-closed meaning as AirtableWidgetMetricResponse.",
     )
+    blocked_reason: str | None = Field(default=None, description=BLOCKED_REASON_DESCRIPTION)
     partial: bool = Field(
         default=False,
         description=(
@@ -308,6 +419,16 @@ class AirtableWidgetChartResponse(BaseModel):
             "this."
         ),
     )
+    field_names: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Field ID -> current name for every field the widget's settings "
+            "reference (plan_airtable_field_ids §5). Empty when read by name."
+        ),
+    )
+    # No `field_ids_enabled` here (removed in FI-4, FI-3 review item 2): the
+    # chart preview makes no schema read, so it can't know whether the token
+    # reads the field list. The panel takes the flag from the editor preview.
 
 
 class AirtableChartPreviewRequest(BaseModel):
@@ -327,6 +448,11 @@ class AirtableChartPreviewRequest(BaseModel):
     filters: WidgetFilters | None = None
     personalizeEnabled: bool = False
     personalizeColumn: str | None = None
+    # Program filter (plan_airtable_program_filter_2026-11-25.md §4.1).
+    # The panel's in-progress settings: the preview filters `rows` with them,
+    # using the caller's own programs (PF-3), like the email filter.
+    programFilterEnabled: bool = False
+    programFilterColumn: str | None = None
     groupField: str | None = None
     aggregation: str = "count"
     sumField: str | None = None
@@ -366,6 +492,11 @@ class AirtableEditorPreviewRequest(BaseModel):
     filters: WidgetFilters | None = None
     personalizeEnabled: bool = False
     personalizeColumn: str | None = None
+    # Program filter (plan_airtable_program_filter_2026-11-25.md §4.1).
+    # The panel's in-progress settings: the preview filters `rows` with them,
+    # using the caller's own programs (PF-3), like the email filter.
+    programFilterEnabled: bool = False
+    programFilterColumn: str | None = None
     # Table widget default view (advanced-filters plan §11): each is
     # `{field, direction: "asc" | "desc"}` or null. Deliberately `Any`: the
     # panel sends the stored value as-is, and a malformed or stale one is
@@ -384,7 +515,14 @@ class AirtableEditorPreviewRequest(BaseModel):
     )
 
 
-class AirtableEditorPreviewResponse(BaseModel):
+class AirtableFieldListEntry(BaseModel):
+    """One field of a table's field list (plan_airtable_field_ids §5)."""
+
+    id: str
+    name: str
+
+
+class AirtableEditorPreviewResponse(DeletedFieldsKeys):
     """Editor preview: columns discovered WITHOUT personalization, rows WITH."""
 
     base_id: str
@@ -402,6 +540,7 @@ class AirtableEditorPreviewResponse(BaseModel):
         description="Rows as the admin themselves would see them.",
     )
     personalize_blocked: bool = False
+    blocked_reason: str | None = Field(default=None, description=BLOCKED_REASON_DESCRIPTION)
     unpersonalized_row_count: int = Field(
         default=0,
         description=(
@@ -421,6 +560,68 @@ class AirtableEditorPreviewResponse(BaseModel):
             "returns field_types={} with this still True."
         ),
     )
+    # Program filter config panel (plan_airtable_program_filter_2026-11-25.md
+    # §5.3, PF-4). Defaults keep older clients working.
+    program_filter_fields: list[str] | None = Field(
+        default=None,
+        description=(
+            "Fields the program filter can use (D7), in table order, from the "
+            "same schema read as field_types. Null when the schema could not "
+            "be read (field_types_available=false): the panel then lists "
+            "every field. [] means the table has no usable field."
+        ),
+    )
+    program_filter_unmatched: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Up to 20 entries of the chosen program field, as they appear in "
+            "the previewed rows (trimmed), that match no Hub program or "
+            "cluster scope. Read from the rows before either filter. Empty "
+            "when the filter is off, has no field, or its field is missing."
+        ),
+    )
+    program_filter_unmatched_count: int = Field(
+        default=0,
+        description=(
+            "Number of distinct unmatched entries (compared normalized); may "
+            "exceed the length of program_filter_unmatched."
+        ),
+    )
+    # plan_airtable_field_ids F9, §5 (FI-3). Defaults keep older clients
+    # working.
+    field_ids_enabled: bool = Field(
+        default=False,
+        description=(
+            "True when the panel's pickers should save field IDs: "
+            "AIRTABLE_FIELD_ID_CONVERSION is on AND this token could read the "
+            "table's field list (otherwise field_list is null and the panel "
+            "saves names, as before)."
+        ),
+    )
+    field_list: list[AirtableFieldListEntry] | None = Field(
+        default=None,
+        description=(
+            "Every field of the table as {id, name}, in table order, from the "
+            "preview's schema read. Null when the token can't read the schema."
+        ),
+    )
+    field_names: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Field ID -> current name for every field the request's settings "
+            "reference, so saved IDs can be labelled."
+        ),
+    )
+    # Gap-fix plan G3.1: the same map the rows responses carry, so the
+    # editor keys browser state (column widths) by ID exactly as the viewer
+    # does, whatever `field_ids_enabled` says.
+    field_ids: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Current name -> field ID for the preview's columns, when the read "
+            "goes by ID (a fieldNames record or saved IDs). Empty on the name path."
+        ),
+    )
 
 
 class AirtableComponentConfigResponse(BaseModel):
@@ -436,6 +637,10 @@ class AirtableComponentConfigResponse(BaseModel):
     sourceUrl: str = ""
     personalizeEnabled: bool = False
     personalizeColumn: str | None = None
+    # Program filter (plan_airtable_program_filter_2026-11-25.md §4.1).
+    # Absent in storage = off.
+    programFilterEnabled: bool = False
+    programFilterColumn: str | None = None
     hasPat: bool = False
     patHint: str | None = Field(
         default=None,
@@ -445,11 +650,29 @@ class AirtableComponentConfigResponse(BaseModel):
             "when no PAT is stored."
         ),
     )
+    patUnreadable: bool = Field(
+        default=False,
+        description=(
+            "True when a token is stored (hasPat) but the server can't read it, "
+            "e.g. it was encrypted with a key this server doesn't have "
+            "(plan_airtable_pat_encryption_2026-12-08.md D8). patHint is then "
+            "null and the widget reads as having no token until it is entered again."
+        ),
+    )
     patUpdatedAt: str | None = Field(
         default=None,
         description="ISO-8601 timestamp of the last PAT change, if any.",
     )
     access_control: dict[str, Any] | None = None
+    field_names: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Read-only. Field ID → current name for every field the stored "
+            "settings reference (plan_airtable_field_ids F1, §5), so the panel "
+            "can label saved IDs without a preview. Never the older names. Empty "
+            "until the server has read this widget's field list."
+        ),
+    )
     search_updates: list[dict[str, Any]] = Field(default_factory=list)
 
 
@@ -464,6 +687,11 @@ class AirtableComponentConfigUpdate(BaseModel):
     `pat` is three-way: omit it (or send `""`) to preserve the stored token,
     send a non-empty string to replace it, or send an explicit `null` to
     clear it.
+
+    `personalizeColumn` / `programFilterColumn` hold a field name or, once
+    the widget saves by ID (plan_airtable_field_ids F9), a field ID; both are
+    plain strings here. `fieldNames` (server-only) and `field_names`
+    (read-only) are not accepted: `extra="forbid"` rejects them with a 422.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -472,6 +700,11 @@ class AirtableComponentConfigUpdate(BaseModel):
     pat: str | None = None
     personalizeEnabled: bool | None = None
     personalizeColumn: str | None = None
+    # Program filter (plan_airtable_program_filter_2026-11-25.md §4.1, D9).
+    # Saving it ON with no field (in this request or already stored) is a
+    # 400 and nothing in this request is written.
+    programFilterEnabled: bool | None = None
+    programFilterColumn: str | None = None
     access_control: dict[str, Any] | None = None
 
 

@@ -95,6 +95,13 @@ from app.services.gridstack_service import (  # noqa: E402
 )
 from app.services.nav_tab_service import create_nav_tab_v2, get_nav_tab_by_document_id  # noqa: E402
 
+# plan_airtable_pat_encryption_2026-12-08.md (P2): this module runs with an
+# encryption key; `AirtableCacheHttpNoKeyTests` re-runs AirtableCacheHttpTests with no key and the flag on
+# (today's behaviour, tokens in clear).
+from tests import _pat_keys as pat_keys  # noqa: E402
+
+setUpModule, tearDownModule = pat_keys.module_key_fixtures()
+
 FAKE_URL = "https://airtable.com/appFAKE00000000AA/tblFAKE00000000BB/viwFAKE00000000CC"
 
 
@@ -792,7 +799,7 @@ class WidgetSchemaHintsServiceTests(unittest.IsolatedAsyncioTestCase):
         """
         settings, fake_cache, _api_patch, cache_patch = self._patched([])
         cache_key = fake_cache.build_key(
-            "widget_schema",
+            "widget_field_list",
             {"base_id": "appFAKE00000000AA", "table_id": "tblFAKE00000000BB"},
         )
         fake_cache.store[cache_key] = {"Website": "url"}  # warmed by a good token
@@ -1944,10 +1951,15 @@ class AirtableCacheHttpTests(_AirtableCacheFixture):
         # is likewise the component ROW's own `.id`, not a raw-blob field —
         # added so the six gated routes can ask `access.is_granted(...)`
         # without a second `_airtable_component_by_link` lookup.
+        # `field_names` (plan_airtable_field_ids FI-2) is the cleaned
+        # `fieldNames` map, field ID to names: not secret and not the raw
+        # blob, kept off `data` only because the browser must not hold it.
+        # `legacy` (FI-5) is a bool off the ROW (`page_content_id is None`).
         self.assertEqual(
             set(AirtableComponentBundle.__dataclass_fields__),
-            {"config", "pat", "data", "widget_type", "component_id"},
+            {"config", "pat", "data", "widget_type", "component_id", "field_names", "legacy"},
         )
+        self.assertNotIn("pat", repr(bundle.field_names))
         self.assertEqual(bundle.widget_type, AIRTABLE_WIDGET_TYPE)
         self.assertIsInstance(bundle.component_id, int)
 
@@ -2191,6 +2203,10 @@ class AirtableCacheHttpTests(_AirtableCacheFixture):
             any("rows" in v for v in fake_cache.store.values() if isinstance(v, dict)),
             "oversized must never be cached as real data",
         )
+
+class AirtableCacheHttpNoKeyTests(pat_keys.NoKeyMixin, AirtableCacheHttpTests):
+    """AirtableCacheHttpTests with no key and the flag on."""
+
 
 
 class PerWidgetRefreshTests(_AirtableCacheFixture):
@@ -4277,6 +4293,19 @@ class WarmKeyAlignmentTests(_AirtableCacheFixture):
     `test_*_is_served_from_the_warmed_entry` case below fails at
     `81ea8f5` (pre-fix) and passes after it.
     """
+
+    def setUp(self) -> None:
+        super().setUp()
+        # These tests count Airtable calls and cache keys of the warm; the
+        # field-ID sync after a config save (plan_airtable_field_ids FI-2)
+        # reads and caches the field list on its own, so it is stubbed out
+        # here (tested in test_airtable_field_id_sync.py).
+        field_ids_read = mock.patch(
+            "app.services.airtable_service.AirtableService.read_field_list_for_sync",
+            new=mock.AsyncMock(return_value=(None, "cache_disabled")),
+        )
+        field_ids_read.start()
+        self.addCleanup(field_ids_read.stop)
 
     _RECORDS = [
         {"id": "r1", "fields": {"Region": "East", "OwnerEmail": "user0@example.com"}},

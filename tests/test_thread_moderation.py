@@ -401,6 +401,29 @@ class NonApprovedIsInert(_ModerationFixture):
             )
             self.assertEqual(resp.status_code, 404, resp.text)
 
+    def test_voters_404_on_pending_and_rejected_for_everyone_author_included(self) -> None:
+        """plan_thread_reactions_list_and_card_body_2026-12-05.md L1: both
+        voters routes, both sides, run `_require_approved` like the vote
+        routes. The author, a plain view grantee and a Hub Admin all get
+        404."""
+        widget, pending, rejected = self._pending_and_rejected("inert-voters")
+        # Real grants, so the 404 comes from `_require_approved`, not the gate.
+        self._grant(email="alice@example.com", node=("component", widget.id), level="view")
+        self._grant(email="viewer@example.com", node=("component", widget.id), level="view")
+        callers = {
+            "author": self._auth("alice@example.com"),
+            "viewer": self._auth("viewer@example.com"),
+            "admin": self._member_auth("admin@example.com"),
+        }
+        for thread in (pending, rejected):
+            comment = self._seed_comment_on(thread)
+            for path in (f"/data/threads/{thread.id}/voters", f"/data/threads/comments/{comment.id}/voters"):
+                for who, headers in callers.items():
+                    for value in (1, -1):
+                        with self.subTest(status=thread.status, path=path, who=who, value=value):
+                            resp = self.client.get(path, params={"value": value}, headers=headers)
+                            self.assertEqual(resp.status_code, 404, resp.text)
+
     def test_update_comment_404_on_pending_and_rejected(self) -> None:
         _widget, pending, rejected = self._pending_and_rejected("inert-update-comment")
         for thread in (pending, rejected):
@@ -970,6 +993,56 @@ class PendingList(_ModerationFixture):
 # ---------------------------------------------------------
 # The history list.
 # ---------------------------------------------------------
+
+
+class ModerationRowsLeaveCardPreviewEmpty(_ModerationFixture):
+    """plan_thread_reactions_list_and_card_body P1 / R6 — Thread Review rows
+    (pending list, history, decide responses) do not carry the card preview,
+    so a post's text never rides along in `content_preview` there."""
+
+    def test_pending_history_and_decide_rows_have_no_preview(self) -> None:
+        widget = self._seed_thread_widget("mod-card-preview")
+        self._grant(email="editor@example.com", node=("component", widget.id), level="edit")
+        headers = self._auth("editor@example.com")
+        body = "PENDING-POST-TEXT " + "lorem ipsum " * 200
+        pending = self._insert_thread(widget.id, status="pending", content=body)
+        decided = self._insert_thread(
+            widget.id,
+            status="approved",
+            content=body,
+            reviewed_by_email="editor@example.com",
+            reviewed_by_name="Editor",
+            reviewed_at=thread_service._utc_now(),
+        )
+
+        for path in ("pending", "history"):
+            resp = self.client.get(f"/data/threads/moderation/{path}", headers=headers)
+            self.assertEqual(resp.status_code, 200, resp.text)
+            items = resp.json()["items"]
+            self.assertTrue(items, path)
+            for row in items:
+                self.assertEqual(row["content_preview"], "", path)
+                self.assertFalse(row["content_truncated"], path)
+                self.assertTrue(row["content_excerpt"], path)  # unchanged
+        self.assertIn(
+            decided.id,
+            {r["id"] for r in self.client.get("/data/threads/moderation/history", headers=headers).json()["items"]},
+        )
+
+        approve = self.client.post(f"/data/threads/{pending.id}/approve", headers=headers)
+        self.assertEqual(approve.status_code, 200, approve.text)
+        self.assertEqual(approve.json()["content_preview"], "")
+        self.assertFalse(approve.json()["content_truncated"])
+
+    def test_widget_list_and_detail_still_carry_the_preview(self) -> None:
+        widget = self._seed_thread_widget("mod-card-preview-list")
+        self._grant(email="editor@example.com", node=("component", widget.id), level="edit")
+        headers = self._auth("editor@example.com")
+        thread = self._insert_thread(widget.id, status="approved", content="# Hello\n\n- a")
+        listing = self.client.get("/data/threads/component/mod-card-preview-list", headers=headers)
+        self.assertEqual(listing.json()["items"][0]["content_preview"], "# Hello\n\n- a")
+        detail = self.client.get(f"/data/threads/{thread.id}", headers=headers)
+        self.assertEqual(detail.json()["content_preview"], "# Hello\n\n- a")
 
 
 class HistoryList(_ModerationFixture):

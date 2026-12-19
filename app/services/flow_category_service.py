@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 
 from app.db_v2.models.category import CategoryV2, FlowCategoryV2, TaskCategoryV2
 from app.db_v2.models.task_flow import BlueprintTaskV2, FlowBlueprintV2
+from app.services.task_flow_knowledge_sync import mark_blueprints
 from app.services.task_flow_notification_service import FlowNotifier, describe_list_change
 from app.services.task_flow_service import (
     TaskFlowError,
@@ -137,6 +138,8 @@ def categories_changed(
         item.last_updated_at = now
         item.last_updated_by = caller_id
     db.flush()
+    # Flows show their blueprint's and blueprint tasks' categories.
+    mark_blueprints(db, sorted(blueprints), "categories_changed")
     notifier = FlowNotifier(db, caller_id)
     for blueprint_id in sorted(blueprint_changes):
         touch_flows_of_blueprint(db, blueprint_id, caller_id=caller_id, now=now)

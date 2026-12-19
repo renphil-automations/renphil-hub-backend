@@ -3,12 +3,56 @@ Centralised application settings loaded from environment variables.
 Uses pydantic-settings so every value is validated at startup.
 """
 
+import base64
+import re
 import ipaddress
 import os
 import threading
 from functools import lru_cache
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_ORDINALS = (
+    "first", "second", "third", "fourth", "fifth",
+    "sixth", "seventh", "eighth", "ninth", "tenth",
+)
+
+
+def parse_encryption_key_list(raw: str | None) -> list[str]:
+    """Split a comma-separated key list: strip each entry, drop empty ones.
+
+    `None`, `""` and whitespace-only all mean "no key"
+    (plan_airtable_pat_encryption_2026-12-08.md §4.1, owner 2026-12-08).
+    """
+    if not raw:
+        return []
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+# An AES-256 key as configured: 32 bytes in url-safe base64, padded (44
+# characters, the last one "="). Strict on purpose: the standard alphabet's
+# "+" and "/", missing padding or stray characters are refused, not repaired.
+_ENCRYPTION_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{43}=$")
+
+
+def decode_encryption_key(key: str) -> bytes:
+    """The 32 raw bytes of an AES-256 key (stripped first), or `ValueError`.
+    The message never contains the key."""
+    key = key.strip()
+    if not _ENCRYPTION_KEY_RE.match(key):
+        raise ValueError("not a 32-byte url-safe base64 key")
+    raw = base64.urlsafe_b64decode(key)
+    if len(raw) != 32:  # pragma: no cover - 43 chars + "=" is always 32 bytes
+        raise ValueError("not a 32-byte url-safe base64 key")
+    return raw
+
+
+def _is_encryption_key(key: str) -> bool:
+    try:
+        decode_encryption_key(key)
+    except ValueError:
+        return False
+    return True
 
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
@@ -32,6 +76,10 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        # A validation error must never repeat the input: for this class the
+        # input is every setting, secrets and the PAT encryption keys
+        # included, and the boot error goes to the deploy log.
+        hide_input_in_errors=True,
     )
 
     # ── App ────────────────────────────────────────────────────────────
@@ -87,17 +135,24 @@ class Settings(BaseSettings):
     # receives the matching public JWKS document.
     #
     # Invalid MCP OAuth configuration (a missing or non-HTTPS issuer outside
-    # loopback, an unparsable client registry, a mapped client without valid
-    # redirect URIs, an unsafe TRUSTED_PROXY_CIDRS, or any invalid hardening
-    # setting below) never stops Hub from starting: start-up logs one ERROR
-    # naming the settings and MCP OAuth fails closed (every MCP OAuth endpoint
-    # answers 503, external MCP clients are refused). See
+    # loopback, an unparsable client registry, a client listed in
+    # MCP_OAUTH_CLIENT_PROVIDERS_JSON that is missing from
+    # MCP_OAUTH_CLIENTS_JSON or has no valid redirect URIs, an unsafe
+    # TRUSTED_PROXY_CIDRS, or any invalid hardening setting below) never stops
+    # Hub from starting: start-up logs one ERROR naming the settings and MCP
+    # OAuth fails closed for every provider, not only the misconfigured one
+    # (every MCP OAuth endpoint answers 503, external MCP clients are
+    # refused). Add a provider's MCP_OAUTH_CLIENTS_JSON entry and its
+    # MCP_OAUTH_CLIENT_PROVIDERS_JSON mapping in the same deploy. See
     # mcp_oauth_hardening.configuration_errors.
     MCP_OAUTH_ENABLED: bool = False
     MCP_OAUTH_ISSUER: str | None = None
     MCP_OAUTH_AUDIENCE: str = "renphil-data-mcp"
     # Exact clients and exact callbacks only; wildcard redirects are rejected.
     MCP_OAUTH_CLIENTS_JSON: str = "{}"
+    # {"<client_id>": "claude" | "chatgpt" | "gemini"}: each key is the exact
+    # client_id used as a key in MCP_OAUTH_CLIENTS_JSON; one client per
+    # provider; the Hub Agent client may not be mapped.
     MCP_OAUTH_CLIENT_PROVIDERS_JSON: str = "{}"
     # Authorization code lifetime, 30..600 s (out of range refuses to start).
     MCP_OAUTH_CODE_TTL_SECONDS: int = Field(default=120, ge=30, le=600)
@@ -184,7 +239,8 @@ class Settings(BaseSettings):
     # than the global ones. Invalid values make MCP OAuth fail closed.
     # "{}" (default): global.
     MCP_OAUTH_PROVIDER_TOKEN_POLICY_JSON: str = "{}"
-    # JSON {"<provider>": <max tool calls per user per UTC day>}, counted on
+    # JSON {"<provider>": <max tool calls per user per day>}, the day being
+    # MCP_DAILY_QUOTA_TIMEZONE's, counted on
     # the live ACL check (when a sid is forwarded) in the shared limiter
     # store. Exceeding it revokes that session's family and denies. "{}"
     # (default): off. This is the HIGH abuse trip-wire, not the everyday
@@ -192,6 +248,19 @@ class Settings(BaseSettings):
     # enforced at the MCP server, so set this well above it, e.g.
     # {"claude": 1000, "chatgpt": 1000, "gemini": 1000}.
     MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON: str = "{}"
+    # IANA time zone whose midnight starts the MCP day: the abuse trip-wire
+    # count, its once-a-day notifications and the "calls today" column of the
+    # Connected AI sessions panel. Set it to the MCP server's
+    # RENPHIL_MCP_DAILY_QUOTA_TIMEZONE so all of them share one day. An
+    # unknown name makes MCP OAuth fail closed (it never falls back to UTC).
+    MCP_DAILY_QUOTA_TIMEZONE: str = "Asia/Beirut"
+    # Dedicated Upstash Redis for the MCP OAuth state (endpoint rate limits,
+    # DPoP proof replay cache, abuse trip-wire counters). Set both to keep it
+    # apart from the Hub's main UPSTASH_REDIS_REST_* database; leave both
+    # empty to use the main one. Only one of the two set is a configuration
+    # error: MCP OAuth fails closed until both are set or both are empty.
+    MCP_OAUTH_UPSTASH_REDIS_REST_URL: str | None = None
+    MCP_OAUTH_UPSTASH_REDIS_REST_TOKEN: str | None = None
 
     @field_validator("MCP_OAUTH_BEARER_PROVIDERS")
     @classmethod
@@ -354,62 +423,65 @@ class Settings(BaseSettings):
     PERMISSIONS_NAME_FIELD: str
     PERMISSIONS_DESCRIPTION_FIELD: str
 
+    # AT_F_* settings are Airtable column names. The defaults match the
+    # production bases; set the env var only to point at a renamed column.
+
     # ── Fundraising (Total Moved & Deployed) fields ───────────────────
-    AT_F_AMOUNT: str
-    AT_F_FISCAL_YEAR: str
-    AT_F_OPP_REC_TYPE: str
-    AT_F_ACCOUNT_NAME: str
+    AT_F_AMOUNT: str = "Amount"
+    AT_F_FISCAL_YEAR: str = "Fiscal Year"
+    AT_F_OPP_REC_TYPE: str = "Opportunity Record Type"
+    AT_F_ACCOUNT_NAME: str = "Account Name"
 
     # ── Fund & Program Tracker fields ─────────────────────────────────
-    AT_F_EXCLUDE_FROM_LISTS: str
-    AT_F_EXCLUDE_FROM_REPORTING: str
-    AT_F_STATUS: str
-    AT_F_FUND_STATUS: str
-    AT_F_SUB_TRACK_OF: str
-    AT_F_SHARE_PUBLICLY: str
-    AT_F_ONBOARDING_STATUS: str
-    AT_F_ADD_TO_SHAREABLE_DOC: str
-    AT_F_NAME: str
-    AT_F_SCOPING_PROP_OVERVIEW: str
-    AT_F_INITIATIVE_TYPE: str
-    AT_F_FOCUS_AREAS: str
-    AT_F_PROGRAM_LEAD_FELLOW: str
-    AT_F_DAYS_UNTIL_DEADLINE: str
-    AT_F_SUBMISSION_EXTENSION: str
-    AT_F_REPORTING_LEAD: str
-    AT_F_REPORT_COMPLETE: str
-    AT_F_FLAG_FOR_DISCUSSION: str
-    AT_F_PROGRAM_NAME: str
-    AT_F_CHECKIN_HISTORY: str
-    AT_F_CHECKIN_REPORTING_PERIOD: str
-    AT_F_CLUSTER: str
+    AT_F_EXCLUDE_FROM_LISTS: str = "Exclude from lists"
+    AT_F_EXCLUDE_FROM_REPORTING: str = "Exclude from Reporting"
+    AT_F_STATUS: str = "Status"
+    AT_F_FUND_STATUS: str = "Fund Status"
+    AT_F_SUB_TRACK_OF: str = "Sub-Track Of"
+    AT_F_SHARE_PUBLICLY: str = "Can we talk about it publicly"
+    AT_F_ONBOARDING_STATUS: str = "Onboarding status"
+    AT_F_ADD_TO_SHAREABLE_DOC: str = "Add to New Shareable Doc"
+    AT_F_NAME: str = "Name"
+    AT_F_SCOPING_PROP_OVERVIEW: str = "Scoping Proposal / Fund Overview"
+    AT_F_INITIATIVE_TYPE: str = "Initiative Type"
+    AT_F_FOCUS_AREAS: str = "Focus Area(s)"
+    AT_F_PROGRAM_LEAD_FELLOW: str = "Program Lead/Fellow"
+    AT_F_DAYS_UNTIL_DEADLINE: str = "Days Until Deadline"
+    AT_F_SUBMISSION_EXTENSION: str = "Submission Extension"
+    AT_F_REPORTING_LEAD: str = "Reporting Lead"
+    AT_F_REPORT_COMPLETE: str = "Report Complete?"
+    AT_F_FLAG_FOR_DISCUSSION: str = "Flag for Discussion?"
+    AT_F_PROGRAM_NAME: str = "Program Name"
+    AT_F_CHECKIN_HISTORY: str = "Check-In History"
+    AT_F_CHECKIN_REPORTING_PERIOD: str = "Check-In Reporting Period"
+    AT_F_CLUSTER: str = "Cluster"
     AT_F_CLUSTER_NAME: str = "Name"
-    AT_F_DASHBOARD_DISPLAY: str
-    AT_F_FOLLOWUP_INDICATED: str
-    AT_F_DEADLINE: str
-    AT_F_REVIEW_UNTIL: str
-    AT_F_PERIOD: str
+    AT_F_DASHBOARD_DISPLAY: str = "Dashboard Display"
+    AT_F_FOLLOWUP_INDICATED: str = "Followup Indicated"
+    AT_F_DEADLINE: str = "Deadline"
+    AT_F_REVIEW_UNTIL: str = "Review Until (from Check-In Reporting Period)"
+    AT_F_PERIOD: str = "Period"
 
     # Primary-key field name shared by every Airtable table looked up by ID.
     AIRTABLE_ID_FIELD: str = "Id"
 
     # ── Announcements fields ──────────────────────────────────────────
-    AT_F_ANN_TITLE: str
-    AT_F_ANN_CONTENT: str
-    AT_F_ANN_AUTHOR_EMAIL: str
-    AT_F_ANN_CATEGORY: str
-    AT_F_ANN_ATTACHMENTS: str
-    AT_F_ANN_REVIEWER_COMMENTS: str
-    AT_F_ANN_PRIORITY: str
-    AT_F_ANN_APPROVED: str
-    AT_F_ANN_STATUS: str
-    AT_F_ANN_PUBLISH_TIME: str
-    AT_F_ANN_EXPIRATION_TIME: str
-    AT_F_ANN_APPROVED_BY: str
+    AT_F_ANN_TITLE: str = "Title"
+    AT_F_ANN_CONTENT: str = "Content"
+    AT_F_ANN_AUTHOR_EMAIL: str = "Author Email"
+    AT_F_ANN_CATEGORY: str = "Category"
+    AT_F_ANN_ATTACHMENTS: str = "Attachments"
+    AT_F_ANN_REVIEWER_COMMENTS: str = "Reviewer Comments"
+    AT_F_ANN_PRIORITY: str = "Priority"
+    AT_F_ANN_APPROVED: str = "Approved"
+    AT_F_ANN_STATUS: str = "Status"
+    AT_F_ANN_PUBLISH_TIME: str = "Publish Time"
+    AT_F_ANN_EXPIRATION_TIME: str = "Expiration Time"
+    AT_F_ANN_APPROVED_BY: str = "Approved By"
 
     # ── Feedbacks fields ───────────────────────────────────────────────
-    AT_F_FEEDBACK_FROM: str
-    AT_F_FEEDBACK_MESSAGE: str
+    AT_F_FEEDBACK_FROM: str = "From"
+    AT_F_FEEDBACK_MESSAGE: str = "Message"
     AT_F_FEEDBACK_SOURCE: str = "Source"
     AT_F_FEEDBACK_IMPRESSION: str = "Impression"
     AT_F_FEEDBACK_MESSAGE_ID: str = "Message ID"
@@ -417,70 +489,70 @@ class Settings(BaseSettings):
     AT_F_FEEDBACK_RESPONSE: str = "Response"
 
     # ── Tickets fields ────────────────────────────────────────────────
-    AT_F_TICKET_TITLE: str
-    AT_F_TICKET_DESCRIPTION: str
-    AT_F_TICKET_STATUS: str
-    AT_F_TICKET_ASSIGNEE: str
-    AT_F_TICKET_ASSIGNED_BY: str
-    AT_F_TICKET_SOURCE: str
-    AT_F_TICKET_CREATED_DATE: str
-    AT_F_TICKET_DUE_DATE: str
-    AT_F_TICKET_LAST_UPDATED: str
-    AT_F_TICKET_LAST_UPDATED_BY: str
-    AT_F_TICKET_COMMENTS: str
-    AT_F_TICKET_PARENT_LINK: str
+    AT_F_TICKET_TITLE: str = "Title"
+    AT_F_TICKET_DESCRIPTION: str = "Description"
+    AT_F_TICKET_STATUS: str = "Status"
+    AT_F_TICKET_ASSIGNEE: str = "Assignee"
+    AT_F_TICKET_ASSIGNED_BY: str = "Assigned By"
+    AT_F_TICKET_SOURCE: str = "Source"
+    AT_F_TICKET_CREATED_DATE: str = "Created Date"
+    AT_F_TICKET_DUE_DATE: str = "Due Date"
+    AT_F_TICKET_LAST_UPDATED: str = "Last Updated"
+    AT_F_TICKET_LAST_UPDATED_BY: str = "Last Updated By"
+    AT_F_TICKET_COMMENTS: str = "Comments"
+    AT_F_TICKET_PARENT_LINK: str = "Parent Ticket"
 
     # ── Grant Application Resources fields ────────────────────────────
-    AT_F_GAR_DOCUMENT: str | None = None
-    AT_F_GAR_DOCUMENT_URL: str | None = None
-    AT_F_GAR_NOTES: str | None = None
-    AT_F_GAR_ENTITY: str | None = None
-    AT_F_GAR_TABS: str | None = None
+    AT_F_GAR_DOCUMENT: str = "Document"
+    AT_F_GAR_DOCUMENT_URL: str = "Document URL"
+    AT_F_GAR_NOTES: str = "Notes"
+    AT_F_GAR_ENTITY: str = "Entity"
+    AT_F_GAR_TABS: str = "Tabs"
 
     # ── Finance Links fields ──────────────────────────────────────────
-    AT_F_FL_DOCUMENT: str
-    AT_F_FL_DOCUMENT_URL: str
+    AT_F_FL_DOCUMENT: str = "Document"
+    AT_F_FL_DOCUMENT_URL: str = "Document URL"
 
     # ── Office Spaces fields ──────────────────────────────────────────
-    AT_F_OS_BRANCH: str
-    AT_F_OS_ADDRESS: str
-    AT_F_OS_DETAILS: str
+    AT_F_OS_BRANCH: str = "Branch"
+    AT_F_OS_ADDRESS: str = "Address"
+    AT_F_OS_DETAILS: str = "Details"
 
     # ── Google Docs Tabs fields ───────────────────────────────────────
-    AT_F_GDT_UI_PAGE: str
+    AT_F_GDT_UI_PAGE: str = "UI Page"
 
     # ── Quick Links fields ────────────────────────────────────────────
-    AT_F_QL_ANCHOR_TEXT: str
-    AT_F_QL_URL: str
-    AT_F_QL_EMAIL: str
-    AT_F_QL_ACTION: str
-    AT_F_QL_QUICK_ACTIONS_LINK: str
+    AT_F_QL_ANCHOR_TEXT: str = "Anchor Text"
+    AT_F_QL_URL: str = "URL"
+    AT_F_QL_EMAIL: str = "Email"
+    AT_F_QL_ACTION: str = "Action"
+    AT_F_QL_QUICK_ACTIONS_LINK: str = "Quick Actions"
 
     # ── Quick Actions fields ──────────────────────────────────────────
-    AT_F_QA_ACTION: str
+    AT_F_QA_ACTION: str = "Action"
 
     # ── Partnerships Links fields ─────────────────────────────────────
-    AT_F_PL_TEXT: str
-    AT_F_PL_LINK: str
-    AT_F_PL_CATEGORY: str
-    AT_F_PL_TYPE: str
+    AT_F_PL_TEXT: str = "Text"
+    AT_F_PL_LINK: str = "Link"
+    AT_F_PL_CATEGORY: str = "Category"
+    AT_F_PL_TYPE: str = "Type"
 
     # ── Policy Links fields ───────────────────────────────────────────
-    AT_F_POL_TEXT: str | None = None
-    AT_F_POL_URL: str | None = None
+    AT_F_POL_TEXT: str = "Text"
+    AT_F_POL_URL: str = "URL"
 
     # ── Events Quick Links fields ───────────────────────────────────
-    AT_F_EQL_TITLE: str | None = None
-    AT_F_EQL_ANCHOR_TEXT: str | None = None
-    AT_F_EQL_TYPE: str | None = None
-    AT_F_EQL_URL: str | None = None
-    AT_F_EQL_EMAIL: str | None = None
+    AT_F_EQL_TITLE: str = "Title"
+    AT_F_EQL_ANCHOR_TEXT: str = "Anchor Text"
+    AT_F_EQL_TYPE: str = "Type"
+    AT_F_EQL_URL: str = "URL"
+    AT_F_EQL_EMAIL: str = "Email"
 
     # ── Finance Quick Links fields ──────────────────────────────────
-    AT_F_FQL_ANCHOR_TEXT: str | None = None
-    AT_F_FQL_URL: str | None = None
-    AT_F_FQL_ENTITY: str | None = None
-    AT_F_FQL_TABS: str | None = None
+    AT_F_FQL_ANCHOR_TEXT: str = "Anchor Text"
+    AT_F_FQL_URL: str = "URL"
+    AT_F_FQL_ENTITY: str = "Entity"
+    AT_F_FQL_TABS: str = "Tabs"
 
     # ── Comms Quick Links fields ────────────────────────────────────
     AT_F_CQL_ANCHOR_TEXT: str = "Anchor Text"
@@ -495,25 +567,27 @@ class Settings(BaseSettings):
     AT_F_HRQL_EMAIL: str = "Email"
 
     # ── RenPhil Due Diligence Links fields ────────────────────────
-    AT_F_DDL_ANCHOR_TEXT: str | None = None
-    AT_F_DDL_URL: str | None = None
-    AT_F_DDL_ENTITY: str | None = None
-    AT_F_DDL_TABS: str | None = None
+    AT_F_DDL_ANCHOR_TEXT: str = "Anchor Text"
+    AT_F_DDL_URL: str = "URL"
+    AT_F_DDL_ENTITY: str = "Entity"
+    AT_F_DDL_TABS: str = "Tabs"
 
     # ── Board Member List fields ─────────────────────────────────────
-    AT_F_BM_TITLE: str | None = None
-    AT_F_BM_FULL_NAME: str | None = None
-    AT_F_BM_ROLE: str | None = None
-    AT_F_BM_ORGANIZATION: str | None = None
-    AT_F_BM_CONTACT: str | None = None
-    AT_F_BM_ENTITY: str | None = None
-    AT_F_BM_TABS: str | None = None
+    AT_F_BM_TITLE: str = "Title"
+    AT_F_BM_FULL_NAME: str = "Full Name"
+    AT_F_BM_ROLE: str = "Role"
+    AT_F_BM_ORGANIZATION: str = "Organization"
+    AT_F_BM_CONTACT: str = "Contact"
+    AT_F_BM_ENTITY: str = "Entity"
+    AT_F_BM_TABS: str = "Tabs"
     # ── Organization Info fields ────────────────────────────────
-    AT_F_OI_TITLE: str | None = None
-    AT_F_OI_CONTENT: str | None = None
-    AT_F_OI_ENTITY: str | None = None
-    AT_F_OI_TABS: str | None = None    # ── Onboarding Checklist fields ──────────────────────────────────
-    AT_F_OC_MASTER_LIST_FUNDS_SUBPROGRAMS: str
+    AT_F_OI_TITLE: str = "Title"
+    AT_F_OI_CONTENT: str = "Content"
+    AT_F_OI_ENTITY: str = "Entity"
+    AT_F_OI_TABS: str = "Tabs"
+
+    # ── Onboarding Checklist fields ──────────────────────────────────
+    AT_F_OC_MASTER_LIST_FUNDS_SUBPROGRAMS: str = "Master List of Funds & Sub-Programs"
     # ══════════════════════════════════════════════════════════════════
     # Slack webhook
     # ══════════════════════════════════════════════════════════════════
@@ -710,6 +784,72 @@ class Settings(BaseSettings):
     # sharing one marker between both paths.
     AIRTABLE_CACHE_REFRESH_NEGATIVE_TTL_SECONDS: int = 900
 
+    # ── Airtable field IDs (plan_airtable_field_ids_2026-11-26.md F15) ──
+    # While on, the server converts a widget's saved field NAMES to field
+    # IDs (`sync_field_ids`) and the canvas save translates names from old
+    # tabs to any ID `fieldNames` knows. OFF by default and kept off until
+    # the frontend that understands IDs is deployed (§6, deploy order): the
+    # old frontend would show `fldXXX`. Off, nothing is converted, but
+    # `fieldNames` is still kept current. Turning it off again stops new
+    # conversions; it does not turn IDs back into names (F16: the reverse
+    # script, FI-5). Read where used, never captured at import.
+    AIRTABLE_FIELD_ID_CONVERSION: bool = False
+    # The field-ID hook in POST /data/airtable/cache/refresh (FI-5,
+    # design_airtable_field_ids_fi5_refresh_hook_2026-12-01.md §3): after
+    # each widget's cache warm, keep its `fieldNames` current and, while
+    # AIRTABLE_FIELD_ID_CONVERSION is on, convert it (the hook follows that
+    # flag like every other trigger). Off: the refresh behaves exactly as
+    # before FI-5; reads and config saves keep their own triggers. Read
+    # where used, never captured at import.
+    AIRTABLE_FIELD_ID_SYNC_ON_REFRESH: bool = True
+    # The hook re-reads a widget's cached field list live (its own token)
+    # once the list is older than this, so a renamed field's new name shows
+    # within about this long plus one refresh pass, whatever
+    # AIRTABLE_SCHEMA_CACHE_TTL_SECONDS is. Only for a widget with a
+    # `fieldNames` record. 0 re-reads on every pass (for a live test only:
+    # one schema call per base per pass).
+    AIRTABLE_FIELD_LIST_MAX_AGE_SECONDS: int = 3600
+
+    # ── Airtable widget token encryption (plan_airtable_pat_encryption_2026-12-08.md) ──
+    # Comma-separated AES-256 keys (32 random bytes, url-safe base64: 44
+    # characters ending in "="), one set per environment (D1). The cipher is
+    # AES-256-GCM (D2, see app/helpers/secret_box.py). The first key encrypts new widget tokens, every key
+    # decrypts (D2: add a new key first to rotate). Empty or unset = no key:
+    # new tokens are stored in clear, allowed only while
+    # AIRTABLE_PAT_ALLOW_CLEAR is on. A malformed entry fails the boot.
+    # Read through `app.helpers.secret_box` at call time, never captured at
+    # import. Never log this value.
+    AIRTABLE_PAT_ENCRYPTION_KEYS: str | None = None
+    # While on, a widget token stored in clear is read as is and, with no key
+    # set, new tokens are stored in clear (D5). Turned off per environment
+    # after its migration; off requires a key (the boot fails without one).
+    AIRTABLE_PAT_ALLOW_CLEAR: bool = True
+
+    @property
+    def airtable_pat_encryption_keys(self) -> list[str]:
+        """Parsed AIRTABLE_PAT_ENCRYPTION_KEYS: stripped, empty entries dropped."""
+        return parse_encryption_key_list(self.AIRTABLE_PAT_ENCRYPTION_KEYS)
+
+    @model_validator(mode="after")
+    def _check_airtable_pat_encryption(self) -> "Settings":
+        # Messages name the setting and the entry's position, never the
+        # value or any part of it.
+        keys = self.airtable_pat_encryption_keys
+        for index, key in enumerate(keys):
+            if not _is_encryption_key(key):
+                position = _ORDINALS[index] if index < len(_ORDINALS) else f"number {index + 1}"
+                raise ValueError(
+                    f"AIRTABLE_PAT_ENCRYPTION_KEYS: the {position} key is not a valid "
+                    "AES-256 key (expected 32 random bytes in url-safe base64: 44 "
+                    "characters ending in \"=\")"
+                )
+        if not keys and not self.AIRTABLE_PAT_ALLOW_CLEAR:
+            raise ValueError(
+                "AIRTABLE_PAT_ENCRYPTION_KEYS is required once clear tokens are no longer "
+                "allowed (AIRTABLE_PAT_ALLOW_CLEAR=false)"
+            )
+        return self
+
     # ── Airtable widget lock-contention retry (no-live-fallback callers) ──
     # Metric/Chart widgets have no live fallback: a base-lock loss to a
     # sibling widget on the same base used to return `available=false` on the
@@ -741,6 +881,17 @@ class Settings(BaseSettings):
     # Schema churns far less than rows, so it gets its own, much longer TTL
     # rather than riding the row cache's 30-minute one.
     AIRTABLE_SCHEMA_CACHE_TTL_SECONDS: int = 21_600   # 6h
+
+    # How long a widget remembers that a field it names was confirmed
+    # DELETED in Airtable (plan_airtable_field_ids §4.4). Much longer than
+    # AIRTABLE_CACHE_NEGATIVE_TTL_SECONDS, which is how long "there after
+    # all" is remembered: a deletion rarely reverses, and forgetting it
+    # every minute meant a widget went back to a wrong number (a Metric sum
+    # of 0) whenever the next schema read failed. Longer than the cache
+    # refresh hook's hourly pass, so each pass's fresh list renews it. It ends early as
+    # soon as any field list has the field again (restored from Airtable's
+    # trash) or an editor removes the reference.
+    AIRTABLE_DELETED_FIELD_MEMORY_SECONDS: int = 21_600   # 6h
 
     # Hard cap on rows shipped in ONE /rows/full response, checked AFTER
     # personalization and projection (§2.4). Past it the endpoint reports
@@ -780,6 +931,10 @@ class Settings(BaseSettings):
     AGENT_API_URL: str | None = None
     AGENT_SYNC_TOKEN: str | None = None
     AGENT_MODELS_TIMEOUT_SECONDS: float = Field(default=45.0, ge=1.0, le=120.0)
+    # Send flow blueprint / Task Flow changes to the Agent as they commit
+    # (app/services/task_flow_knowledge_sync.py). Off: only the Agent's
+    # periodic reconciliation updates them.
+    TASK_FLOW_KNOWLEDGE_SYNC_ENABLED: bool = True
 
     # ══════════════════════════════════════════════════════════════════
     # Tab / SBN-node locking (plan_access_control_algorithm_2026-08-27.md §6.6)

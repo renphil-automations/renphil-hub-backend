@@ -5,12 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Annotated, Callable
 
 import anyio
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -23,8 +24,11 @@ from app.services.access_visibility_service import list_visible_nodes, resolve_v
 from app.services.agent_identity import AgentIdentity, require_agent_identity
 from app.services import mcp_oauth_hardening as hardening
 from app.services import mcp_oauth_rate_limit as rate_limit
+from app.services import mcp_day
+from app.services.mcp_anomaly_notifications import notify_session_ended_for_anomaly
 from app.services.mcp_access_policy import EXTERNAL_PROVIDERS, EXTERNAL_TOOL_NAMES, admit_client, load_approved_clients
 from app.services.rbac_graph_service import RbacClosures, held_assignments
+from app.services.task_flow_knowledge_documents import authorized_document_ids
 from app.services.user_db_service import find_user_by_email
 
 
@@ -288,7 +292,9 @@ async def _count_external_mcp_call(sid: str | None, client_id: str | None, email
     Active only for a provider listed in
     ``MCP_OAUTH_ANOMALY_DAILY_CALL_LIMIT_JSON`` and only when the Agent
     forwards the token's ``sid`` (``X-RenPhil-MCP-Sid``). Counted in the
-    shared MCP OAuth limiter store under a key bound to the UTC day; the user
+    shared MCP OAuth limiter store under a key bound to the MCP day
+    (``MCP_DAILY_QUOTA_TIMEZONE``: the day of the MCP server's query quota
+    and the sessions panel); the user
     is a keyed HMAC digest. No store, or a store failure, is a 503 (fail
     closed, same posture as the OAuth limiters). Returns ``"exceeded"`` when
     the limit is passed; the endpoint then revokes the family and denies.
@@ -315,7 +321,12 @@ async def _count_external_mcp_call(sid: str | None, client_id: str | None, email
     from app.routers.mcp_oauth import _rate_limit_store
 
     now = datetime.now(timezone.utc)
-    midnight = datetime(now.year, now.month, now.day, tzinfo=timezone.utc) + timedelta(days=1)
+    try:
+        local_day = mcp_day.local_day(now, settings)
+        midnight = mcp_day.next_day_start(now, settings)
+    except mcp_day.McpDayTimezoneInvalid:
+        logger.warning("MCP tool call denied: category=mcp_day_timezone_invalid")
+        raise unavailable from None
     try:
         store = _rate_limit_store(settings)
         if store is None:
@@ -324,7 +335,7 @@ async def _count_external_mcp_call(sid: str | None, client_id: str | None, email
         environment = rate_limit._digest(key, "issuer:" + str(getattr(settings, "MCP_OAUTH_ISSUER", "") or ""))[:16]
         user = rate_limit._digest(key, "user:" + email.strip().lower())[:40]
         check = rate_limit.Check(
-            key=f"renphil:mcp-oauth:rl:v1:{environment}:mcp-daily:{provider}:{user}:{now:%Y%m%d}",
+            key=f"renphil:mcp-oauth:rl:v1:{environment}:mcp-daily:{provider}:{user}:{local_day:%Y%m%d}",
             limit=limit,
             # Outlives the day it counts; the key itself names the day.
             window=int((midnight - now).total_seconds()) + 3600,
@@ -367,8 +378,8 @@ def _require_live_mcp_session(
       knows the caller is an external client from the verified ``client_id``
       the Agent already sends, so a missing ``sid`` fails closed.
     * Anomaly (after the live check, so only admitted calls count): over the
-      daily limit -> revoke this family (``anomaly``), call the notification
-      hook, deny.
+      daily limit -> revoke this family (``anomaly``), notify the person and
+      the Hub Admins in the bell (once per person, app and day), deny.
     The Hub Agent's own client is never subject to either check.
     """
     if client_kind not in EXTERNAL_PROVIDERS:
@@ -401,7 +412,10 @@ def _require_live_mcp_session(
             "anomaly_limit_exceeded", level=logging.WARNING, category="anomaly",
             client_kind=client_kind, client_id=client_id, user=user, **_session_fields(sid),
         )
-        hardening.notify_user_of_anomaly(provider=client_kind, subject_digest=user, family_digest=hardening.family_ref(sid))
+        limit = hardening.anomaly_limit(get_settings(), client_kind)
+        notify_session_ended_for_anomaly(
+            db, provider=client_kind, email=email, limit=limit if isinstance(limit, int) else None,
+        )
         raise _mcp_session_denied("anomaly", client_kind, client_id, user=user, sid=sid)
 
 
@@ -439,3 +453,34 @@ def get_verified_granted_nodes(
     if client_kind is not None:
         response["client_kind"] = client_kind
     return response
+
+
+class TaskFlowDocumentAccessRequest(BaseModel):
+    document_ids: list[str] = Field(..., max_length=200)
+
+
+@router.post("/task-flow-documents", include_in_schema=False)
+def authorize_task_flow_documents(
+    body: TaskFlowDocumentAccessRequest,
+    identity: AgentIdentity = Depends(require_agent_identity),
+    db: Session = Depends(get_db_v2),
+) -> dict[str, object]:
+    """Which Task Flow / flow blueprint documents this user may see now.
+
+    The Agent calls this for every retrieved flow or blueprint chunk before
+    it reaches an answer, so ownership, assignment, component grants and
+    deletions take effect immediately, whatever the vectors still say.
+    Everything is resolved from Postgres; the signed role snapshot is not
+    used. Unknown, malformed or forbidden ids are simply not returned.
+    """
+    hub_user = _signed_in_hub_user(db, identity.email)
+    closures = RbacClosures(db)
+    current = CurrentHubUser(
+        info=UserInfo(email=identity.email, name=hub_user.name or "Hub user", roles=[]),
+        hub_user_id=hub_user.id,
+        email=identity.email,
+    )
+    admin = is_hub_admin(db, current, closures=closures)
+    access = resolve_viewer_access(db, hub_user.id, is_admin=admin, closures=closures)
+    allowed = authorized_document_ids(db, body.document_ids, hub_user_id=hub_user.id, access=access)
+    return {"email": identity.email, "allowed_document_ids": allowed}

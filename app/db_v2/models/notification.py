@@ -22,6 +22,9 @@ from app.db_v2.database import BaseV2
 NOTIFICATION_CATEGORY_THREADS = "threads"
 NOTIFICATION_CATEGORY_TASKS = "tasks"
 NOTIFICATION_CATEGORY_AIRTABLE_SYNC = "airtable_sync"
+# An AI app connection (MCP) ended by the abuse trip-wire
+# (app/services/mcp_anomaly_notifications.py).
+NOTIFICATION_CATEGORY_AI_CONNECTIONS = "ai_connections"
 
 
 class NotificationV2(BaseV2):

@@ -1012,6 +1012,7 @@ def update_settings(
     current_user: UserInfo = Depends(require_bot_management_admin),
     db: Session = Depends(get_db_v2),
 ):
+    _refuse_view_as(http_request, "change bot settings")
     active_model_key = request.active_model_key.strip().lower()
     if not active_model_key:
         raise HTTPException(status_code=422, detail="active_model_key is required")
@@ -1075,9 +1076,11 @@ def update_settings(
 
 @router.post("/settings/reset")
 def reset_settings(
+    http_request: Request,
     current_user: UserInfo = Depends(require_bot_management_admin),
     db: Session = Depends(get_db_v2),
 ):
+    _refuse_view_as(http_request, "reset bot settings")
     defaults = _normalized_settings(_default_version(db).settings)
     _refuse_if_edited_by_another_admin(
         current_user, before=_normalized_settings(_active_version(db).settings), after=defaults,
@@ -1147,8 +1150,10 @@ def get_settings_lock(current_user: UserInfo = Depends(require_bot_management_ad
 
 
 @router.post("/settings/lock")
-def acquire_settings_lock(current_user: UserInfo = Depends(require_bot_management_admin)):
-    """Take (or refresh while editing) the settings edit lock."""
+def acquire_settings_lock(http_request: Request, current_user: UserInfo = Depends(require_bot_management_admin)):
+    """Take (or refresh while editing) the settings edit lock. Refused under
+    View As, which is view-only (releasing the lock stays allowed)."""
+    _refuse_view_as(http_request, "edit bot settings")
     granted, holder = edit_lock.acquire(current_user)
     if not granted and holder is not None:
         raise HTTPException(
@@ -1288,8 +1293,7 @@ def revoke_mcp_user_sessions(
     is enabled. Returns ``{"revoked": <families newly revoked>}``.
     """
     headers = {"Cache-Control": "no-store", "Vary": "Authorization"}
-    if any(request.query_params.get(key) for key in ("view_as", "view_as_from", "view_as_role", "view_as_scope", "anonymous")):
-        raise HTTPException(403, "Exit View As to revoke MCP sessions.", headers=headers)
+    _refuse_view_as(request, "revoke MCP sessions")
     response.headers.update(headers)
     if user_id < 1:
         raise HTTPException(422, "Invalid user id.")
@@ -1317,11 +1321,11 @@ _VIEW_AS_PARAMS = ("view_as", "view_as_from", "view_as_role", "view_as_scope", "
 _NO_STORE = {"Cache-Control": "no-store", "Vary": "Authorization"}
 # Upper bound on GET /mcp/sessions (most recently used first).
 MCP_SESSIONS_LIST_LIMIT = 500
-_SESSIONS_TIMEZONE = "Asia/Beirut"
 
 
 def _refuse_view_as(request: Request, action: str) -> None:
-    """Same rule as revoke-sessions: any View As parameter is a 403."""
+    """View As is view-only: any View As parameter on a write (settings save,
+    reset, edit lock, session revoke) or on the sessions list is a 403."""
     if any(request.query_params.get(key) for key in _VIEW_AS_PARAMS):
         raise HTTPException(403, f"Exit View As to {action}.", headers=_NO_STORE)
 
@@ -1346,25 +1350,29 @@ def _mcp_provider_by_client(app_settings) -> dict[str, str]:
     return providers
 
 
-def _beirut_day_start(now: datetime) -> datetime:
-    local = now.astimezone(ZoneInfo(_SESSIONS_TIMEZONE))
-    return local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
-
-
 def _mcp_calls_today(db: Session, pairs: set[tuple[str, str]], now: datetime) -> dict[tuple[str, str], int] | None:
-    """External MCP tool calls today (Asia/Beirut day) per (email, provider).
+    """External MCP tool calls today (the MCP day, ``MCP_DAILY_QUOTA_TIMEZONE``)
+    per (email, provider).
 
     Source: the bot_telemetry_runs row the MCP server writes per tool call
     (kind = 'mcp', actor_kind = 'mcp_<provider>', actor_email = the token
     email). Telemetry records the user and the provider but not the client
     ID or the session, so this is the user's count for that provider across
     all of their sessions with it. ``None`` when the telemetry cannot be read
-    (absent table, outage): the caller then reports null, never 0.
+    (absent table, outage) or the MCP day's time zone is invalid: the caller
+    then reports null, never 0.
     """
     from sqlalchemy import bindparam
 
+    from app.services import mcp_day
+
     if not pairs:
         return {}
+    try:
+        since = mcp_day.day_start(now, get_app_settings())
+    except mcp_day.McpDayTimezoneInvalid:
+        logger.warning("MCP session call counts unavailable: MCP_DAILY_QUOTA_TIMEZONE is invalid")
+        return None
     emails = sorted({email for email, _ in pairs})
     actor_kinds = sorted({_MCP_PROVIDER_ACTOR_KINDS[provider] for _, provider in pairs})
     statement = text(
@@ -1375,7 +1383,7 @@ def _mcp_calls_today(db: Session, pairs: set[tuple[str, str]], now: datetime) ->
         "GROUP BY LOWER(runs.actor_email), runs.actor_kind"
     ).bindparams(bindparam("actor_kinds", expanding=True), bindparam("emails", expanding=True))
     try:
-        rows = db.execute(statement, {"actor_kinds": actor_kinds, "emails": emails, "since": _beirut_day_start(now)}).mappings().all()
+        rows = db.execute(statement, {"actor_kinds": actor_kinds, "emails": emails, "since": since}).mappings().all()
     except SQLAlchemyError as exc:
         db.rollback()
         logger.warning("MCP session call counts unavailable: %s", type(exc).__name__)
@@ -1407,7 +1415,8 @@ def list_mcp_sessions(
     families that are unrevoked and inside both lifetimes; at most
     ``MCP_SESSIONS_LIST_LIMIT`` (``truncated`` says whether more exist).
     ``calls_today`` is the user's external tool calls with that provider
-    today (Asia/Beirut), from MCP telemetry, or null when unavailable.
+    today (the MCP day, ``MCP_DAILY_QUOTA_TIMEZONE``), from MCP telemetry, or
+    null when unavailable.
     """
     _refuse_view_as(request, "view MCP sessions")
     response.headers.update(_NO_STORE)
