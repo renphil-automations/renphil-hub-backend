@@ -934,15 +934,19 @@ class TestUserResolutions(SyncFixture):
 
     def test_assign_default_never_stacks_on_a_held_pair(self) -> None:
         self.tables[T_ROLES]["records"] = [r for r in self.tables[T_ROLES]["records"] if r["fields"]["Employee Record ID"] != "recU1"]
+        self.run_sync()  # Ada holds nothing: asked
+        item = self.item("no_program_roles", "recU1")
+        # She gets the pair (a sign-in) before the answer.
         self.db.add(RoleAssignmentV2(user_id=self.ada, role_id=self.user_role.id, scope_id=self.hub_scope, source="default", created_at=_now()))
         self.db.commit()
-        self.run_sync()
-        self.resolved_ok(self.item("no_program_roles", "recU1").id, "assign_default")
+        self.resolved_ok(item.id, "assign_default")
         self.assertEqual(self.assignments(self.ada), {(self.user_role.id, self.hub_scope, "default")})
         self.assertEqual(self.user_by_rid("recU1").id, self.ada)
         self.assertEqual([l.action for l in self.logs()], ["linked", "default_already_held", "item_resolved"])
-        self.run_sync()  # asked again, but the answer is remembered: nothing reopens
+        run = self.run_sync()  # she holds the pair: not asked (MW46), nothing given
         self.assertEqual(self.items(rid="recU1"), [])
+        self.assertNotIn("items_remembered", run.summary["steps"]["users"])
+        self.assertEqual(self.assignments(self.ada), {(self.user_role.id, self.hub_scope, "default")})
 
     def test_admin_removing_the_sync_default_is_respected(self) -> None:
         self.run_sync()

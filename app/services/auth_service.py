@@ -293,6 +293,8 @@ class AuthService:
             name=name,
             picture=picture,
             roles=roles,
+            given_name=id_info.get("given_name") or None,
+            family_name=id_info.get("family_name") or None,
         ), frontend_redirect_uri
 
     # ── JWT helpers ────────────────────────────────────────────────────

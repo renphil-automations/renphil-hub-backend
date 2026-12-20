@@ -88,6 +88,7 @@ HUB_CHANGE_KINDS = frozenset(
         "assignment_hub_removed",  # 2W-7
         "assignment_hub_added",  # 2W-8
         "assignment_hub_moved",  # 2W-8
+        "user_hub_added",  # a person made in the Hub (middleware plan §5.9)
     }
 )
 

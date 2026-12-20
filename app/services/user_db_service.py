@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from app.db_v2.models.user import UserV2
 from app.models.airtable import UserRecord, UserUpdate
+from app.services import user_names
 
 logger = logging.getLogger(__name__)
 
@@ -193,6 +194,14 @@ def update_user_by_work_email(
     for field, value in data.items():
         column = _COLUMN_BY_FIELD[field]
         setattr(row, column, _coerce_value(field, value))
+    # Middleware plan MW48: a person made in the Hub (no Airtable record)
+    # whose First and Last Name are both set is named "First Last". Only
+    # when this update touched one of the two, and never a linked person
+    # (their names are Airtable's).
+    if {"first_name", "last_name"} & set(data) and "name" not in data and not row.airtable_record_id:
+        for part in {"first_name", "last_name"} & set(data):  # stored as Add user stores them
+            setattr(row, part, user_names.clean(getattr(row, part)))
+        user_names.apply_name_rule(row)
 
     try:
         db.commit()

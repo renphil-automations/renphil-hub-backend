@@ -114,6 +114,13 @@ class UserV2(BaseV2):
     alias_email = Column(String, nullable=True)
 
     has_signed_in = Column(Boolean, nullable=False, default=False, server_default=false())
+    # "Sync to Airtable" for a person made in the Hub (2-way plan D20,
+    # middleware plan §5.9): NULL = not decided (a 2-way run asks), TRUE = on,
+    # FALSE = off (never sent, never asked about). Read only while the person
+    # has no Airtable record. Added by
+    # scripts/migrate_users_send_to_airtable.py, which must run on a database
+    # BEFORE this code reaches it (every query on `users` selects it).
+    send_to_airtable = Column(Boolean, nullable=True)
     # Soft delete (AI Docs/plan_admin_soft_delete_user_2026-10-19.md): the row
     # and everything pointing at it are KEPT; `not_deleted()` is the filter
     # every "count / list / audience" query uses. `deleted_by` is the deleting

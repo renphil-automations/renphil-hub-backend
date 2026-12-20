@@ -27,7 +27,7 @@ from app.services.calendar_service import CalendarService
 from app.services.dify_service import DifyService
 from app.services.drive_service import DriveService
 from app.services.gemini_service import GeminiService
-from app.services import edit_lock_service, rbac_assignment_service, view_as_service
+from app.services import edit_lock_service, rbac_assignment_service, user_names, view_as_service
 from app.services.access_visibility_service import ViewerAccess, resolve_viewer_access
 from app.services.rbac_graph_service import (  # noqa: F401 — HUB_ADMIN_ROLE_KEY is re-exported, see below
     HUB_ADMIN_ROLE_KEY,
@@ -162,7 +162,13 @@ class HubUserRemoved(Exception):
 
 
 def _ensure_hub_user(
-    db: Session, *, email: str, name: str, allow_insert_external: bool = False
+    db: Session,
+    *,
+    email: str,
+    name: str,
+    allow_insert_external: bool = False,
+    first_name: str | None = None,
+    last_name: str | None = None,
 ) -> UserV2 | None:
     """Look up or create the signed-in `users` row for `email` (already
     normalized by the caller), and mark it signed in. Extracted from
@@ -214,7 +220,15 @@ def _ensure_hub_user(
     the gate, so for them an external email with no row returns None
     instead: a live JWT must not provision an external person the gate
     never admitted.
+
+    FIRST AND LAST NAME (middleware plan MW48): the OAuth callback passes
+    Google's given and family name. A NEW row stores both when Google sent
+    both, and is then named "First Last". An EXISTING row is filled only when
+    it has neither, has no Airtable record, and "First Last" reads the same
+    as its name: nobody's name ever changes at sign-in. The other callers
+    pass none (a JWT doesn't carry them).
     """
+    full_name = user_names.full_name(first_name, last_name)
     user = find_user_by_email(db, email, include_deleted=True)
     if user is not None and user.is_deleted:
         raise HubUserRemoved(user)
@@ -224,7 +238,9 @@ def _ensure_hub_user(
         now = _utc_now()
         user = UserV2(
             work_email=email,
-            name=(name or "").strip() or email,
+            name=full_name or (name or "").strip() or email,
+            first_name=user_names.clean(first_name) if full_name else None,
+            last_name=user_names.clean(last_name) if full_name else None,
             has_signed_in=True,
             created_at=now,
             updated_at=now,
@@ -241,10 +257,24 @@ def _ensure_hub_user(
                 raise HubUserRemoved(user)
         else:
             db.refresh(user)
-    elif not user.has_signed_in:
-        user.has_signed_in = True
-        db.commit()
-        db.refresh(user)
+    else:
+        changed = False
+        if not user.has_signed_in:
+            user.has_signed_in = True
+            changed = True
+        if (
+            full_name is not None
+            and not user.airtable_record_id
+            and not user_names.clean(user.first_name)
+            and not user_names.clean(user.last_name)
+            and user_names.same_name(user.name, full_name)
+        ):
+            user.first_name = user_names.clean(first_name)
+            user.last_name = user_names.clean(last_name)
+            changed = True
+        if changed:
+            db.commit()
+            db.refresh(user)
     return user
 
 

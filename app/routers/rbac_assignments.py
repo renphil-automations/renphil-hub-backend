@@ -53,6 +53,7 @@ from app.schemas.rbac_assignments import (
     RestoreUserPreviewAPIResponse,
     RevocableAssignmentListAPIResponse,
     UpdateAssignmentRequest,
+    UpdateHubUserRequest,
 )
 from app.services import edit_lock_service, rbac_assignment_service, rbac_service, user_admin_service, view_as_service
 from app.services.rbac_delegation_service import assert_can_delegate
@@ -450,7 +451,7 @@ def list_hub_users_admin(db: Session = Depends(get_db_v2)):
     "/admin/hub-users",
     response_model=HubUserAdminAPIResponse,
     status_code=201,
-    summary="Pre-register a hub user by email + name (Hub Admin only)",
+    summary="Pre-register a hub user by email, First Name and Last Name (Hub Admin only)",
     responses={
         409: {
             "description": (
@@ -474,13 +475,57 @@ def create_hub_user_admin(
     roles before their first login."""
     try:
         created = rbac_assignment_service.create_hub_user(
-            db, email=str(request.email), name=request.name
+            db,
+            email=str(request.email),
+            name=request.name,
+            first_name=request.first_name,
+            last_name=request.last_name,
+            send_to_airtable=request.send_to_airtable,
         )
     except RbacGraphError as e:
         db.rollback()
         raise _conflict(e)
     db.commit()
     return {"data": created}
+
+
+@router.patch(
+    "/admin/hub-users/{user_id}",
+    response_model=HubUserAdminAPIResponse,
+    summary="Edit a Hub-made person's First Name, Last Name and \"Sync to Airtable\" (Hub Admin only)",
+    responses={
+        400: {"description": "No field was sent"},
+        404: {"description": "User not found"},
+        409: {
+            "description": (
+                "The user is deleted (`hub_user_deleted`), or has an Airtable record "
+                "(`user_linked_to_airtable`): their names come from Airtable"
+            )
+        },
+        **FORBIDDEN_RESPONSE,
+    },
+    dependencies=ADMIN_ONLY,
+)
+def update_hub_user_admin(
+    user_id: int,
+    request: UpdateHubUserRequest,
+    db: Session = Depends(get_db_v2),
+):
+    """With both names set, the person's name becomes "First Last".
+    `send_to_airtable`: true = on, false = off, null = not decided. Only for
+    a person with no Airtable record."""
+    changes = {key: getattr(request, key) for key in request.model_fields_set}
+    if not changes:
+        raise HTTPException(status_code=400, detail="At least one field must be provided to update.")
+    try:
+        row = rbac_assignment_service.update_hub_user(db, user_id, changes)
+    except RbacGraphError as e:
+        db.rollback()
+        raise _conflict(e)
+    if row is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    db.commit()
+    return {"data": row}
 
 
 @router.get(

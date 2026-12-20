@@ -22,7 +22,10 @@ Per Airtable Users record, one transaction:
   A5       zero usable Program Roles rows (from the snapshot, R2: "Don't
            sync" Designations excluded; rows on programs missing from the
            Public table count) and no sync-given default pair →
-           `no_program_roles` (Assign default (User, Hub) / Skip).
+           `no_program_roles` (Assign default (User, Hub) / Skip). Not
+           raised when the linked or matched Hub user already holds ANY
+           assignment (`_asks_about_roles`, middleware plan MW46), except
+           for a not yet linked person whose newest answer was Skip.
   HR       for the row the person is (linked, matched or being created),
            the three-way merge of every HR field (hr_fields.py): conflicts →
            `field_conflict` (one per field); a signed-in person's Work Email
@@ -43,6 +46,17 @@ Per Airtable Users record, one transaction:
 
 Afterwards, every non-deleted row with a Record ID that is not in this run
 → `user_deleted` (Remove synced access / Keep / Delete user).
+
+Then, 2-way only (`hub_added`; middleware plan §5.9, 2-way plan §5.18): a
+live person with a Work Email and no Record ID, for whom this run read no
+Airtable row with one of their addresses and whom no match item names, was
+made in the Hub. Unless their "Sync to Airtable" is off
+(`users.send_to_airtable` false, counted `hub_people_not_sent`) →
+`user_hub_added` on the key `hub:<user id>` (Accept Hub creates the Users
+row / Keep in Hub only sets the setting to off). It holds nothing. A marker
+on the person's `user_hub` record (sent_markers.py: a simulated create, or
+one whose answer never arrived) is counted instead of asked about, and
+settled as a scope's is.
 
 The sync record (`entity = 'user'`) keeps `latest_airtable` (resolutions
 apply from it, C4), `hub_id`, and as `base` the agreed value of every HR
@@ -76,6 +90,7 @@ from app.db_v2.models.role_assignment import RoleAssignmentV2
 from app.db_v2.models.scope import ScopeV2
 from app.db_v2.models.user import UserV2
 from app.services.airtable_sync import r2 as r2_store
+from app.services.airtable_sync import sent_markers
 from app.services.airtable_sync.hr_fields import (
     BY_NAME,
     Change,
@@ -113,6 +128,14 @@ APPLY_EMAIL = ("apply_keep_alias", "apply_drop_old")
 # A remembered answer, by (kind, field).
 Answers = dict[tuple[str, str], tuple[str, Any]]
 USER_DELETED = "user_deleted"
+# A person made in the Hub (2-way only, §5.9): on `hub:<user id>`.
+USER_HUB_ADDED = "user_hub_added"
+USER_HUB = "user_hub"  # the `hub:` records' entity for people
+NO_PROGRAM_ROLES = "no_program_roles"
+TWO_WAY = "two_way"
+ACCEPT_HUB = "accept_hub"
+KEEP_HUB = "keep_hub"
+USERS_TABLE = "users"  # the sink's entity, and the write switch's name
 IDENTITY_FIELDS = ("name", "work_email", "alias_email")
 
 # ctx.state keys, for the Program Roles step (phase 5).
@@ -146,6 +169,12 @@ def _email(value: str | None) -> str | None:
 
 def airtable_identity(fields: dict) -> dict:
     return {f: fields.get(f) for f in IDENTITY_FIELDS}
+
+
+def hub_key(user_id: int) -> str:
+    """The `hub:<user id>` key of a Hub-made person's `user_hub` record and
+    of their `user_hub_added` item (two_way.hub_record_id)."""
+    return f"hub:{int(user_id)}"
 
 
 # ---------------------------------------------------------
@@ -812,6 +841,11 @@ class _UsersStep:
         self.deleted_in_hub: set[str] = set()
         self.defaulted: set[str] = set()  # preview only (DEFAULTED_PEOPLE)
         self.warned_no_r2 = False
+        # For `hub_added`: every address this run read in Airtable's Users,
+        # and the Hub users a match item names (its candidates).
+        self.airtable_emails: set[str] = set()
+        self.named_in_items: set[int] = set()
+        self.additions = getattr(ctx, "additions", None)
         self._program_roles()
 
     # ── A5 inputs, from the snapshot (R2) ───────────────────────────────
@@ -848,6 +882,24 @@ class _UsersStep:
             by_id = sorted([[program, option_id] for program, _, option_id in rows], key=lambda r: [x or "" for x in r])
             return by_name, {"dont_sync_rows": by_id}, {"dont_sync_rows": by_name}
         return by_name, {"dont_sync_rows": by_name}, None
+
+    def _asks_about_roles(self, rid: str, matched: HubUser | None, linked: HubUser | None) -> bool:
+        """Whether a person with no usable Program Roles row is asked about
+        (`no_program_roles`); middleware plan MW46, owner 2026-12-19, 1-way
+        and 2-way. NOT when the Hub user they are (linked) or would be (a
+        clean match) already holds ANY assignment, whoever gave it: the item
+        is for a person who would have no access.
+
+        One exception, for a person NOT linked yet whose newest answer to
+        the item was Skip: an admin chose to leave them out, so they are
+        asked as before (the same rows stay held by the remembered Skip,
+        changed "Don't sync" rows ask again). A LINKED person's old Skip no
+        longer holds them once they hold something."""
+        if matched is None or matched.id is None:
+            return True
+        if self.db.query(RoleAssignmentV2.id).filter(RoleAssignmentV2.user_id == matched.id).first() is None:
+            return True
+        return linked is None and self.book.latest_answer(rid, NO_PROGRAM_ROLES) == "skip"
 
     def commit(self) -> None:
         self.ctx.commit()
@@ -920,12 +972,19 @@ class _UsersStep:
             )
         if m.outcome == "item":
             raise_(m.kind, inputs=airtable, payload=m.payload)
+            named = [m.user.describe()] if m.user is not None else []
+            named += [m.payload.get("candidate") or {}, m.payload.get("taken_by") or {}, *m.payload.get("candidates", [])]
+            self.named_in_items.update(c["user_id"] for c in named if isinstance(c.get("user_id"), int))
         if writer.default_removed_by_hub(rid, hu_linked):
             # The sync gave the default once and an admin removed it: keep
             # the Hub (M1), don't ask again.
             self.counts["hub_differs"] += 1
             writer.log("hub_differs", airtable_record_id=rid, hub_id=linked_id, subject=name, field="default", old_value="default", new_value=None)
-        elif not self.usable[rid] and writer.sync_default(rid, hu_linked) is None:
+        elif (
+            not self.usable[rid]
+            and writer.sync_default(rid, hu_linked) is None
+            and self._asks_about_roles(rid, matched, hu_linked)
+        ):
             dont, inputs, legacy = self._no_program_roles_inputs(rid)
             raise_(
                 "no_program_roles",
@@ -1025,6 +1084,171 @@ class _UsersStep:
             self.book.evaluate(rid, PERSON_KINDS + (USER_DELETED,))
         self.commit()
 
+    # ── people made in the Hub (2-way; middleware plan §5.9) ────────────
+
+    def _run_started_at(self) -> datetime | None:
+        from app.db_v2.models.airtable_sync import AirtableSyncRunV2
+
+        return self.db.query(AirtableSyncRunV2.started_at).filter(AirtableSyncRunV2.id == self.ctx.run_id).scalar()
+
+    def _pending(self, hu: HubUser, entry: dict) -> None:
+        """Rule 2: a marker that still waits is counted, not asked about
+        again. A simulated one is `airtable_writes_pending`, an unknown one
+        `airtable_writes_unknown` (the row may exist: a later run tells)."""
+        self.counts[sent_markers.COUNT_UNKNOWN if sent_markers.is_unknown(entry) else "airtable_writes_pending"] += 1
+        self.writer.log(
+            "airtable_write_pending", airtable_record_id=hub_key(hu.id), hub_id=hu.id, subject=hu.name,
+            field=sent_markers.ROW, old_value=entry.get("outcome"), new_value=entry.get("work_email"),
+        )
+
+    def hub_added(self) -> None:
+        """After the step's matching and `detect_deleted`: every live `users`
+        row is checked for `user_hub_added` on its `hub:<user id>` key, so a
+        run that doesn't raise it (1-way, linked meanwhile, switched off, …)
+        closes it. In a 2-way run it is raised for a person with a Work Email
+        and no Record ID, unless:
+
+          - a marker waits on their `user_hub` record (Rule 2): a simulated
+            create while the Users switch is still off, or an unknown one
+            this run can't settle yet (sent after the run started, this is a
+            preview, or a row this run read holds an address the marker
+            sent). Counted, not asked again (a simulated one of a person
+            switched off since is not even counted)
+          - this run read an Airtable row with one of their addresses, or a
+            match item names them: those items are about the person already
+          - their "Sync to Airtable" is off: never sent, never asked
+            (`hub_people_not_sent`)
+
+        An `unknown` marker sent BEFORE this run started, on a person the
+        matching did not link and whose address is in no row this run read:
+        the row is not there (`airtable_write_not_created`). The slim "sent
+        once" marker stays and the person is asked about again.
+
+        A marker whose person is gone, deleted or linked some other way is
+        over: its record goes (`hub_record_dropped`).
+
+        A person whose address is on the sync record of a Users row the Hub
+        read once and no longer reads (they left, or the middleware hides
+        them) is asked about with `seen_in_airtable` set: Accept Hub is not
+        offered, since creating them could make a second row.
+
+        Holds nothing. Neither answer is remembered by the item: Keep in Hub
+        only is the setting (off), and an Accept Hub that ended without a
+        link asks again (`accept_hub_spent`). A person whose setting is on is
+        asked like anyone until a run sends them by itself (a later phase)."""
+        ctx, writer = self.ctx, self.writer
+        two_way = ctx.sync_mode == TWO_WAY
+        settings = {
+            uid: (first, last, send)
+            for uid, first, last, send in self.db.query(
+                UserV2.id, UserV2.first_name, UserV2.last_name, UserV2.send_to_airtable
+            ).filter(UserV2.airtable_record_id.is_(None), UserV2.is_deleted.is_(False))
+        }
+        sent: dict[int, AirtableSyncRecordV2] = {
+            r.hub_id: r
+            for r in self.db.query(AirtableSyncRecordV2).filter(AirtableSyncRecordV2.entity == USER_HUB).order_by(AirtableSyncRecordV2.id)
+            if r.hub_id is not None
+        }
+        started_at = None if ctx.dry_run else self._run_started_at()
+        # Every address a Users row ever read from Airtable held, with its
+        # Record ID (the sync records are kept when a row goes).
+        known: dict[str, str] = {}
+        for record_id, known_record in sorted(writer.records.items()):
+            latest = known_record.latest_airtable or {}
+            for address in (latest.get("work_email"), latest.get("alias_email")):
+                if isinstance(address, str) and _email(address):
+                    known.setdefault(_email(address), record_id)
+        for hu in list(writer.index.users):
+            if hu.id is None:
+                continue  # a person a preview would create
+            rid = hub_key(hu.id)
+            self.book.evaluate(rid, (USER_HUB_ADDED,))
+            record = sent.pop(hu.id, None)
+            if hu.is_deleted or hu.record_id:
+                # Deleted, or linked (meanwhile, or by this run): an open item
+                # closes, and a marker is over.
+                if record is not None:
+                    self._drop_hub_record(record, hu)
+                continue
+            entry = sent_markers.marker_of(record.hub_sent) if record is not None else None
+            in_airtable = any(e in self.airtable_emails for e in hu.emails) or hu.id in self.named_in_items
+            # The addresses a marker SENT (the person's may have changed
+            # since): a row holding one of them may be the row it made.
+            sent_here = entry is not None and any(
+                _email(entry.get(key)) in self.airtable_emails
+                for key in ("work_email", "alias_email")
+                if isinstance(entry.get(key), str)
+            )
+            if (
+                entry is not None
+                and sent_markers.is_unknown(entry)
+                and sent_markers.sent_before(entry, started_at)
+                and not in_airtable
+                and not sent_here
+            ):
+                # This run's read could have shown the row and did not.
+                writer.log(
+                    sent_markers.ACTION_NOT_CREATED, airtable_record_id=rid, hub_id=hu.id, subject=hu.name,
+                    field=sent_markers.ROW, old_value=entry.get("work_email"), new_value=entry.get("cause"),
+                )
+                sent_markers.end_marker(record, sent_markers.REASON_NOT_CREATED)
+                entry = None
+            reopened = entry is not None and self.additions is not None and self.additions.reopened(entry, USERS_TABLE)
+            first, last, send = settings.get(hu.id, (None, None, None))
+            if entry is not None and not reopened:
+                if send is not False or sent_markers.is_unknown(entry):  # switched off since: a simulated one waits for nothing
+                    self._pending(hu, entry)
+                continue
+            if not two_way or not hu.work_email or in_airtable or hu.id not in settings:
+                continue
+            if send is False:
+                self.counts["hub_people_not_sent"] += 1
+                continue
+            first, last = (first or "").strip() or None, (last or "").strip() or None
+            payload = {
+                "user_id": hu.id,
+                "hub": hu.name,
+                "first_name": first,
+                "last_name": last,
+                "work_email": hu.work_email,
+                "alias_email": hu.alias_email,
+                "send_to_airtable": send,
+                # Without both names the row can't be created: Accept Hub is
+                # not offered until an admin fills them in.
+                "missing": [f for f, v in (("first_name", first), ("last_name", last)) if not v],
+                # The Record ID of a Users row the Hub once read with one of
+                # these addresses, and no longer reads (owner, 2026-12-20):
+                # the person may still be in Airtable where the Hub can't see
+                # them, so Accept Hub is not offered. An admin checks Airtable.
+                "seen_in_airtable": next((known[e] for e in hu.emails if e in known), None),
+                "airtable_table": "Users",
+                "choices": [ACCEPT_HUB, KEEP_HUB],
+            }
+            outcome = self.book.raise_item(
+                rid, USER_HUB_ADDED, inputs={"user_id": hu.id, "work_email": hu.work_email}, subject=hu.name, hub_id=hu.id,
+                payload=payload, spent=(ACCEPT_HUB, KEEP_HUB),
+            )
+            if self.book.last_spent is not None:
+                writer.log("accept_hub_spent", airtable_record_id=rid, hub_id=hu.id, subject=hu.name, old_value=self.book.last_spent[0])
+            if outcome != "remembered":
+                self.counts["hub_people_added"] += 1
+            if outcome == "opened" and reopened:
+                self.counts["simulated_writes_reopened"] += 1
+                writer.log("simulated_write_reopened", airtable_record_id=rid, hub_id=hu.id, subject=hu.name, field=sent_markers.ROW)
+        for record in sent.values():  # the person's row is gone altogether
+            self._drop_hub_record(record, None)
+        self.commit()
+
+    def _drop_hub_record(self, record: AirtableSyncRecordV2, hu: HubUser | None) -> None:
+        self.writer.log(
+            "hub_record_dropped", airtable_record_id=hu.record_id if hu is not None else None, hub_id=record.hub_id,
+            subject=hu.name if hu is not None else None, field=sent_markers.ROW,
+            old_value=(sent_markers.marker_of(record.hub_sent) or {}).get("outcome"),
+        )
+        if not self.ctx.dry_run:
+            self.db.delete(record)
+            self.db.flush()
+
     def run(self) -> dict:
         ctx = self.ctx
         valid: list[tuple[SnapshotRecord, str]] = []
@@ -1032,6 +1256,9 @@ class _UsersStep:
         for rec in ctx.snapshot.users:
             self.counts["records"] += 1
             rid, name = rec.record_id, rec.fields.get("name")
+            for address in (rec.fields.get("work_email"), rec.fields.get("alias_email")):
+                if isinstance(address, str) and _email(address):
+                    self.airtable_emails.add(_email(address))
             if not rid:
                 self.counts["skipped"] += 1
                 self.writer.log("skipped_no_record_id", subject=name, new_value=rec.api_id)
@@ -1056,6 +1283,7 @@ class _UsersStep:
         for rec, rid in valid:
             self.sync_person(rec, rid, duplicates)
         self.detect_deleted(seen)
+        self.hub_added()
 
         ctx.state[HELD_PEOPLE] = set(self.held)
         ctx.state[DELETED_PEOPLE] = set(self.deleted_in_hub)

@@ -312,7 +312,11 @@ class HubRecordTests(TwoWayHrFixture):
         run = self.run_sync()
         self.assertEqual(self.items("user_deleted"), [])
         self.assertEqual(self.users_summary(run).get("deleted", 0), 0)
-        self.assertEqual(self.db.query(AirtableSyncRecordV2).filter(AirtableSyncRecordV2.entity.like("%_hub")).count(), 3)
+        # Middleware phase C-4: the Users step does read `user_hub` records
+        # now, and drops the one of a person who is linked (Ada). The other
+        # two are nobody's to read here.
+        left = sorted(r.entity for r in self.db.query(AirtableSyncRecordV2).filter(AirtableSyncRecordV2.entity.like("%_hub")))
+        self.assertEqual(left, ["assignment_hub", "scope_hub"])
 
     def test_drop_once_linked(self) -> None:
         two_way.hub_record(self.db, "scope_hub", 3, create=True)

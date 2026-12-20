@@ -7,7 +7,8 @@ on the middleware since AI Docs/plan_airtable_middleware_2026-12-10.md §5).
   - every write to Airtable an Accept Hub click or a run's automatic
     addition makes: scope names, new clusters (and programs, while the
     sink's constant allows them), cluster links, Designations, deleted,
-    new, put back and moved Program Roles rows. All of them go through ONE
+    new, put back and moved Program Roles rows, and the Users row of a
+    person made in the Hub (a click only). All of them go through ONE
     writer (`make_writer`) on the middleware sink: this module sends nothing
     itself
   - HR fields are NOT written: the middleware has no update for Users, so
@@ -121,6 +122,9 @@ from app.services.airtable_sync.program_roles_step import (
     split_key,
 )
 from app.services.airtable_sync.settings_service import SETTINGS_ROW_ID, AirtableSyncError, normalize_designation
+from app.services.airtable_sync.users_step import ENTITY as USER_ENTITY
+from app.services.airtable_sync.users_step import USER_HUB, USER_HUB_ADDED, USERS_TABLE
+from app.services.airtable_sync.users_step import hub_key as user_hub_key
 
 TWO_WAY = "two_way"
 ACCEPT_HUB = "accept_hub"
@@ -251,6 +255,13 @@ def offers_accept_hub(item: AirtableSyncItemV2) -> bool:
     field conflict, a Work Email change): the Hub can't write HR fields."""
     if item.kind in SCOPE_NAME_KINDS or item.kind == SCOPE_HUB_ADDED:
         return item.entity in SCOPE_ENTITIES and bool(((item.payload or {}).get("hub") or "").strip())
+    if item.kind == USER_HUB_ADDED:  # a person made in the Hub (§5.9): needs both names and the address
+        payload = item.payload or {}
+        return (
+            item.entity == USER_ENTITY
+            and not payload.get("seen_in_airtable")  # the Hub once read this address in Airtable
+            and all(isinstance(payload.get(key), str) and payload[key].strip() for key in ("first_name", "last_name", "work_email"))
+        )
     if item.kind in LINK_KINDS:  # 2W-6, §5.6.4: on the program, field = the cluster
         payload = item.payload or {}
         return item.entity == "program" and bool(item.field) and payload.get("program_scope_id") is not None
@@ -990,6 +1001,242 @@ def _link_created_scope(
     )
     scope.airtable_record_id = row_id  # Origin stays "Hub"
     scope.updated_at = _utc_now()
+    db.flush()
+    return True
+
+
+# ---------------------------------------------------------
+# A person made in the Hub (middleware plan §5.9; 2-way plan §5.18)
+# ---------------------------------------------------------
+
+NAMES_MISSING = "names_missing"
+EMAIL_IN_USE_IN_AIRTABLE = "email_in_use_in_airtable"
+# The four values a Users row is created with, as the item shows them.
+_PERSON_FIELDS = ("first_name", "last_name", "work_email", "alias_email")
+
+
+def _text(value: Any) -> str | None:
+    return value.strip() or None if isinstance(value, str) else None
+
+
+def _person_values(user: UserV2) -> dict[str, str | None]:
+    return {
+        "first_name": _text(user.first_name),
+        "last_name": _text(user.last_name),
+        "work_email": (_text(user.work_email) or "").lower() or None,
+        "alias_email": (_text(user.alias_email) or "").lower() or None,
+    }
+
+
+def _refuse_address_clash(db: Session, addresses: list[str]) -> None:
+    """A person is never created with an address an Airtable Users row
+    holds, or once held, as Work Email or Alias Email: every `user` sync
+    record counts, also the one of a row the Hub no longer reads (it may
+    still be in Airtable, hidden from the Hub; owner, 2026-12-20). No call
+    is made. The scan does not offer Accept Hub for such a person
+    (`seen_in_airtable`); this is the backstop. The writer checks the table
+    again just before it creates."""
+    wanted = {a.casefold() for a in addresses}
+    for record in db.query(AirtableSyncRecordV2).filter(AirtableSyncRecordV2.entity == USER_ENTITY).order_by(AirtableSyncRecordV2.id):
+        latest = record.latest_airtable or {}
+        held = {v.strip().casefold() for v in (latest.get("work_email"), latest.get("alias_email")) if isinstance(v, str) and v.strip()}
+        if held & wanted:
+            raise AirtableSyncError(
+                EMAIL_IN_USE_IN_AIRTABLE,
+                "The Hub has seen this address in the Airtable Users table before. Check Airtable: this person may already be there.",
+                airtable_record_id=record.airtable_record_id,
+            )
+
+
+def accept_hub_user_added(
+    db: Session,
+    item: AirtableSyncItemV2,
+    data: dict,
+    *,
+    settings: Any,
+    log: Callable[..., Any],
+    actor_email: str | None,
+) -> dict:
+    """Accept Hub on `user_hub_added`: create the person's Users row.
+    `log(entity, action, **kw)` (the resolution log). Raises
+    AirtableSyncError (409, the router rolls back) for every refusal and
+    writer error. Returns what was done, for `resolution_data`. The steps
+    are `send_user_added`'s."""
+    if item.kind != USER_HUB_ADDED or not offers_accept_hub(item):
+        raise AirtableSyncError("invalid_choice", "Accept Hub is not offered for this item.")
+    payload = item.payload or {}
+    return send_user_added(
+        db,
+        user_id=item.hub_id,
+        shown={"name": payload.get("hub"), **{key: payload.get(key) for key in _PERSON_FIELDS}},
+        key=item.airtable_record_id,
+        subject=item.subject,
+        get_writer=lambda: make_writer(settings),
+        log=log,
+        actor=Actor.click(item, actor_email),
+    )
+
+
+def send_user_added(
+    db: Session,
+    *,
+    user_id: int | None,
+    shown: Mapping[str, Any],
+    key: str,
+    subject: str | None,
+    get_writer: Callable[[], AirtableWriter],
+    log: Callable[..., Any],
+    actor: Actor,
+) -> dict:
+    """Create the Users row of a person made in the Hub. `shown`: the four
+    values the item showed (First Name, Last Name, Work Email, Alias Email)
+    and the person's `name` as it showed it.
+
+      2. fresh Hub state: the person still exists, is live, has no Airtable
+         record, their "Sync to Airtable" is not off, and their name and
+         the four values are the ones shown, else `item_stale` (`side:
+         "hub"`). Without both
+         names nothing can be created (`names_missing`: the Hub never splits
+         a full name). A marker on their `hub:` record refuses it too: an
+         `unknown` one always (never sent again by itself), a `simulated`
+         one unless the table is live now (D23: its item came back)
+      3. no Airtable Users row holds one of the addresses, as the last runs
+         read them (`email_in_use_in_airtable`), before any call
+      4. the create, after one read shows no row with one of the addresses
+         (`airtable_record_exists`): First Name, Last Name, Work Email, and
+         Alias Email when there is one. Never "Name" (a formula), never
+         another field. NOTHING in the Users table can be changed or deleted
+         from the Hub afterwards
+      5. written and linkable: the person gets the row's id as their Record
+         ID and their sync record (base = what was sent, plus the Hub's
+         name: Airtable builds "Name" from the two names, and a different
+         result is applied to the Hub by the next run), in this very commit;
+         the `hub:` record goes. Written but not linkable: an `unknown`
+         marker, a later run links the person by their address. Simulated: a
+         `simulated` marker. "Sync to Airtable" is set to on (the admin's
+         decision), and the log row is written
+    An `outcome_unknown` create rolls everything back and leaves its marker
+    through `after_rollback`."""
+    # ── 2. fresh Hub state ───────────────────────────────────────────────
+    user = db.get(UserV2, user_id) if user_id is not None else None
+    if user is None or user.is_deleted or user.airtable_record_id is not None:
+        raise _stale("person", side="hub")
+    if user.send_to_airtable is False:
+        raise _stale("person", side="hub", reason="switched_off")
+    now = _person_values(user)
+    for field in _PERSON_FIELDS:
+        was = _text(shown.get(field))
+        if field.endswith("_email") and was is not None:
+            was = was.lower()
+        if was != now[field]:
+            raise _stale("person", field=field, shown=shown.get(field), now=now[field], side="hub")
+    # The name the item showed, when it showed one (a click always does):
+    # the agreed base takes the Hub's name, so it must be the one the admin saw.
+    if "name" in shown and _text(shown.get("name")) != _text(user.name):
+        raise _stale("person", field="name", shown=shown.get("name"), now=user.name, side="hub")
+    if now["work_email"] is None:
+        raise AirtableSyncError("invalid_value", "A person is never created without a Work Email.", field="work_email")
+    if now["first_name"] is None or now["last_name"] is None:
+        raise AirtableSyncError(
+            NAMES_MISSING,
+            "This person needs a First Name and a Last Name before they can be created in Airtable.",
+            missing=[f for f in ("first_name", "last_name") if now[f] is None],
+        )
+    record = hub_record(db, USER_HUB, user.id)
+    marker = sent_markers.marker_of(record.hub_sent) if record is not None else None
+    if sent_markers.is_unknown(marker):
+        raise _stale("person", side="hub", reason="already_sent")  # the row may exist: the next run tells
+
+    # ── 3. no other Airtable row has one of the addresses ────────────────
+    addresses = [a for a in (now["work_email"], now["alias_email"]) if a]
+    _refuse_address_clash(db, addresses)
+
+    # ── 4. create (or simulate) ──────────────────────────────────────────
+    writer = get_writer()
+    if marker is not None and not writer.is_live(USERS_TABLE):
+        raise _stale("person", side="hub", reason="already_sent")  # already simulated, and it would be again
+    first, last, work, alias = (now[f] for f in _PERSON_FIELDS)
+    cells = writer.cells(USERS_TABLE, writer.user_values(first, last, work, alias))
+    stamp = actor.stamp()
+    user_pk, name = user.id, user.name
+    common = {"airtable_record_id": key, "hub_id": user_pk, "subject": subject, "field": ROW}
+
+    def marker_entry(outcome: str, cause: str | None = None) -> dict:
+        return sent_markers.user_marker(
+            outcome, name=name, user_id=user_pk, work_email=work, alias_email=alias, sent=cells, stamp=stamp, cause=cause
+        )
+
+    try:
+        result = writer.create_user(first, last, work, alias)
+    except AirtableSyncError as exc:
+        _keep_unknown(
+            exc,
+            hub_entity=USER_HUB,
+            hub_id=user_pk,
+            entry_of=lambda cause: marker_entry(sent_markers.UNKNOWN, cause),
+            log=lambda entry: log(
+                USER_ENTITY, sent_markers.ACTION_OUTCOME_UNKNOWN, **common, old_value=None,
+                new_value={"table": _label(USERS_TABLE), "sent": dict(cells), "cause": entry.get("cause")},
+            ),
+        )
+        raise
+
+    # ── 5. link the person, or remember the send (Rule 2), and log ───────
+    row_id = writer.linkable_row_id(result)
+    linked = row_id is not None and _link_created_user(db, user, row_id, now, actor)
+    if linked:
+        drop_hub_record(db, USER_HUB, user.id)
+    else:
+        outcome = sent_markers.SIMULATED if result.simulated else sent_markers.UNKNOWN
+        cause = None if result.simulated else sent_markers.CAUSE_NOT_LINKED
+        sent_markers.set_marker(hub_record(db, USER_HUB, user.id, create=True), marker_entry(outcome, cause))
+    user.send_to_airtable = True
+    user.updated_at = _utc_now()
+    log(
+        USER_ENTITY,
+        "airtable_written" if result.written else "airtable_write_simulated",
+        **common,
+        old_value=None,
+        new_value={"table": _label(USERS_TABLE), "row_id": result.row_id, "sent": dict(result.sent), "created": True, "linked": linked},
+    )
+    if linked:
+        log(USER_ENTITY, "linked", airtable_record_id=row_id, hub_id=user.id, subject=subject, field="created", new_value=row_id)
+    return {
+        "field": ROW,
+        "sent": name,
+        "write": result.status,
+        "row_id": result.row_id,
+        "created": True,
+        "linked": linked,
+        "table": _label(USERS_TABLE),
+        "fields": dict(result.sent),
+    }
+
+
+def _link_created_user(db: Session, user: UserV2, row_id: str, sent: Mapping[str, str | None], actor: Actor) -> bool:
+    """Link a person to the row a create just made: the row's id is its
+    Record ID. The sync record is made with what was sent as the agreed base
+    (hr_fields' canonical form: trimmed text, lower-cased addresses, None
+    for a blank), plus the Hub's own name for "Name", which Airtable builds
+    by itself. False, and nothing changed, when that id is somehow known to
+    the Hub already (never link twice: a later run links by the address)."""
+    taken = db.query(UserV2.id).filter(UserV2.airtable_record_id == row_id).first()
+    known = db.query(AirtableSyncRecordV2.id).filter_by(entity=USER_ENTITY, airtable_record_id=row_id).first()
+    if taken is not None or known is not None:
+        return False
+    name = _text(user.name)
+    agreed = {"name": name, **{field: sent[field] for field in _PERSON_FIELDS}}
+    db.add(
+        AirtableSyncRecordV2(
+            entity=USER_ENTITY,
+            airtable_record_id=row_id,
+            hub_id=user.id,
+            base=dict(agreed),
+            latest_airtable={"record_id": row_id, **{k: v for k, v in agreed.items() if v is not None}},
+            last_seen_run_id=_seen_run(db, USER_ENTITY, actor),
+        )
+    )
+    user.airtable_record_id = row_id
     db.flush()
     return True
 

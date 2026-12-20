@@ -164,6 +164,13 @@ class ItemBook:
         automatic)."""
         return any(k[:3] == (airtable_record_id, kind, field) for k in self._answered)
 
+    def latest_answer(self, airtable_record_id: str, kind: str, field: str = "") -> str | None:
+        """The resolution of the NEWEST answer an admin gave to this kind for
+        this record, whatever its fingerprint was then (so whatever rows it
+        was given for), or None. A later answer replaces an earlier one."""
+        found = [a for k, a in self._answered.items() if k[:3] == (airtable_record_id, kind, field)]
+        return max(found, key=lambda a: a[0])[1] if found else None
+
     def answer(self, airtable_record_id: str, kind: str, field: str = "") -> tuple[str, Any] | None:
         """(resolution, resolution_data) of the remembered answer the last
         `raise_item` for this key met, or None if it wasn't remembered. A

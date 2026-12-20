@@ -21,14 +21,15 @@ the same commit: it leaves NO marker. Only two creates leave one:
 WHERE: `hub_sent["row"]` of the thing's `hub:` record (two_way.hub_record):
 entity `assignment_hub`, key `hub:<role_assignments.id>`, for a Program Roles
 row (a new one, a put back and a move alike); entity `scope_hub`, key
-`hub:<scopes.id>`, for a cluster or program. ONE entry per record.
+`hub:<scopes.id>`, for a cluster or program; entity `user_hub`, key
+`hub:<users.id>`, for a person (middleware plan §5.9). ONE entry per record.
 
 THE SHAPE (every key is always present unless marked optional):
 
     hub_sent["row"] = {
         "outcome": "unknown" | "simulated",
         "at": "<ISO 8601 UTC time of the send>",
-        "table": "clusters" | "programs" | "program_roles",   # the sink's entity
+        "table": "clusters" | "programs" | "program_roles" | "users",   # the sink's entity
         "sent": {<middleware field key>: <cell>},             # what was (or would have been) POSTed
         "by": <the admin's email, or "sync run">,
         "item_id": <int or None>,
@@ -52,9 +53,17 @@ THE SHAPE (every key is always present unless marked optional):
         "value": "<the NAME that was sent>",                   # match by this, never the Hub's name now
         "scope_id": <scopes.id>,
         "clusters": ["rec...", ...],                           # the cluster ids a program was sent with
+
+        # a person (table "users"):
+        "type": "user",
+        "value": "<the NAME the person had when sent>",
+        "user_id": <users.id>,
+        "work_email": "<the Work Email sent>",                 # match by this
+        "alias_email": "<the Alias Email sent>" | None,
     }
 
-There is NO row id in it, ever: a row is linked by its pair or its name.
+There is NO row id in it, ever: a row is linked by its pair, its name or (a
+person) its address.
 
 An entry under "row" WITHOUT a valid "outcome" is old data (the bridge design:
 `row_id`, `simulated`, `program_bridge`, ...). `marker_of` does not return it,
@@ -255,6 +264,24 @@ def scope_marker(
     return entry
 
 
+def user_marker(
+    outcome: str,
+    *,
+    name: str,
+    user_id: int,
+    work_email: str,
+    alias_email: str | None,
+    sent: Mapping[str, Any],
+    stamp: Mapping[str, Any],
+    cause: str | None = None,
+) -> dict:
+    """The entry of a Users row sent for one person. The addresses are the
+    ones that were SENT: a later run finds the row by them."""
+    entry = _base(outcome, table="users", sent=sent, stamp=stamp, cause=cause)
+    entry.update({"type": "user", "value": name, "user_id": user_id, "work_email": work_email, "alias_email": alias_email})
+    return entry
+
+
 def set_marker(record: Any, entry: dict) -> None:
     """Put the entry on the `hub:` record (a new dict, so the JSON column is
     seen as changed). Any "sent_once" stays; an old "row" entry is replaced."""
@@ -301,4 +328,5 @@ __all__ = [
     "scope_marker",
     "sent_once_of",
     "set_marker",
+    "user_marker",
 ]

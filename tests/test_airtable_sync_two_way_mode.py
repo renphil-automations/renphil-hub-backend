@@ -507,6 +507,10 @@ class SameRunInBothModesTests(unittest.TestCase):
         settings_service.update_mode(
             fixture.db, mode=mode, review_scopes=True, review_assignments=True, actor_email=phase6.ADMIN_EMAIL
         )
+        # Middleware phase C-4: the fixture's own Hub-made people (Admin,
+        # Member) would each be asked about in 2-way. Off, so the only
+        # difference is their count (`hub_people_not_sent`).
+        fixture.db.query(phase6.UserV2).filter(phase6.UserV2.airtable_record_id.is_(None)).update({"send_to_airtable": False})
         fixture.db.commit()
         out: dict = {"runs": []}
         preview = fixture.run_sync(preview=True)
@@ -535,8 +539,10 @@ class SameRunInBothModesTests(unittest.TestCase):
         # can't list (here the admin's own, on All Scopes). Only a count.
         for _t, _s, summary, _log_rows in two["runs"]:
             self.assertEqual(summary["steps"]["program_roles"].pop("hub_assignments_not_listable"), 1)
+            self.assertEqual(summary["steps"]["users"].pop("hub_people_not_sent"), 2)
         for _t, _s, summary, _log_rows in one["runs"]:
             self.assertNotIn("hub_assignments_not_listable", summary["steps"]["program_roles"])
+            self.assertNotIn("hub_people_not_sent", summary["steps"]["users"])
         self.assertTrue(one["runs"][1][3], "the first real run should log changes")
         self.assertEqual(two["runs"][:2], one["runs"][:2])
         (t1, s1, sum1, log1), (t2, s2, sum2, log2) = one["runs"][2], two["runs"][2]

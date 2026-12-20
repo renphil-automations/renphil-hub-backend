@@ -57,6 +57,7 @@ from tests.test_airtable_sync_two_way_scopes import ADMIN_EMAIL, C_SPACE, STEPS,
 
 from app.db_v2.models.airtable_sync import AirtableSyncItemV2, AirtableSyncRecordV2, AirtableSyncRunV2  # noqa: E402
 from app.db_v2.models.scope import ScopeV2  # noqa: E402
+from app.db_v2.models.user import UserV2  # noqa: E402
 from app.services import rbac_assignment_service  # noqa: E402
 from app.services.airtable_sync import designations, middleware_sink, program_roles_step, scopes_step, sent_markers, two_way  # noqa: E402
 from scripts import cleanup_two_way_sent_markers as cleanup_script  # noqa: E402
@@ -972,6 +973,14 @@ class ScopeAutomaticTests(ScopeMarkers, Line, NewScopeFixture):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def hub_people_off(test) -> None:
+    """Middleware phase C-4: the fixtures' own Hub-made people (Admin,
+    Member) would each get a `user_hub_added` item in a 2-way run. Their
+    "Sync to Airtable" is off for a test that expects no item at all."""
+    test.db.query(UserV2).filter(UserV2.airtable_record_id.is_(None)).update({"send_to_airtable": False})
+    test.db.commit()
+
+
 class RowIdsTests(RowsFixture):
     def ids(self, n: int, program: str) -> list | None:
         return (self.pair_rec(n, program).latest_airtable or {}).get(sent_markers.ROW_IDS)
@@ -994,6 +1003,7 @@ class RowIdsTests(RowsFixture):
 
     def test_a_row_replaced_in_airtable_gives_the_new_id(self) -> None:
         self.ready()
+        hub_people_off(self)
         self.drop_row("recAPIr1b")
         new_row = self.add_row(92, R(1), P2, "Advisor")
         run = self.sync()
@@ -1073,6 +1083,7 @@ class OldRoleDataTests(Markers, RowsFixture):
 
     def test_an_old_entry_on_a_pairs_record_changes_nothing(self) -> None:
         self.ready()
+        hub_people_off(self)
         sent = self.old(self.pair_rec(1, P2), {"row": OLD_ROW, "move": OLD_MOVE, "program_bridge": "recPROGOLD0000001"})
         for preview in (True, False, False):
             run = self.sync(preview=preview)
@@ -1175,6 +1186,7 @@ class OldHrDataTests(TwoWayHrFixture):
 
     def test_an_old_hr_entry_is_not_read(self) -> None:
         self.linked_and_agreed()
+        hub_people_off(self)
         self.switch_users()
         self.db.expire_all()
         rec = self.record(R(1))

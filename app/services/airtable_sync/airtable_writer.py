@@ -521,6 +521,44 @@ class AirtableWriter:
         )
         return self.sink.create(entity, self._by_field(entity, values))
 
+    def user_values(self, first_name: str, last_name: str, work_email: str, alias_email: str | None = None) -> dict[str, Any]:
+        """What a new Users row is created with: First Name, Last Name, Work
+        Email, and Alias Email when the person has one. NEVER "Name" (a
+        formula in Airtable, MW3) and no other field (the middleware allows
+        only these four)."""
+        values: dict[str, Any] = {"first_name": first_name, "last_name": last_name, "work_email": work_email}
+        if (alias_email or "").strip():
+            values["alias_email"] = alias_email
+        return values
+
+    def find_addresses(self, *addresses: str | None) -> list[LocatedRow]:
+        """The Users rows the read shows with one of these addresses as
+        Work Email or Alias Email (trimmed, case-insensitive): the duplicate
+        check before a person is created. The read is filtered by the
+        middleware, so a row it hides is not seen here (MW49)."""
+        wanted = {a.strip().casefold() for a in addresses if isinstance(a, str) and a.strip()}
+        if not wanted:
+            raise AirtableSyncError(INVALID_VALUE, "An email address is needed to look a person up.")
+        entity = "users"
+        names = self._names(entity, ("work_email", "alias_email"))
+        email_fields = [field_name(entity, "work_email"), field_name(entity, "alias_email")]
+
+        def match(record: Mapping[str, Any]) -> bool:
+            fields = record.get("fields") or {}
+            return any((normalize.text(fields.get(f)) or "").casefold() in wanted for f in email_fields)
+
+        return [self._row(entity, record, names) for record in self.sink.find(entity, names, match)]
+
+    def create_user(self, first_name: str, last_name: str, work_email: str, alias_email: str | None = None) -> WriteResult:
+        """A new Users row, after checking (one read) that no row the read
+        shows has one of the person's addresses (airtable_record_exists).
+        Nothing in the Users table can be changed or deleted afterwards."""
+        entity = "users"
+        values = self.user_values(first_name, last_name, work_email, alias_email)
+        self.cells(entity, values)  # validate before the read
+        self._exists(entity, f"the address {(work_email or '').strip()}", self.find_addresses(work_email, alias_email))
+        return self.sink.create(entity, self._by_field(entity, values))
+
     def linkable_row_id(self, result: WriteResult) -> str | None:
         """The id to LINK a created row by, or None when the Hub must not
         link it (a later run then links it by its name or pair).

@@ -11,6 +11,10 @@ class TokenResponse(BaseModel):
     name: str
     picture: str | None = None
     roles: list[str] = Field(default_factory=list)
+    # Google's given and family name, when it sent them (middleware plan
+    # MW48). Only for the callback's own use: never returned to the browser.
+    given_name: str | None = Field(default=None, exclude=True)
+    family_name: str | None = Field(default=None, exclude=True)
 
 
 class UserInfo(BaseModel):

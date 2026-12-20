@@ -640,6 +640,7 @@ class OfferTests(phase6.unittest.TestCase):
             frozenset({
                 HUB_CHANGED, "scope_hub_added", "cluster_edge_hub_added", "cluster_edge_hub_removed",
                 "assignment_hub_changed", "assignment_hub_removed", "assignment_hub_added", "assignment_hub_moved",
+                "user_hub_added",  # a person made in the Hub (middleware phase C-4)
             }),
         )
 

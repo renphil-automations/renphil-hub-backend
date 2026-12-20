@@ -105,7 +105,14 @@ def _complete_callback(db: Session, token_response, frontend_redirect_uri: str, 
     # so that edge case never breaks login itself over a nice-to-have flag.
     normalized_email = token_response.email.strip().lower()
     try:
-        hub_user = _ensure_hub_user(db, email=normalized_email, name=token_response.name, allow_insert_external=True)
+        hub_user = _ensure_hub_user(
+            db,
+            email=normalized_email,
+            name=token_response.name,
+            allow_insert_external=True,
+            first_name=token_response.given_name,
+            last_name=token_response.family_name,
+        )
     except HubUserRemoved:
         # Soft-deleted, any domain (plan_admin_soft_delete_user §3.3): the
         # token minted above is never handed over.

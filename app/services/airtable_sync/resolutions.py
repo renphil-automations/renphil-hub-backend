@@ -99,6 +99,9 @@ CHOICES: dict[str, tuple[str, ...]] = {
     # 2-way only (2-way plan §5.6.3, 2W-5): Accept Hub (creates the row) is
     # added at read time, first, as above.
     "scope_hub_added": ("keep_hub",),
+    # 2-way only (middleware plan §5.9): a person made in the Hub. Accept
+    # Hub (creates the Users row) is added at read time, first, as above.
+    "user_hub_added": ("keep_hub",),
     # `create_new` dropped (owner, 2026-10-22): the candidates already own
     # the name case-insensitively, so a new scope's name is always taken.
     "scope_ambiguous_match": ("link", "skip"),
@@ -427,6 +430,38 @@ def _scope_hub_added(res: _Res) -> dict:
     }
 
 
+def _user_hub_added(res: _Res) -> dict:
+    """A person made in the Hub (middleware plan §5.9). Keep in Hub only
+    sets their "Sync to Airtable" to off, which is what stops the next run
+    asking (the item itself is not remembered). Accept Hub creates their
+    Users row now, at the click, links the person to it by the id the
+    create returns, and sets the setting to on
+    (two_way.send_user_added)."""
+    db = res.db
+    if res.choice == "keep_hub":
+        user = db.get(UserV2, res.item.hub_id) if res.item.hub_id is not None else None
+        if user is None or user.is_deleted or user.airtable_record_id is not None:
+            raise _stale("person")
+        user.send_to_airtable = False
+        user.updated_at = _utc_now()
+        res.write("send_to_airtable_set", hub_id=user.id, field="send_to_airtable", new_value=False)
+        return {"applied": True, "user_id": user.id}
+    sent = two_way_service.accept_hub_user_added(
+        db,
+        res.item,
+        res.data,
+        settings=get_settings(),
+        log=res.log,
+        actor_email=res.log.actor_email,
+    )
+    res.data = sent
+    return {
+        "applied": True,
+        "user_id": res.item.hub_id,
+        "airtable": {"write": sent["write"], "row_id": sent["row_id"], "created": True, "table": sent["table"], "linked": sent["linked"]},
+    }
+
+
 def _scope_ambiguous_match(res: _Res) -> dict:
     if res.choice == "skip":
         return {"applied": True}
@@ -746,6 +781,11 @@ def _user_deleted(res: _Res) -> dict:
     # Both Remove and Keep unlink the row: it becomes a plain Hub row. Its
     # Program Roles pairs stop being agreed, so a return links them afresh.
     user.airtable_record_id = None
+    # Without a link the person would look like one made in the Hub, and a
+    # 2-way run would offer to create them in Airtable again (owner,
+    # 2026-12-20, middleware plan C-d): their "Sync to Airtable" goes off.
+    # An admin can still turn it on by hand.
+    user.send_to_airtable = False
     user.updated_at = _utc_now()
     if record is not None:
         record.hub_id = None
@@ -955,6 +995,7 @@ APPLIERS = {
     "scope_name_conflict": _scope_name_conflict,
     "scope_name_hub_changed": _scope_name_hub_changed,
     "scope_hub_added": _scope_hub_added,
+    "user_hub_added": _user_hub_added,
     "scope_ambiguous_match": _scope_ambiguous_match,
     "scope_deleted": _scope_deleted,
     "cluster_edge_removed": _cluster_edge_removed,

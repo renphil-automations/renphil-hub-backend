@@ -2440,7 +2440,8 @@ class SourceScanTests(unittest.TestCase):
         # base["cluster_record_id"] of a program record that is a cluster's alias (scopes_step)
         ("two_way", "cluster_record_id"): 2,
         # latest_airtable["record_id"]: the logical name the 1-way records use
-        ("two_way", "record_id"): 1,
+        # (a created scope's record, and a created person's, C-4)
+        ("two_way", "record_id"): 2,
         # the click outcome's "origin" (the scope's origin in the Hub), not a field
         ("two_way", "origin"): 1,
         # C-3 scans resolutions too: the name-clash detail's "cluster_record_id"

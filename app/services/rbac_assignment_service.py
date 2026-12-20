@@ -26,6 +26,7 @@ from app.db_v2.models.role import RoleV2
 from app.db_v2.models.role_assignment import RoleAssignmentV2
 from app.db_v2.models.scope import ScopeV2
 from app.db_v2.models.user import UserV2
+from app.services import user_names
 from app.services.rbac_delegation_service import can_delegate
 from app.services.rbac_graph_service import HeldClosure, RbacGraphError, held_closures
 from app.services.user_db_service import find_user_by_email
@@ -293,6 +294,10 @@ def _admin_row(user: UserV2, assignments: list[RoleAssignmentV2]) -> dict:
         "id": user.id,
         "email": user.email,
         "name": user.name,
+        "first_name": user.first_name,
+        "last_name": user.last_name,
+        "send_to_airtable": user.send_to_airtable,
+        "airtable_linked": bool(user.airtable_record_id),
         "has_signed_in": user.has_signed_in,
         "assignments": [_serialize(a, user.email) for a in assignments],
     }
@@ -310,7 +315,15 @@ def admin_row_for_user(db: Session, user: UserV2) -> dict:
     return _admin_row(user, assignments)
 
 
-def create_hub_user(db: Session, *, email: str, name: str) -> dict:
+def create_hub_user(
+    db: Session,
+    *,
+    email: str,
+    name: str | None = None,
+    first_name: str | None = None,
+    last_name: str | None = None,
+    send_to_airtable: bool | None = None,
+) -> dict:
     """Admin pre-registration of a login-only `users` row (owner decision,
     2026-10-04) — the row that lets an external (non-org-domain) email pass
     `AuthService._enforce_login_allowed`. Same email normalization as
@@ -332,7 +345,16 @@ def create_hub_user(db: Session, *, email: str, name: str) -> dict:
     `RbacGraphError("hub_user_deleted")` with that row's id and deletion
     date, so the UI can offer Restore instead (plan_admin_soft_delete_user
     §3.4): the kept row still holds the email in the unique indexes.
+
+    NAMES (middleware plan MW48): with a First Name and a Last Name the row
+    stores both and its `name` is "First Last", whatever `name` says. With
+    `name` alone (a client from before the Add user screen asked for the
+    two) the row has no First or Last Name. `send_to_airtable`: the person's
+    "Sync to Airtable" (None = not decided).
     """
+    full = user_names.full_name(first_name, last_name)
+    if full is None and not (name or "").strip():
+        raise RbacGraphError("name_required", "A First Name and a Last Name are required.")
     normalized = email.strip().lower()
     existing = find_user_by_email(db, normalized, include_deleted=True)
     if existing is not None and existing.is_deleted:
@@ -351,7 +373,16 @@ def create_hub_user(db: Session, *, email: str, name: str) -> dict:
             email=normalized,
         )
     now = _utc_now()
-    user = UserV2(work_email=normalized, name=name, has_signed_in=False, created_at=now, updated_at=now)
+    user = UserV2(
+        work_email=normalized,
+        name=full or (name or "").strip(),
+        first_name=user_names.clean(first_name) if full else None,
+        last_name=user_names.clean(last_name) if full else None,
+        send_to_airtable=send_to_airtable,
+        has_signed_in=False,
+        created_at=now,
+        updated_at=now,
+    )
     db.add(user)
     try:
         db.flush()
@@ -363,6 +394,44 @@ def create_hub_user(db: Session, *, email: str, name: str) -> dict:
         ) from exc
     default = add_default_assignment(db, user.id)
     return _admin_row(user, [default] if default is not None else [])
+
+
+def update_hub_user(db: Session, user_id: int, changes: dict) -> dict | None:
+    """An admin's edit of a person made in the Hub (middleware plan §5.9):
+    `changes` holds any of `first_name`, `last_name` (text, never blank) and
+    `send_to_airtable` (True / False / None = not decided); a key that is
+    absent is left alone. None when there is no such user (404). Flushes;
+    the router commits.
+
+    Refused (`RbacGraphError`, 409):
+      `hub_user_deleted`         a soft-deleted row is not edited
+      `user_linked_to_airtable`  the person has an Airtable record: their
+                                 names come from Airtable through the sync,
+                                 and "Sync to Airtable" no longer applies
+
+    With both names set, an edit of either makes `name` "First Last"
+    (`user_names`, MW48). An edit of the setting alone renames nobody."""
+    user = db.get(UserV2, user_id)
+    if user is None:
+        return None
+    if user.is_deleted:
+        raise RbacGraphError("hub_user_deleted", "This user is deleted. Restore them first.", user_id=user.id)
+    if user.airtable_record_id:
+        raise RbacGraphError(
+            "user_linked_to_airtable",
+            "This person is in Airtable: their name comes from there, and \"Sync to Airtable\" no longer applies.",
+            user_id=user.id,
+        )
+    for key in ("first_name", "last_name"):
+        if key in changes:
+            setattr(user, key, user_names.clean(changes[key]))
+    if "send_to_airtable" in changes:
+        user.send_to_airtable = changes["send_to_airtable"]
+    if {"first_name", "last_name"} & set(changes):  # only an edit of a name renames
+        user_names.apply_name_rule(user)
+    user.updated_at = _utc_now()
+    db.flush()
+    return admin_row_for_user(db, user)
 
 
 # ---------------------------------------------------------
