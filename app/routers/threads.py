@@ -91,6 +91,7 @@ from app.dependencies import (
     get_current_user,
     get_view_as_access,
     get_view_as_anonymous,
+    get_view_as_selection,
     get_viewer_access,
     is_hub_admin,
 )
@@ -135,7 +136,7 @@ from app.schemas.thread import (
     VoteRequest,
     VoteResponse,
 )
-from app.services import thread_service
+from app.services import thread_service, view_as_service
 from app.services.access_visibility_service import ViewerAccess, granted_single_node
 from app.services.rbac_graph_service import RbacClosures
 
