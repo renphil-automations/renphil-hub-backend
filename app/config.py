@@ -612,6 +612,58 @@ class Settings(BaseSettings):
     BOOKMARKS_TYPE_FIELD: str = "type"
     BOOKMARKS_TITLE_FIELD: str = "bookmark_title"
 
+    # ══════════════════════════════════════════════════════════════════
+    # Hub product-usage analytics (`hub_product_events`)
+    # ══════════════════════════════════════════════════════════════════
+    # Which deployment this API is: `local`, `sandbox` or `production`. Stamped
+    # server-side on every product-usage event so Sandbox clicks can never be
+    # counted as Production ones; the browser never supplies it. Unset (or any
+    # other value) is recorded as `unconfigured` rather than guessed.
+    HUB_ENVIRONMENT: str = ""
+    # Days of product analytics events and active time to keep. `0`/`off`
+    # disables purging; anything outside 30–3650 makes the purge refuse to run.
+    # Kept as text so a bad value can never stop the API from starting; it is
+    # parsed by `product_analytics_service.parse_retention_days`.
+    PRODUCT_ANALYTICS_RETENTION_DAYS: str = "365"
+    # Archive-before-delete for age-expired product analytics: a private
+    # Cloudflare R2 bucket reached through its S3-compatible endpoint
+    # (`https://<ANALYTICS_ARCHIVE_R2_ACCOUNT_ID>.r2.cloudflarestorage.com`). All four values are
+    # required by `scripts/archive_product_analytics.py` and validated there
+    # (`product_analytics_archive.R2Config.from_settings`); the API never reads
+    # them and never starts worse without them. Use an API token scoped to
+    # this one bucket with Object Read & Write only. Never log these values.
+    ANALYTICS_ARCHIVE_R2_ACCOUNT_ID: str = ""
+    ANALYTICS_ARCHIVE_R2_ACCESS_KEY_ID: str = ""
+    ANALYTICS_ARCHIVE_R2_SECRET_ACCESS_KEY: str = ""
+    ANALYTICS_ARCHIVE_R2_BUCKET_NAME: str = ""
+    # A SECOND token for `scripts/reconcile_product_analytics_archives.py`
+    # only. The reconciliation lists, reads and deletes STAGING objects and
+    # never writes; Cloudflare's token levels cannot exclude delete or list,
+    # so that restriction is in the code, not in the token — keep the two
+    # identities separate anyway. Leave empty on the API and on the writer's
+    # schedule.
+    ANALYTICS_ARCHIVE_R2_RECONCILE_ACCESS_KEY_ID: str = ""
+    ANALYTICS_ARCHIVE_R2_RECONCILE_SECRET_ACCESS_KEY: str = ""
+    # Key prefix inside the bucket; archives live under
+    # `<prefix>/<environment>/<events|engagements>/v<format>/...`.
+    PRODUCT_ANALYTICS_ARCHIVE_PREFIX: str = "hub-product-analytics"
+    # Per R2 operation, in seconds; validated by the archive commands.
+    PRODUCT_ANALYTICS_ARCHIVE_STORAGE_TIMEOUT_SECONDS: str = "240"
+    # Dedicated scheduler credential; never expose it to the browser.
+    PRODUCT_ANALYTICS_ARCHIVE_TRIGGER_TOKEN: str = ""
+    # Whether archives carry the internal View As diagnostics
+    # (`view_as_role_key`, `view_as_scope_key`, `view_as_context`). Default
+    # `omit` (decided 2026-11-03): the real actor identity analytics needs is
+    # kept, the diagnostics are not, and once the live rows are deleted they
+    # cannot be restored. `include` must be set explicitly — see
+    # PRODUCT_ANALYTICS_ARCHIVE.md, "Privacy".
+    PRODUCT_ANALYTICS_ARCHIVE_VIEW_AS: str = "omit"
+
+    @property
+    def hub_environment(self) -> str:
+        value = self.HUB_ENVIRONMENT.strip().lower()
+        return value if value in {"local", "sandbox", "production"} else "unconfigured"
+
 
 def get_settings() -> Settings:
     """Return a cached singleton of the application settings."""
