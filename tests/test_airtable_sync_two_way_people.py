@@ -1195,6 +1195,22 @@ class WriterTests(PeopleFixture):
         self.assertEqual(self.code(lambda: writer.create_user("Bo", "Again", "bobby@renphil.org")), exists)
         self.assertEqual(self.sink.writes(), [])
 
+    def test_the_refusal_names_the_address_that_is_taken(self) -> None:
+        writer = self.writer()
+        self.air_user(2)["Alias Email"] = " Bobby@RenPhil.org "
+
+        def message(work: str, alias: str | None = None) -> str:
+            with self.assertRaises(AirtableSyncError) as ctx:
+                writer.create_user("Dee", "Hubmade", work, alias)
+            return str(ctx.exception)
+
+        start = "The Airtable Users table already has a row for the address"
+        self.assertEqual(message("ada@renphil.org", "dee@elsewhere.org"), f"{start} ada@renphil.org.")
+        self.assertEqual(message(DEE, "ada@renphil.org"), f"{start} ada@renphil.org.")
+        self.assertEqual(message(" ADA@renphil.org "), f"{start} ADA@renphil.org.")
+        self.assertEqual(message(DEE, "bobby@renphil.org"), f"{start} bobby@renphil.org.")
+        self.assertEqual(message("ada@renphil.org", "bobby@renphil.org"), f"{start}es ada@renphil.org and bobby@renphil.org.")
+
     def test_a_second_create_of_the_person_is_refused(self) -> None:
         writer = self.writer()
         writer.create_user("Dee", "Hubmade", DEE)

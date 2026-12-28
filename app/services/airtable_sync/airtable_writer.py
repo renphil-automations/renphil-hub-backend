@@ -556,7 +556,12 @@ class AirtableWriter:
         entity = "users"
         values = self.user_values(first_name, last_name, work_email, alias_email)
         self.cells(entity, values)  # validate before the read
-        self._exists(entity, f"the address {(work_email or '').strip()}", self.find_addresses(work_email, alias_email))
+        rows = self.find_addresses(work_email, alias_email)
+        # Name the address that is taken: it may be the alias, not the Work Email.
+        held = {(normalize.text(row.value(f)) or "").casefold() for row in rows for f in ("work_email", "alias_email")}
+        mine = [(v or "").strip() for v in (work_email, alias_email)]
+        taken = [v for v in mine if v and v.casefold() in held]
+        self._exists(entity, f"the address{'es' if len(taken) > 1 else ''} {' and '.join(taken)}", rows)
         return self.sink.create(entity, self._by_field(entity, values))
 
     def linkable_row_id(self, result: WriteResult) -> str | None:
