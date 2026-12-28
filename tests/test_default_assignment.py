@@ -242,7 +242,7 @@ class TestWithoutPublicRows(DefaultAssignmentFixture):
     def test_admin_create_still_works_and_returns_no_assignments(self) -> None:
         res = self.client.post(
             "/v2/rbac/admin/hub-users",
-            json={"email": "ext@example.com", "name": "Ext"},
+            json={"email": "ext@example.com", "first_name": "Ext", "last_name": "Person"},
             headers=self.admin,
         )
         self.assertEqual(res.status_code, 201, res.text)
@@ -253,7 +253,7 @@ class TestAdminCreateHubUser(DefaultAssignmentFixture):
     def test_created_user_gets_the_default_and_the_response_shows_it(self) -> None:
         res = self.client.post(
             "/v2/rbac/admin/hub-users",
-            json={"email": "  Ext@Example.com ", "name": "Ext"},
+            json={"email": "  Ext@Example.com ", "first_name": "Ext", "last_name": "Person"},
             headers=self.admin,
         )
         self.assertEqual(res.status_code, 201, res.text)
@@ -269,7 +269,7 @@ class TestAdminCreateHubUser(DefaultAssignmentFixture):
     def test_first_sign_in_after_admin_create_does_not_add_a_second(self) -> None:
         self.client.post(
             "/v2/rbac/admin/hub-users",
-            json={"email": "pre@example.com", "name": "Pre"},
+            json={"email": "pre@example.com", "first_name": "Pre", "last_name": "Person"},
             headers=self.admin,
         )
         self.assertEqual(len(self.my_assignments("pre@example.com")), 1)
@@ -278,7 +278,7 @@ class TestAdminCreateHubUser(DefaultAssignmentFixture):
         self.my_assignments("dup@renphil.org")
         res = self.client.post(
             "/v2/rbac/admin/hub-users",
-            json={"email": "dup@renphil.org", "name": "Dup"},
+            json={"email": "dup@renphil.org", "first_name": "Dup", "last_name": "Person"},
             headers=self.admin,
         )
         self.assertEqual(res.status_code, 409, res.text)

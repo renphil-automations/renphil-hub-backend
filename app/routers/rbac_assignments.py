@@ -477,7 +477,6 @@ def create_hub_user_admin(
         created = rbac_assignment_service.create_hub_user(
             db,
             email=str(request.email),
-            name=request.name,
             first_name=request.first_name,
             last_name=request.last_name,
             send_to_airtable=request.send_to_airtable,

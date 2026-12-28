@@ -962,7 +962,7 @@ class TestEmailsStayReserved(AdminDeleteUserFixture):
     def test_add_user_with_a_deleted_email_is_409_hub_user_deleted(self) -> None:
         self.assertEqual(self.delete(self.guest_id).status_code, 204)
         for email in (GUEST_EMAIL, GUEST_ALIAS.upper()):
-            res = self.client.post("/v2/rbac/admin/hub-users", json={"email": email, "name": "Again"}, headers=self.admin)
+            res = self.client.post("/v2/rbac/admin/hub-users", json={"email": email, "first_name": "Again", "last_name": "Person"}, headers=self.admin)
             self.assertEqual(res.status_code, 409, res.text)
             detail = res.json()["detail"]
             self.assertEqual(detail["code"], "hub_user_deleted")
@@ -972,7 +972,7 @@ class TestEmailsStayReserved(AdminDeleteUserFixture):
         self.assertEqual(self.rows_for(GUEST_EMAIL), 1)
 
     def test_add_user_with_a_live_email_is_still_hub_user_exists(self) -> None:
-        res = self.client.post("/v2/rbac/admin/hub-users", json={"email": GUEST_EMAIL, "name": "Again"}, headers=self.admin)
+        res = self.client.post("/v2/rbac/admin/hub-users", json={"email": GUEST_EMAIL, "first_name": "Again", "last_name": "Person"}, headers=self.admin)
         self.assertEqual(res.status_code, 409, res.text)
         self.assertEqual(res.json()["detail"]["code"], "hub_user_exists")
 

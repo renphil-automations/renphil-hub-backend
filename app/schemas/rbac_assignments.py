@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, EmailStr, Field, StrictBool, StrictStr, field_validator, model_validator
+from pydantic import BaseModel, EmailStr, Field, StrictBool, StrictStr, field_validator
 
 from app.schemas.tab import StrictRequestModel
 
@@ -211,40 +211,24 @@ class CreateHubUserRequest(StrictRequestModel):
     """Admin pre-registration of a person (owner decision, 2026-10-04). The
     main reason this exists is to let someone OUTSIDE the org email domains
     sign in: `AuthService._enforce_login_allowed` admits any email that
-    already has a `hub_users` row. `name` is required (owner decision) —
-    sign-in never overwrites an existing row's name, so a row created
-    without one would stay nameless forever."""
+    already has a `hub_users` row. First Name and Last Name are both
+    required, and the name is "First Last" (middleware plan MW48). `name`
+    itself is not accepted (owner, 2026-12-28)."""
 
     email: EmailStr
-    # Middleware plan MW48: the Add user screen sends First Name and Last
-    # Name (both), and the name is "First Last". `name` alone is still
-    # accepted, for a client from before that screen (the backend is
-    # deployed first): such a row has no First or Last Name, like one made at
-    # sign-in without them.
-    name: StrictStr | None = Field(default=None, min_length=1, max_length=255)
-    first_name: StrictStr | None = Field(default=None, min_length=1, max_length=255)
-    last_name: StrictStr | None = Field(default=None, min_length=1, max_length=255)
+    first_name: StrictStr = Field(min_length=1, max_length=255)
+    last_name: StrictStr = Field(min_length=1, max_length=255)
     # "Sync to Airtable" (2-way plan D20): true = on, false = off, omitted or
     # null = not decided.
     send_to_airtable: StrictBool | None = None
 
-    @field_validator("name", "first_name", "last_name")
+    @field_validator("first_name", "last_name")
     @classmethod
-    def _not_blank(cls, value: str | None, info) -> str | None:
-        if value is None:
-            return None
+    def _not_blank(cls, value: str, info) -> str:
         stripped = " ".join(value.split())
         if not stripped:
             raise ValueError(f"{info.field_name} must not be blank")
         return stripped
-
-    @model_validator(mode="after")
-    def _a_name(self) -> "CreateHubUserRequest":
-        if (self.first_name is None) != (self.last_name is None):
-            raise ValueError("first_name and last_name go together")
-        if self.first_name is None and self.name is None:
-            raise ValueError("first_name and last_name are required")
-        return self
 
 
 class UpdateHubUserRequest(StrictRequestModel):

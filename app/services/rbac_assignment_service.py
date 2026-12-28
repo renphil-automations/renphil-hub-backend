@@ -319,9 +319,8 @@ def create_hub_user(
     db: Session,
     *,
     email: str,
-    name: str | None = None,
-    first_name: str | None = None,
-    last_name: str | None = None,
+    first_name: str,
+    last_name: str,
     send_to_airtable: bool | None = None,
 ) -> dict:
     """Admin pre-registration of a login-only `users` row (owner decision,
@@ -346,14 +345,12 @@ def create_hub_user(
     date, so the UI can offer Restore instead (plan_admin_soft_delete_user
     §3.4): the kept row still holds the email in the unique indexes.
 
-    NAMES (middleware plan MW48): with a First Name and a Last Name the row
-    stores both and its `name` is "First Last", whatever `name` says. With
-    `name` alone (a client from before the Add user screen asked for the
-    two) the row has no First or Last Name. `send_to_airtable`: the person's
+    NAMES (middleware plan MW48): First Name and Last Name are both required
+    (`name_required`), and the row's `name` is "First Last". `send_to_airtable`: the person's
     "Sync to Airtable" (None = not decided).
     """
     full = user_names.full_name(first_name, last_name)
-    if full is None and not (name or "").strip():
+    if full is None:
         raise RbacGraphError("name_required", "A First Name and a Last Name are required.")
     normalized = email.strip().lower()
     existing = find_user_by_email(db, normalized, include_deleted=True)
@@ -375,9 +372,9 @@ def create_hub_user(
     now = _utc_now()
     user = UserV2(
         work_email=normalized,
-        name=full or (name or "").strip(),
-        first_name=user_names.clean(first_name) if full else None,
-        last_name=user_names.clean(last_name) if full else None,
+        name=full,
+        first_name=user_names.clean(first_name),
+        last_name=user_names.clean(last_name),
         send_to_airtable=send_to_airtable,
         has_signed_in=False,
         created_at=now,

@@ -894,14 +894,14 @@ class TestAdminCreateHubUser(RbacAssignmentsApiFixture):
 
     def test_non_admin_is_forbidden(self) -> None:
         res = self.client.post(
-            self.URL, json={"email": "guest@partner.example", "name": "Guest"}, headers=self.user("alice@renphil.org")
+            self.URL, json={"email": "guest@partner.example", "first_name": "Guest", "last_name": "Person"}, headers=self.user("alice@renphil.org")
         )
         self.assertEqual(res.status_code, 403)
 
     def test_creates_normalized_not_yet_signed_in_row_and_lists_it(self) -> None:
         """`has_signed_in` False = "has not signed in yet" (owner, 2026-10-09)."""
         res = self.client.post(
-            self.URL, json={"email": "  Guest@Partner.EXAMPLE ", "name": "  Guest Person "}, headers=self.admin
+            self.URL, json={"email": "  Guest@Partner.EXAMPLE ", "first_name": "  Guest ", "last_name": " Person "}, headers=self.admin
         )
         self.assertEqual(res.status_code, 201, res.text)
         data = res.json()["data"]
@@ -915,41 +915,41 @@ class TestAdminCreateHubUser(RbacAssignmentsApiFixture):
 
     def test_duplicate_email_is_409_case_insensitively(self) -> None:
         self.provision(self.user("bob@renphil.org"))
-        res = self.client.post(self.URL, json={"email": "BOB@renphil.org", "name": "Bob"}, headers=self.admin)
+        res = self.client.post(self.URL, json={"email": "BOB@renphil.org", "first_name": "Bob", "last_name": "Person"}, headers=self.admin)
         self.assertEqual(res.status_code, 409, res.text)
         self.assertEqual(self.code_of(res), "hub_user_exists")
 
     def test_name_is_required_and_not_blank(self) -> None:
-        for body in ({"email": "g@partner.example"}, {"email": "g@partner.example", "name": "   "}):
+        for body in ({"email": "g@partner.example"}, {"email": "g@partner.example", "first_name": "G", "last_name": "   "}):
             res = self.client.post(self.URL, json=body, headers=self.admin)
             self.assertEqual(res.status_code, 422, body)
 
     def test_invalid_email_is_422(self) -> None:
-        res = self.client.post(self.URL, json={"email": "not-an-email", "name": "X"}, headers=self.admin)
+        res = self.client.post(self.URL, json={"email": "not-an-email", "first_name": "X", "last_name": "Person"}, headers=self.admin)
         self.assertEqual(res.status_code, 422)
 
     def test_created_user_can_then_be_granted_a_role(self) -> None:
         """The point of pre-registering: no `target_not_provisioned` anymore."""
         self.build_org()
-        self.client.post(self.URL, json={"email": "guest@partner.example", "name": "Guest"}, headers=self.admin)
+        self.client.post(self.URL, json={"email": "guest@partner.example", "first_name": "Guest", "last_name": "Person"}, headers=self.admin)
         self.grant(self.admin, "guest@partner.example", self.program_member, self.scope_a)
 
     def test_an_hr_rows_alias_email_is_already_taken(self) -> None:
         """Merge (2026-10): the alias is a login email too."""
         self.db.add(UserV2(name="Staff", work_email="staff@renphil.org", alias_email="s@partner.example"))
         self.db.commit()
-        res = self.client.post(self.URL, json={"email": "S@partner.example", "name": "S"}, headers=self.admin)
+        res = self.client.post(self.URL, json={"email": "S@partner.example", "first_name": "S", "last_name": "Person"}, headers=self.admin)
         self.assertEqual(res.status_code, 409, res.text)
         self.assertEqual(self.code_of(res), "hub_user_exists")
 
     def test_first_sign_in_flips_the_added_user_to_active(self) -> None:
-        self.client.post(self.URL, json={"email": "guest@partner.example", "name": "Guest"}, headers=self.admin)
+        self.client.post(self.URL, json={"email": "guest@partner.example", "first_name": "Guest", "last_name": "Person"}, headers=self.admin)
         self.provision(self.user("guest@partner.example"))
         self.db.expire_all()
         rows = self.db.query(UserV2).filter(UserV2.matches_email("guest@partner.example")).all()
         self.assertEqual(len(rows), 1)
         self.assertTrue(rows[0].has_signed_in)
-        self.assertEqual(rows[0].name, "Guest")
+        self.assertEqual(rows[0].name, "Guest Person")
 
 
 class TestAdminUpdateAssignment(RbacAssignmentsApiFixture):

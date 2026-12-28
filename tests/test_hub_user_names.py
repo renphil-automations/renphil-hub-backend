@@ -7,8 +7,7 @@ never splits a full name, and a person linked to Airtable keeps Airtable's
 names.
 
 * `TestNameHelpers`: `app/services/user_names.py`.
-* `TestAddUser`: `POST /v2/rbac/admin/hub-users` (both names, `name` alone for
-  an older client, the 422s, `send_to_airtable`, the response row).
+* `TestAddUser`: `POST /v2/rbac/admin/hub-users` (both names, the 422s, `send_to_airtable`, the response row).
 * `TestAdminEdit`: `PATCH /v2/rbac/admin/hub-users/{user_id}` (names,
   `send_to_airtable`, 400 / 404 / 409 / 422 / 403).
 * `TestSignIn`: `dependencies._ensure_hub_user` with Google's given and family
@@ -70,8 +69,9 @@ from app.main import create_app  # noqa: E402
 from app.models.airtable import UserUpdate  # noqa: E402
 from app.models.auth import TokenResponse  # noqa: E402
 from app.services import auth_service as auth_module  # noqa: E402
-from app.services import user_db_service, user_names  # noqa: E402
+from app.services import rbac_assignment_service, user_db_service, user_names  # noqa: E402
 from app.services.auth_service import AuthService  # noqa: E402
+from app.services.rbac_graph_service import RbacGraphError  # noqa: E402
 
 ADMIN_EMAIL = "admin@renphil.org"
 MEMBER_EMAIL = "member@renphil.org"
@@ -278,32 +278,31 @@ class TestAddUser(HubUserNamesFixture):
         data = self.created(first_name="  Mary   Ann ", last_name=" Van  Der Berg  ")
         self.assertEqual(self.names_of(data["id"]), ("Mary Ann Van Der Berg", "Mary Ann", "Van Der Berg"))
 
-    def test_name_in_the_body_is_ignored_when_both_names_are_sent(self) -> None:
-        data = self.created(name="The Countess", first_name="Ada", last_name="Lovelace")
-        self.assertEqual(data["name"], "Ada Lovelace")
-        self.assertEqual(self.row(data["id"]).name, "Ada Lovelace")
+    def test_name_is_not_accepted_alone_or_with_both_names(self) -> None:
+        for body in ({"name": "Ada Lovelace"}, {"name": "The Countess", "first_name": "Ada", "last_name": "Lovelace"}):
+            res = self.create(**body)
+            self.assertEqual(res.status_code, 422, f"{body}: {res.text}")
+        self.assertIsNone(self.row_for(GUEST_EMAIL))
 
-    def test_name_alone_is_accepted_and_is_never_split(self) -> None:
-        data = self.created(name="Ada Lovelace")
-        self.assertEqual(data["name"], "Ada Lovelace")
-        self.assertIsNone(data["first_name"])
-        self.assertIsNone(data["last_name"])
-        self.assertEqual(self.names_of(data["id"]), ("Ada Lovelace", None, None))
+    def test_the_service_refuses_a_missing_name_too(self) -> None:
+        for first, last in (("Ada", " "), ("", "Lovelace")):
+            with self.assertRaises(RbacGraphError) as error:
+                rbac_assignment_service.create_hub_user(self.db, email=GUEST_EMAIL, first_name=first, last_name=last)
+            self.assertEqual(error.exception.code, "name_required")
+        self.assertIsNone(self.row_for(GUEST_EMAIL))
 
     def test_one_name_without_the_other_is_a_422(self) -> None:
         for body in (
             {"first_name": "Ada"},
             {"last_name": "Lovelace"},
-            {"first_name": "Ada", "name": "Ada Lovelace"},
-            {"last_name": "Lovelace", "name": "Ada Lovelace"},
             {"first_name": "Ada", "last_name": None},
         ):
             res = self.create(**body)
             self.assertEqual(res.status_code, 422, f"{body}: {res.text}")
         self.assertIsNone(self.row_for(GUEST_EMAIL))
 
-    def test_neither_names_nor_name_is_a_422(self) -> None:
-        for body in ({}, {"name": None}, {"send_to_airtable": True}):
+    def test_no_names_is_a_422(self) -> None:
+        for body in ({}, {"send_to_airtable": True}):
             res = self.create(**body)
             self.assertEqual(res.status_code, 422, f"{body}: {res.text}")
         self.assertIsNone(self.row_for(GUEST_EMAIL))
@@ -313,9 +312,6 @@ class TestAddUser(HubUserNamesFixture):
             {"first_name": "", "last_name": "Lovelace"},
             {"first_name": "Ada", "last_name": "   "},
             {"first_name": " \t ", "last_name": "  "},
-            {"name": ""},
-            {"name": "   "},
-            {"name": "  ", "first_name": "Ada", "last_name": "Lovelace"},
         ):
             res = self.create(**body)
             self.assertEqual(res.status_code, 422, f"{body}: {res.text}")
@@ -329,7 +325,7 @@ class TestAddUser(HubUserNamesFixture):
             self.assertIs(self.row(data["id"]).send_to_airtable, value)
 
     def test_send_to_airtable_omitted_is_not_decided(self) -> None:
-        data = self.created(name="Ada Lovelace")
+        data = self.created(first_name="Ada", last_name="Lovelace")
         self.assertIsNone(data["send_to_airtable"])
         self.assertIsNone(self.row(data["id"]).send_to_airtable)
 
@@ -676,11 +672,12 @@ class TestCallback(HubUserNamesFixture):
         self.assertTrue(row.has_signed_in)
 
     def test_the_callback_fills_a_pre_registered_row_that_reads_the_same(self) -> None:
-        created = self.created(name="Ada Lovelace")
+        user_id = self.add_user(GUEST_EMAIL, "Ada Lovelace", has_signed_in=False)
+        self.db.commit()
         res = self.callback(given_name="Ada", family_name="Lovelace")
         self.assertIn(res.status_code, (302, 307), res.text)
-        self.assertEqual(self.names_of(created["id"]), ("Ada Lovelace", "Ada", "Lovelace"))
-        self.assertTrue(self.row(created["id"]).has_signed_in)
+        self.assertEqual(self.names_of(user_id), ("Ada Lovelace", "Ada", "Lovelace"))
+        self.assertTrue(self.row(user_id).has_signed_in)
 
     def test_the_callback_without_names_creates_the_row_as_before(self) -> None:
         res = self.callback()

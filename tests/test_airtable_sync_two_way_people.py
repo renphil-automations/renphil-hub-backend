@@ -386,11 +386,11 @@ class ScanTests(PeopleFixture):
 
 class MissingNameTests(PeopleFixture):
     def nameless(self) -> tuple[int, AirtableSyncItemV2]:
-        """Made by a client from before the Add user screen asked for the
-        two names: a `name` only."""
+        """A row with a `name` only, like one made before Add user asked for
+        the two names, or at a sign-in without them."""
         self.ready()
-        uid = rbac_assignment_service.create_hub_user(self.db, email=DEE, name="Dee Hubmade")["id"]
-        self.db.commit()
+        uid = self.make_person()
+        self.edit_user(uid, first_name=None, last_name=None)
         self.sync()
         self.sink.calls.clear()
         return uid, self.hub_item(uid)
