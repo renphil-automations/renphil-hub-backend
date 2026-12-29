@@ -203,6 +203,8 @@ class ItemBook:
         `spent`: resolutions the caller knows are used up, so the same
         problem coming back asks again instead of being remembered (2W-5: an
         Accept Hub that created a row the Hub has since linked and lost).
+        Counted and told (`last_spent`) by the run that asks again, not by
+        the later ones that only refresh the open item.
 
         `legacy_inputs`: the name-based inputs when `inputs` are id-based
         (a Designation resolved to its option id). A hash of them still
@@ -221,15 +223,18 @@ class ItemBook:
         if answered is None and legacy_fp is not None:
             answered = self._answered.get((airtable_record_id, kind, field, legacy_fp))
             upgrade_answer = answered is not None
+        same = current is not None and (
+            current.fingerprint == fp or (legacy_fp is not None and current.fingerprint == legacy_fp)
+        )
         self.last_spent = None
         if answered is not None and answered[1] in tuple(spent):
-            self._count("items_spent")
-            self.last_spent = answered  # the caller logs it
+            if not same:  # an open item already asks again: told once
+                self._count("items_spent")
+                self.last_spent = answered  # the caller logs it
             answered = None
             upgrade_answer = False
         self._remembered.pop(key, None)
         if current is not None:
-            same = current.fingerprint == fp or (legacy_fp is not None and current.fingerprint == legacy_fp)
             outcome = "refreshed" if same else "superseded"
         elif answered is not None:
             outcome = "remembered"
