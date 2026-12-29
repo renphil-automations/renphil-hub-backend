@@ -1008,12 +1008,17 @@ def delete_tab(
     db: Session = Depends(get_db_v2),
     access: ViewerAccess = Depends(get_viewer_access),
     session: edit_lock_service.EditSession = Depends(get_edit_session),
+    keep_content: bool = False,
 ):
     validate_document_id(document_id)
 
     try:
+        # `keep_content=true` (last sub-tab or last variant only, checked in
+        # the service): the widgets move to the parent canvas and only the
+        # tab is deleted. The response then also carries `moved_to` and
+        # `parent_content`. See plan_last_tab_keep_content_2026-12-18.md.
         delete_result = delete_tab_subtree_by_document_id_v2(
-            db=db, document_id=document_id, access=access, session=session
+            db=db, document_id=document_id, access=access, session=session, keep_content=keep_content
         )
         if delete_result is None:
             raise HTTPException(status_code=404, detail="Tab not found")
