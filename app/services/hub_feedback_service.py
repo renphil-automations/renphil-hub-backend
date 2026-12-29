@@ -102,6 +102,28 @@ class FeedbackResources:
             and_(HubFeedbackV2.scope == "component", HubFeedbackV2.component_link.in_(components)),
         )
 
+    def search_predicate(self, text: str):
+        """Match the message, the sender's email, or a page/component name this reader can see.
+
+        Names come from the same live resources and visibility checks as
+        ``serialize``, so a search never matches a name the list would hide.
+        """
+        needle = " ".join(text.split())
+        folded = needle.casefold()
+        escaped = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
+        clauses = [HubFeedbackV2.message.ilike(pattern, escape="\\"),
+                   HubFeedbackV2.actor_email.ilike(pattern, escape="\\")]
+        pages = [key for key, target in self.pages.items()
+                 if folded in target.label.casefold() and self.allowed(target)]
+        components = [key for key, target in self.components.items()
+                      if folded in target.label.casefold() and self.allowed(target, payload=True)]
+        if pages:
+            clauses.append(and_(HubFeedbackV2.scope != "hub", HubFeedbackV2.page_id.in_(pages)))
+        if components:
+            clauses.append(and_(HubFeedbackV2.scope == "component", HubFeedbackV2.component_link.in_(components)))
+        return or_(*clauses)
+
     def serialize(self, row: HubFeedbackV2) -> dict:
         # Global diagnostic context stays out even for admins. A separate
         # explicit diagnostic endpoint will be reviewed before exposing it.
@@ -160,7 +182,8 @@ def create_feedback(db: Session, payload: HubFeedbackCreate, *, user_id: int, em
 def list_feedback(db: Session, *, resources: FeedbackResources, environment: str | None,
                   scope: str | None = None, page_id: str | None = None,
                   component_link: str | None = None, limit: int = 25, offset: int = 0,
-                  public_id: str | None = None, status: str | None = None) -> tuple[list[dict], int]:
+                  public_id: str | None = None, status: str | None = None,
+                  search: str | None = None) -> tuple[list[dict], int]:
     # A component can move while its feedback keeps the original binding.
     # Do not let a reader who edits that component probe its hidden old page
     # by filtering on candidate ids, even though the serialized id is redacted.
@@ -173,6 +196,8 @@ def list_feedback(db: Session, *, resources: FeedbackResources, environment: str
                           (HubFeedbackV2.component_link, component_link), (HubFeedbackV2.public_id, public_id)):
         if value is not None:
             conditions.append(column == value)
+    if search and search.strip():
+        conditions.append(resources.search_predicate(search))
     if status is not None:
         if resources.status_ready:
             conditions.append(HubFeedbackV2.status == status)
