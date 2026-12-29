@@ -8,7 +8,8 @@ in the Hub gets a Users row in Airtable.
     whose addresses are in no Users row this run read and whom no match item
     names; its payload and count; never for a deleted or linked person, one
     with no Work Email, or one whose "Sync to Airtable" is off (counted); a
-    person whose setting is on is still asked; missing names (no Accept Hub);
+    person whose setting is on is created by the run (C-5: the module
+    test_airtable_sync_two_way_people_runs); missing names (no Accept Hub);
     holds nothing; closed by a 1-way run; a preview logs `would_raise_...`;
     the run note counts it as a Hub change
   - Accept Hub: one POST to /users with First Name, Last Name, Work Email and
@@ -351,14 +352,17 @@ class ScanTests(PeopleFixture):
         self.sync()
         self.assertEqual(self.fresh(item.id).resolution, "auto_closed")
 
-    def test_a_person_switched_on_is_still_asked(self) -> None:
+    def test_a_person_switched_on_is_created_not_asked(self) -> None:
+        # MW55. The rest is in test_airtable_sync_two_way_people_runs.
         self.ready()
+        self.live()
         uid = self.make_person(send=True)
         run = self.sync()
-        self.assertIs(self.hub_item(uid).payload["send_to_airtable"], True)
-        self.assertEqual(self.us(run)["hub_people_added"], 1)
+        self.assertEqual(self.hub_items(uid), [])
+        self.assertNotIn("hub_people_added", self.us(run))
         self.assertEqual(self.us(run)["hub_people_not_sent"], self.OFF)
-        self.assertEqual(self.sink.writes(), [])  # creating by itself is a later phase
+        self.assertEqual(self.sink.writes(), [("POST", USERS, [DEE_CELLS])])
+        self.assertIsNotNone(self.user(uid).airtable_record_id)
 
     def test_a_preview_logs_would_raise_and_writes_nothing(self) -> None:
         self.ready()
@@ -622,7 +626,7 @@ class SwitchTests(PeopleFixture):
         self.assertNotIn("row_id", entry)
         self.assertNotIn("cause", entry)
         user = self.user(uid)
-        self.assertEqual((user.airtable_record_id, user.send_to_airtable), (None, True))
+        self.assertEqual((user.airtable_record_id, user.send_to_airtable), (None, None))  # MW56: the setting stays
         self.assertEqual(self.item_logs(item.id), ["airtable_write_simulated", "item_resolved"])
         self.assertEqual(self.fresh(item.id).status, "resolved")
         self.assertEqual(self.db.query(AirtableSyncRecordV2).filter_by(entity="user", hub_id=uid).count(), 0)

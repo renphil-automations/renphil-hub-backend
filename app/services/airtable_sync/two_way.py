@@ -8,7 +8,7 @@ on the middleware since AI Docs/plan_airtable_middleware_2026-12-10.md §5).
     addition makes: scope names, new clusters (and programs, while the
     sink's constant allows them), cluster links, Designations, deleted,
     new, put back and moved Program Roles rows, and the Users row of a
-    person made in the Hub (a click only). All of them go through ONE
+    person made in the Hub. All of them go through ONE
     writer (`make_writer`) on the middleware sink: this module sends nothing
     itself
   - HR fields are NOT written: the middleware has no update for Users, so
@@ -123,7 +123,7 @@ from app.services.airtable_sync.program_roles_step import (
 )
 from app.services.airtable_sync.settings_service import SETTINGS_ROW_ID, AirtableSyncError, normalize_designation
 from app.services.airtable_sync.users_step import ENTITY as USER_ENTITY
-from app.services.airtable_sync.users_step import USER_HUB, USER_HUB_ADDED, USERS_TABLE
+from app.services.airtable_sync.users_step import PERSON_VALUES, USER_HUB, USER_HUB_ADDED, USERS_TABLE
 from app.services.airtable_sync.users_step import hub_key as user_hub_key
 
 TWO_WAY = "two_way"
@@ -1012,7 +1012,7 @@ def _link_created_scope(
 NAMES_MISSING = "names_missing"
 EMAIL_IN_USE_IN_AIRTABLE = "email_in_use_in_airtable"
 # The four values a Users row is created with, as the item shows them.
-_PERSON_FIELDS = ("first_name", "last_name", "work_email", "alias_email")
+_PERSON_FIELDS = PERSON_VALUES
 
 
 def _text(value: Any) -> str | None:
@@ -1048,6 +1048,52 @@ def _refuse_address_clash(db: Session, addresses: list[str]) -> None:
             )
 
 
+# What counts as "Airtable refused this person" (owner, 2026-12-28): an answer
+# of the middleware about them (its HTTP status), or the writer's duplicate
+# check. Never a stale item, missing names, a general failure or an unclear
+# reply.
+_REFUSED_STATUSES = frozenset({403, 405, 422})
+_REFUSED_CODES = frozenset(
+    {
+        middleware_sink.FIELD_NOT_WRITABLE,
+        middleware_sink.MIDDLEWARE_REFUSED,
+        middleware_sink.OPERATION_NOT_ALLOWED,
+        airtable_writer.INVALID_VALUE,
+    }
+)
+
+
+def _refuses_person(exc: AirtableSyncError) -> bool:
+    if exc.code == airtable_writer.AIRTABLE_RECORD_EXISTS:
+        return True
+    return exc.code in _REFUSED_CODES and exc.details.get("status") in _REFUSED_STATUSES
+
+
+def person_refusal(refused: Mapping[str, Any], values: Mapping[str, Any], *, live: bool) -> dict:
+    """`payload.refused` of a person's item, for a click and a run alike: the
+    reason, the four values that were refused (a change of any of them clears
+    it) and whether the attempt was live (a simulated one never blocks a live
+    run)."""
+    return {**refused, "live": live, "values": {field: values.get(field) for field in _PERSON_FIELDS}}
+
+
+def _keep_person_refusal(exc: AirtableSyncError, item: AirtableSyncItemV2, *, live: bool, actor_email: str | None) -> None:
+    """A click Airtable refused leaves the reason on its item, so a run knows
+    of it and leaves the person to an admin. Written after the click's
+    rollback, in its own commit, only while the item is still open."""
+    item_id = item.id
+    refused = person_refusal(
+        {"code": exc.code, "message": exc.message, "by": actor_email}, item.payload or {}, live=live
+    )
+
+    def keep(session: Session) -> None:
+        row = session.get(AirtableSyncItemV2, item_id, with_for_update=True, populate_existing=True)
+        if row is not None and row.status == "open":
+            row.payload = {**(row.payload or {}), "refused": refused}
+
+    exc.after_rollback = keep
+
+
 def accept_hub_user_added(
     db: Session,
     item: AirtableSyncItemV2,
@@ -1061,20 +1107,27 @@ def accept_hub_user_added(
     `log(entity, action, **kw)` (the resolution log). Raises
     AirtableSyncError (409, the router rolls back) for every refusal and
     writer error. Returns what was done, for `resolution_data`. The steps
-    are `send_user_added`'s."""
+    are `send_user_added`'s. A refusal about this person is kept on the item
+    (`_keep_person_refusal`)."""
     if item.kind != USER_HUB_ADDED or not offers_accept_hub(item):
         raise AirtableSyncError("invalid_choice", "Accept Hub is not offered for this item.")
     payload = item.payload or {}
-    return send_user_added(
-        db,
-        user_id=item.hub_id,
-        shown={"name": payload.get("hub"), **{key: payload.get(key) for key in _PERSON_FIELDS}},
-        key=item.airtable_record_id,
-        subject=item.subject,
-        get_writer=lambda: make_writer(settings),
-        log=log,
-        actor=Actor.click(item, actor_email),
-    )
+    try:
+        return send_user_added(
+            db,
+            user_id=item.hub_id,
+            shown={"name": payload.get("hub"), **{key: payload.get(key) for key in _PERSON_FIELDS}},
+            key=item.airtable_record_id,
+            subject=item.subject,
+            get_writer=lambda: make_writer(settings),
+            log=log,
+            actor=Actor.click(item, actor_email),
+        )
+    except AirtableSyncError as exc:
+        if _refuses_person(exc):
+            live = airtable_writer.is_live(settings, airtable_writer.SWITCH_USERS)
+            _keep_person_refusal(exc, item, live=live, actor_email=actor_email)
+        raise
 
 
 def send_user_added(
@@ -1088,18 +1141,20 @@ def send_user_added(
     log: Callable[..., Any],
     actor: Actor,
 ) -> dict:
-    """Create the Users row of a person made in the Hub. `shown`: the four
-    values the item showed (First Name, Last Name, Work Email, Alias Email)
-    and the person's `name` as it showed it.
+    """Create the Users row of a person made in the Hub, for the click and
+    for a run (a person whose "Sync to Airtable" is on). `shown`: the four
+    values the item showed, or the run read (First Name, Last Name, Work
+    Email, Alias Email), and the person's `name` with them.
 
       2. fresh Hub state: the person still exists, is live, has no Airtable
-         record, their "Sync to Airtable" is not off, and their name and
-         the four values are the ones shown, else `item_stale` (`side:
-         "hub"`). Without both
+         record, their "Sync to Airtable" is not off (for a run: it is
+         still on), and their name and the four values are the ones shown,
+         else `item_stale` (`side: "hub"`). Without both
          names nothing can be created (`names_missing`: the Hub never splits
          a full name). A marker on their `hub:` record refuses it too: an
          `unknown` one always (never sent again by itself), a `simulated`
-         one unless the table is live now (D23: its item came back)
+         one unless the table is live now (its item came back, or the
+         person is on and the run sends them, MW56)
       3. no Airtable Users row holds one of the addresses, as the last runs
          read them (`email_in_use_in_airtable`), before any call
       4. the create, after one read shows no row with one of the addresses
@@ -1112,9 +1167,10 @@ def send_user_added(
          name: Airtable builds "Name" from the two names, and a different
          result is applied to the Hub by the next run), in this very commit;
          the `hub:` record goes. Written but not linkable: an `unknown`
-         marker, a later run links the person by their address. Simulated: a
-         `simulated` marker. "Sync to Airtable" is set to on (the admin's
-         decision), and the log row is written
+         marker, a later run links the person by their address. Written,
+         linked or not: "Sync to Airtable" is set to on (the admin's decision). Simulated: a
+         `simulated` marker, and NOTHING about the person changes (MW56).
+         The log row
     An `outcome_unknown` create rolls everything back and leaves its marker
     through `after_rollback`."""
     # ── 2. fresh Hub state ───────────────────────────────────────────────
@@ -1123,6 +1179,8 @@ def send_user_added(
         raise _stale("person", side="hub")
     if user.send_to_airtable is False:
         raise _stale("person", side="hub", reason="switched_off")
+    if actor.is_run and user.send_to_airtable is not True:
+        raise _stale("person", side="hub", reason="not_on")  # changed under the run: only "on" lets it send
     now = _person_values(user)
     for field in _PERSON_FIELDS:
         was = _text(shown.get(field))
@@ -1190,8 +1248,9 @@ def send_user_added(
         outcome = sent_markers.SIMULATED if result.simulated else sent_markers.UNKNOWN
         cause = None if result.simulated else sent_markers.CAUSE_NOT_LINKED
         sent_markers.set_marker(hub_record(db, USER_HUB, user.id, create=True), marker_entry(outcome, cause))
-    user.send_to_airtable = True
-    user.updated_at = _utc_now()
+    if result.written:  # a simulated write changes nothing about the person (MW56)
+        user.send_to_airtable = True
+        user.updated_at = _utc_now()
     log(
         USER_ENTITY,
         "airtable_written" if result.written else "airtable_write_simulated",

@@ -3,9 +3,11 @@ phase 2W-9A).
 
 A real 2-way run writes what an admin ADDED in the Hub after 2-way was
 switched on (`two_way_since`): clusters and programs, cluster links,
-assignments. Edits, deletions, moves and put-backs stay clicks. Each write
-goes through the very core its Accept Hub click uses (two_way.send_*), with
-the run as the actor.
+assignments. And every person whose "Sync to Airtable" is on, whenever they
+were made (middleware plan MW55: "on" is an admin's own decision, so
+`is_new` is not asked). Edits, deletions, moves and put-backs stay clicks.
+Each write goes through the very core its Accept Hub click uses
+(two_way.send_*), with the run as the actor.
 
 `Additions` is one run's state, on `RunContext.additions`: None in 1-way (so
 nothing is listed and nothing written), and in a preview it has no writer.
@@ -32,7 +34,12 @@ nothing is listed and nothing written), and in a preview it has no writer.
               a later run tells. It stops the run's writes too when the
               middleware itself did not answer (`middleware_sink.stops_job`)
   D23         `live()` says whether a table's switch is on, so a step can tell
-              a simulated entry that must come back as its item
+              a simulated entry that must come back as its item. Not for a
+              person whose setting is on: once live, the run creates them
+              (MW56; users_step.hub_added decides it)
+  preview     lists what a run would send, up to the limit. People are ALL
+              listed, those over the limit marked "later run", so an admin
+              sees everyone who is on before switching creation on
 """
 
 from __future__ import annotations
@@ -84,7 +91,7 @@ class Addition:
     """One automatic addition. `send(get_writer, log, actor)` is the click's
     own core; `ask(payload)` raises the item it becomes when it can't go."""
 
-    table: str  # the write target: clusters / programs / program_roles
+    table: str  # the write target: clusters / programs / program_roles / users
     created_at: datetime
     order: int
     entity: str
@@ -150,22 +157,30 @@ class Additions:
         for a in sorted(additions, key=lambda a: (_as_utc(a.created_at), a.order)):
             if self.stopped is not None or self.used[a.table] >= self.limit:
                 step.counts["additions_deferred"] += 1
+                if self.dry_run and a.table == two_way.USERS_TABLE:
+                    self._would_write(step, a, later=True)
                 if step.book.open_item(a.rid, a.kind, a.field) is not None:
                     a.ask(a.payload)  # an item that was open stays, until it is sent
                 continue
             self.used[a.table] += 1
             if self.dry_run:
                 step.counts["additions_would_send"] += 1
-                step.ctx.log(
-                    a.entity, f"would_write_{a.kind}", airtable_record_id=a.rid, hub_id=a.hub_id, subject=a.subject,
-                    field=a.field or None, old_value="live" if self._table_live(a.table) else "simulated", new_value=a.payload,
-                )
+                self._would_write(step, a)
                 continue
             self._send(step, a)
         step.commit()
 
+    def _would_write(self, step: Any, a: Addition, *, later: bool = False) -> None:
+        """A preview's row: `old_value` says whether the write would be live
+        or simulated. `later`: it is over the limit of one run."""
+        mode = "live" if self._table_live(a.table) else "simulated"
+        step.ctx.log(
+            a.entity, f"would_write_{a.kind}", airtable_record_id=a.rid, hub_id=a.hub_id, subject=a.subject,
+            field=a.field or None, old_value=f"{mode}, later run" if later else mode, new_value=a.payload,
+        )
+
     def _table_live(self, table: str) -> bool:
-        return self.live("program_roles" if table == "program_roles" else "scopes")
+        return self.live(table if table in ("program_roles", two_way.USERS_TABLE) else "scopes")
 
     def _send(self, step: Any, a: Addition) -> None:
         ctx: RunContext = step.ctx

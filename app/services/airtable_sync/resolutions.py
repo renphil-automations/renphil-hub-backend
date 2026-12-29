@@ -435,8 +435,8 @@ def _user_hub_added(res: _Res) -> dict:
     sets their "Sync to Airtable" to off, which is what stops the next run
     asking (the item itself is not remembered). Accept Hub creates their
     Users row now, at the click, links the person to it by the id the
-    create returns, and sets the setting to on
-    (two_way.send_user_added)."""
+    create returns, and sets the setting to on. One that is only simulated
+    leaves the setting as it was (two_way.send_user_added)."""
     db = res.db
     if res.choice == "keep_hub":
         user = db.get(UserV2, res.item.hub_id) if res.item.hub_id is not None else None

@@ -50,10 +50,15 @@ Afterwards, every non-deleted row with a Record ID that is not in this run
 Then, 2-way only (`hub_added`; middleware plan §5.9, 2-way plan §5.18): a
 live person with a Work Email and no Record ID, for whom this run read no
 Airtable row with one of their addresses and whom no match item names, was
-made in the Hub. Unless their "Sync to Airtable" is off
-(`users.send_to_airtable` false, counted `hub_people_not_sent`) →
-`user_hub_added` on the key `hub:<user id>` (Accept Hub creates the Users
-row / Keep in Hub only sets the setting to off). It holds nothing. A marker
+made in the Hub. "Sync to Airtable" (`users.send_to_airtable`) decides:
+  on            the run creates their Users row itself (`send_additions`,
+                MW55), whenever they were made, unless something stands in
+                the way (`hub_added`): then they are asked about
+  not decided   asked about: `user_hub_added` on the key `hub:<user id>`
+                (Accept Hub creates the Users row / Keep in Hub only sets the
+                setting to off). It holds nothing
+  off           never sent, never asked (counted `hub_people_not_sent`)
+A marker
 on the person's `user_hub` record (sent_markers.py: a simulated create, or
 one whose answer never arrived) is counted instead of asked about, and
 settled as a scope's is.
@@ -103,6 +108,7 @@ from app.services.rbac_assignment_service import public_pair_ids
 from app.services.rbac_graph_service import RbacGraphError
 
 if TYPE_CHECKING:
+    from app.services.airtable_sync.additions import Addition
     from app.services.airtable_sync.airtable_reader import SnapshotRecord
     from app.services.airtable_sync.runner import RunContext
 
@@ -137,6 +143,8 @@ ACCEPT_HUB = "accept_hub"
 KEEP_HUB = "keep_hub"
 USERS_TABLE = "users"  # the sink's entity, and the write switch's name
 IDENTITY_FIELDS = ("name", "work_email", "alias_email")
+# The four values a Hub-made person's Users row is created with.
+PERSON_VALUES = ("first_name", "last_name", "work_email", "alias_email")
 
 # ctx.state keys, for the Program Roles step (phase 5).
 HELD_PEOPLE = "users_held"  # Users Record IDs held (or skipped, M7) this run
@@ -845,7 +853,10 @@ class _UsersStep:
         # and the Hub users a match item names (its candidates).
         self.airtable_emails: set[str] = set()
         self.named_in_items: set[int] = set()
+        # What this run may send by itself (None in 1-way), and the people
+        # found so far, sent once the step's work is committed.
         self.additions = getattr(ctx, "additions", None)
+        self.to_send: list[Addition] = []
         self._program_roles()
 
     # ── A5 inputs, from the snapshot (R2) ───────────────────────────────
@@ -908,12 +919,16 @@ class _UsersStep:
             self.writer.delete_old_headshots()
             self.ctx.commit()
 
-    def refused(self, exc: Exception, rid: str, name: str | None) -> None:
-        """A write the DB or a service refused (an email taken by a
-        concurrent sign-in, …): undo this person only, log, carry on (R3)."""
+    def reload(self) -> None:
+        """Roll back to the last commit and read the Hub's side again."""
         self.db.rollback()
         self.book.rolled_back()
         self.writer.reload()
+
+    def refused(self, exc: Exception, rid: str, name: str | None) -> None:
+        """A write the DB or a service refused (an email taken by a
+        concurrent sign-in, …): undo this person only, log, carry on (R3)."""
+        self.reload()
         self.counts["errors"] += 1
         code = getattr(exc, "code", type(exc).__name__)
         message = getattr(exc, "message", None) or str(getattr(exc, "orig", exc))
@@ -1132,16 +1147,33 @@ class _UsersStep:
         them) is asked about with `seen_in_airtable` set: Accept Hub is not
         offered, since creating them could make a second row.
 
+        A person whose setting is ON is not asked about but handed to
+        `send_additions` (MW55), whatever their creation date, unless:
+
+          - a name is missing, or `seen_in_airtable` is set
+          - an earlier real attempt got no clear reply and no row was found
+            (the slim "sent once" marker): a second try could make a second
+            row, so an admin decides
+          - an earlier attempt was refused (`payload.refused` on their open
+            item, by a run or a click) and none of the four values changed
+            since. One made while the switch was off (`live` false) stops
+            the runs only until the switch is on
+
+        Their simulated marker does not stop them once the switch is on
+        (MW56, unlike D23), and a preview lists them even while it waits.
+
+        `payload.refused` is carried forward at every refresh, whatever the
+        setting, until one of the four values changes.
+
         Holds nothing. Neither answer is remembered by the item: Keep in Hub
         only is the setting (off), and an Accept Hub that ended without a
-        link asks again (`accept_hub_spent`). A person whose setting is on is
-        asked like anyone until a run sends them by itself (a later phase)."""
+        link asks again (`accept_hub_spent`)."""
         ctx, writer = self.ctx, self.writer
         two_way = ctx.sync_mode == TWO_WAY
         settings = {
-            uid: (first, last, send)
-            for uid, first, last, send in self.db.query(
-                UserV2.id, UserV2.first_name, UserV2.last_name, UserV2.send_to_airtable
+            uid: (first, last, send, created_at)
+            for uid, first, last, send, created_at in self.db.query(
+                UserV2.id, UserV2.first_name, UserV2.last_name, UserV2.send_to_airtable, UserV2.created_at
             ).filter(UserV2.airtable_record_id.is_(None), UserV2.is_deleted.is_(False))
         }
         sent: dict[int, AirtableSyncRecordV2] = {
@@ -1194,12 +1226,16 @@ class _UsersStep:
                 sent_markers.end_marker(record, sent_markers.REASON_NOT_CREATED)
                 entry = None
             reopened = entry is not None and self.additions is not None and self.additions.reopened(entry, USERS_TABLE)
-            first, last, send = settings.get(hu.id, (None, None, None))
-            if entry is not None and not reopened:
+            first, last, send, created_at = settings.get(hu.id, (None, None, None, None))
+            listable = two_way and bool(hu.work_email) and not in_airtable and hu.id in settings
+            waiting = entry is not None and not reopened
+            # A preview also lists a person who is on and was simulated already.
+            shown_waiting = waiting and ctx.dry_run and listable and send is True and sent_markers.is_simulated(entry)
+            if waiting and not shown_waiting:
                 if send is not False or sent_markers.is_unknown(entry):  # switched off since: a simulated one waits for nothing
                     self._pending(hu, entry)
                 continue
-            if not two_way or not hu.work_email or in_airtable or hu.id not in settings:
+            if not listable:
                 continue
             if send is False:
                 self.counts["hub_people_not_sent"] += 1
@@ -1224,20 +1260,84 @@ class _UsersStep:
                 "airtable_table": "Users",
                 "choices": [ACCEPT_HUB, KEEP_HUB],
             }
-            outcome = self.book.raise_item(
-                rid, USER_HUB_ADDED, inputs={"user_id": hu.id, "work_email": hu.work_email}, subject=hu.name, hub_id=hu.id,
-                payload=payload, spent=(ACCEPT_HUB, KEEP_HUB),
-            )
-            if self.book.last_spent is not None:
-                writer.log("accept_hub_spent", airtable_record_id=rid, hub_id=hu.id, subject=hu.name, old_value=self.book.last_spent[0])
-            if outcome != "remembered":
-                self.counts["hub_people_added"] += 1
-            if outcome == "opened" and reopened:
+            refused = self._person_refusal(rid, payload)
+            if refused is not None:
+                payload["refused"] = refused
+            if (
+                send is True
+                and self.additions is not None
+                and not payload["missing"]
+                and not payload["seen_in_airtable"]
+                and (record is None or sent_markers.sent_once_of(record.hub_sent) is None)
+                # A simulated refusal blocks only while the switch is off.
+                and (refused is None or (not refused.get("live") and self.additions.live(USERS_TABLE)))
+            ):
+                self._queue_person(hu, rid, created_at, payload)
+                continue
+            if waiting:
+                self._pending(hu, entry)
+                continue
+            if self._ask_person(hu, rid, payload) == "opened" and reopened:
                 self.counts["simulated_writes_reopened"] += 1
                 writer.log("simulated_write_reopened", airtable_record_id=rid, hub_id=hu.id, subject=hu.name, field=sent_markers.ROW)
         for record in sent.values():  # the person's row is gone altogether
             self._drop_hub_record(record, None)
         self.commit()
+
+    def _person_refusal(self, rid: str, payload: dict) -> dict | None:
+        """The refusal on the person's open item (two_way.person_refusal), as
+        long as the four values that were refused are still theirs."""
+        item = self.book.open_item(rid, USER_HUB_ADDED)
+        refused = (item.payload or {}).get("refused") if item is not None else None
+        values = refused.get("values") if isinstance(refused, dict) else None
+        if not isinstance(values, dict) or any(values.get(k) != payload[k] for k in PERSON_VALUES):
+            return None
+        return refused
+
+    def _ask_person(self, hu: HubUser, rid: str, payload: dict) -> str:
+        outcome = self.book.raise_item(
+            rid, USER_HUB_ADDED, inputs={"user_id": hu.id, "work_email": hu.work_email}, subject=hu.name, hub_id=hu.id,
+            payload=payload, spent=(ACCEPT_HUB, KEEP_HUB),
+        )
+        if self.book.last_spent is not None:
+            self.writer.log("accept_hub_spent", airtable_record_id=rid, hub_id=hu.id, subject=hu.name, old_value=self.book.last_spent[0])
+        if outcome != "remembered":
+            self.counts["hub_people_added"] += 1
+        return outcome
+
+    def _queue_person(self, hu: HubUser, rid: str, created_at: datetime, payload: dict) -> None:
+        """A person the run creates in Airtable itself, with the click's own
+        core and the values this run read."""
+        from app.services.airtable_sync import two_way
+        from app.services.airtable_sync.additions import Addition
+
+        shown = {"name": hu.name, **{key: payload[key] for key in PERSON_VALUES}}
+
+        def send(get_writer, log, actor) -> dict:
+            return two_way.send_user_added(
+                self.db, user_id=hu.id, shown=shown, key=rid, subject=hu.name, get_writer=get_writer, log=log, actor=actor
+            )
+
+        def ask(payload: dict) -> str:
+            refused = payload.get("refused")
+            if refused is not None and "values" not in refused:  # this run's own (Additions._failed)
+                live = self.additions.live(USERS_TABLE)
+                payload = {**payload, "refused": two_way.person_refusal(refused, shown, live=live)}
+            return self._ask_person(hu, rid, payload)
+
+        self.to_send.append(
+            Addition(
+                table=USERS_TABLE, created_at=created_at, order=hu.id, entity=ENTITY, rid=rid, kind=USER_HUB_ADDED,
+                field="", subject=hu.name, hub_id=hu.id, payload=payload, send=send, ask=ask,
+            )
+        )
+
+    def send_additions(self) -> None:
+        """The step's last part, after its normal work is committed. A person
+        created here is linked at once, but is not in this run's Airtable
+        read: the Program Roles step leaves their assignments to the next run."""
+        if self.additions is not None and self.to_send:
+            self.additions.send_all(self, self.to_send)
 
     def _drop_hub_record(self, record: AirtableSyncRecordV2, hu: HubUser | None) -> None:
         self.writer.log(
@@ -1284,6 +1384,7 @@ class _UsersStep:
             self.sync_person(rec, rid, duplicates)
         self.detect_deleted(seen)
         self.hub_added()
+        self.send_additions()
 
         ctx.state[HELD_PEOPLE] = set(self.held)
         ctx.state[DELETED_PEOPLE] = set(self.deleted_in_hub)
