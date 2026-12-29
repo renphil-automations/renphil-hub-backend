@@ -175,10 +175,15 @@ def list_entries(scope: Literal["hub", "page", "component"] | None = None,
                  component_link: str | None = Query(default=None, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$"),
                  environment: Literal["local", "sandbox", "production", "unknown", "all"] | None = None,
                  status: Literal["unresolved", "resolved"] | None = None,
+                 q: str | None = Query(default=None, max_length=200),
                  limit: int = Query(default=25, ge=1, le=100), offset: int = Query(default=0, ge=0, le=100000),
                  current: CurrentHubUser = Depends(get_current_hub_user)):
+    if q is not None and "\x00" in q:
+        raise HTTPException(422, "Invalid search.")
+    search = " ".join((q or "").split()) or None
     return _read(current, _environment(environment), scope=scope, page_id=page_id,
-                 component_link=component_link, limit=limit, offset=offset, status=status)
+                 component_link=component_link, limit=limit, offset=offset, status=status,
+                 search=search)
 
 
 @router.get("/{feedback_id}")

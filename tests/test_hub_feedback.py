@@ -472,3 +472,62 @@ def test_bot_feedback_status_is_admin_only_and_changes_nothing_else(hub):
         hub.environment = "sandbox"
         assert hub.client.get("/v2/bot-management/feedback").json()["status_available"] is False
         assert hub.client.patch(url, json={"status": "unresolved"}).status_code == 503
+
+
+def search(hub, text, **params):
+    return hub.client.get("/v2/hub-feedback", params={"q": text, **params}).json()
+
+
+def test_search_matches_message_and_sender_case_insensitively_with_correct_totals(hub):
+    hub.client.post("/v2/hub-feedback", json=payload(message="The calendar view is slow"))
+    hub.client.post("/v2/hub-feedback", json=payload(message="Love the new Calendar"))
+    hub.client.post("/v2/hub-feedback", json=payload(message="Unrelated note"))
+    hub.email, hub.user_id = "kumar@renphil.org", 2
+    hub.client.post("/v2/hub-feedback", json=payload(message="Another unrelated note"))
+    hub.email, hub.user_id = "admin@renphil.org", 1
+    result = search(hub, "  CALENDAR  ")
+    assert result["total"] == 2
+    assert {row["message"] for row in result["data"]} == {"The calendar view is slow", "Love the new Calendar"}
+    assert search(hub, "calendar", limit=1)["total"] == 2
+    assert len(search(hub, "calendar", limit=1)["data"]) == 1
+    by_sender = search(hub, "kumar@")
+    assert by_sender["total"] == 1 and by_sender["data"][0]["from_email"] == "kumar@renphil.org"
+    assert search(hub, "nothing like this")["total"] == 0
+    assert hub.client.get("/v2/hub-feedback", params={"q": "   "}).json()["total"] == 4
+
+
+def test_search_matches_current_page_and_component_names(hub):
+    hub.client.post("/v2/hub-feedback", json=payload("page", page_id="page-a", message="first"))
+    hub.client.post("/v2/hub-feedback", json=payload("component", page_id="page-a", component_link="component-a", message="second"))
+    hub.client.post("/v2/hub-feedback", json=payload(message="third"))
+    assert {row["message"] for row in search(hub, "page a")["data"]} == {"first", "second"}
+    assert [row["message"] for row in search(hub, "links a")["data"]] == ["second"]
+
+
+def test_search_never_matches_a_name_the_reader_cannot_see(hub):
+    hub.client.post("/v2/hub-feedback", json=payload("component", page_id="page-a", component_link="component-a", message="moved"))
+    with hub.sessions() as db:
+        db.query(ComponentV2).filter(ComponentV2.id == 1).update({"gridstack_id": 2})
+        db.commit()
+    assert search(hub, "Page A")["total"] == 1
+    as_editor(hub, "component", 1)
+    assert search(hub, "moved")["total"] == 1
+    assert search(hub, "Page A")["total"] == 0
+    assert search(hub, "Private page B")["total"] == 0
+
+
+def test_search_treats_wildcards_literally_and_combines_with_filters(hub):
+    hub.client.post("/v2/hub-feedback", json=payload(message="100% broken"))
+    hub.client.post("/v2/hub-feedback", json=payload(message="snake_case label"))
+    hub.client.post("/v2/hub-feedback", json=payload("page", page_id="page-a", message="page is broken"))
+    assert [row["message"] for row in search(hub, "%")["data"]] == ["100% broken"]
+    assert [row["message"] for row in search(hub, "_")["data"]] == ["snake_case label"]
+    assert search(hub, "broken")["total"] == 2
+    assert [row["message"] for row in search(hub, "broken", scope="page")["data"]] == ["page is broken"]
+
+
+def test_search_input_is_bounded(hub):
+    assert hub.client.get("/v2/hub-feedback", params={"q": "x" * 201}).status_code == 422
+    assert hub.client.get("/v2/hub-feedback", params={"q": "bad\x00"}).status_code == 422
+    hub.seeds, hub.admin = [], False
+    assert hub.client.get("/v2/hub-feedback", params={"q": "anything"}).status_code == 403
